@@ -13,6 +13,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime
 from importlib.resources import files
+from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -23,6 +24,7 @@ from pydantic import AwareDatetime, BaseModel, Field, model_validator
 from . import frame_agent, notify, skycard, weathercard
 from .catalog import Catalog, NotAPhoto
 from .config import Config
+from .occasions import BadOccasion
 from .player import MAX_DISPLAY, MAX_TRANSITION, MIN_DISPLAY, MIN_TRANSITION, Player, UnknownAlbum
 
 log = logging.getLogger(__name__)
@@ -132,6 +134,25 @@ class LivingSwitch(BaseModel):
     on: bool
 
 
+class OccasionNew(BaseModel):
+    """docs/web-api.md: one's own occasion."""
+
+    name: str = Field(min_length=1, max_length=60)
+    rule: str = Field(min_length=1, max_length=20)
+    scene: str | None = Field(None, max_length=40)
+    album: str | None = Field(None, max_length=200)
+    born: int | None = None
+
+
+class OccasionChange(BaseModel):
+    name: str | None = Field(None, min_length=1, max_length=60)
+    rule: str | None = Field(None, min_length=1, max_length=20)
+    scene: str | None = Field(None, max_length=40)
+    album: str | None = Field(None, max_length=200)
+    enabled: bool | None = None
+    born: int | None = None
+
+
 class Settings(BaseModel):
     display_seconds: float | None = Field(None, ge=MIN_DISPLAY, le=MAX_DISPLAY)
     transition_seconds: float | None = Field(None, ge=MIN_TRANSITION, le=MAX_TRANSITION)
@@ -143,18 +164,22 @@ def create_app(
     """`background=False` runs no scanner or worker threads (for tests, which drive the catalog themselves)."""
     catalog = catalog or Catalog(config)
     player = player or Player(config, catalog)
+    occasions = player.occasions
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         config.cache_dir.mkdir(parents=True, exist_ok=True)
         catalog.load()
         player.load()
+        occasions.load()
         if background:
             catalog.start()
+            occasions.start()
         log.info("serving %s on port %d", config.photos_dir, config.port)
         try:
             yield
         finally:
+            occasions.stop()
             catalog.stop()  # joins the threads (if any) and saves the catalog
             player.save()
 
@@ -192,10 +217,18 @@ def create_app(
     def rendition(folder: str, name: str) -> FileResponse:
         if folder not in ("img", "vid", "note") or not _RENDITION_NAME.match(name):
             raise HTTPException(404)
-        path = config.cache_dir / folder / name
+        return _rendition_file(config.cache_dir / folder / name)
+
+    @app.get("/media/occ/{folder}/{name}")
+    def scene_file(folder: str, name: str) -> FileResponse:
+        if folder not in ("img", "vid") or not _RENDITION_NAME.match(name):
+            raise HTTPException(404)
+        return _rendition_file(config.cache_dir / "occ" / folder / name)
+
+    def _rendition_file(path: Path) -> FileResponse:
         if not path.is_file():
             raise HTTPException(404)
-        media_type = "video/mp4" if name.endswith(".mp4") else "image/jpeg"
+        media_type = "video/mp4" if path.name.endswith(".mp4") else "image/jpeg"
         return FileResponse(path, media_type=media_type, headers=_IMMUTABLE)
 
     # ---- notifications (Home Assistant; docs/notifications.md) ----
@@ -315,6 +348,60 @@ def create_app(
         except NotAPhoto:
             raise HTTPException(409, "only pictures that are ready can be living photos") from None
         return _json(player.photos())
+
+    # ---- occasions (occasions.py) ----
+
+    def occasions_view() -> Response:
+        return _json(occasions.describe(catalog.albums()))
+
+    @app.get("/api/ui/occasions")
+    def ui_occasions() -> Response:
+        return occasions_view()
+
+    @app.post("/api/ui/occasions", status_code=201)
+    def ui_occasion_add(body: OccasionNew) -> Response:
+        try:
+            occasions.add(body.name, body.rule, scene=body.scene, album=body.album, born=body.born)
+        except BadOccasion as e:
+            raise HTTPException(422, str(e)) from None
+        r = occasions_view()
+        r.status_code = 201
+        return r
+
+    @app.put("/api/ui/occasions/{oid}")
+    def ui_occasion_change(oid: str, body: OccasionChange) -> Response:
+        try:
+            occasions.update(oid, **body.model_dump(exclude_unset=True))
+        except KeyError:
+            raise HTTPException(404, "no such occasion") from None
+        except BadOccasion as e:
+            raise HTTPException(422, str(e)) from None
+        return occasions_view()
+
+    @app.delete("/api/ui/occasions/{oid}")
+    def ui_occasion_delete(oid: str) -> Response:
+        try:
+            occasions.delete(oid)
+        except KeyError:
+            raise HTTPException(404, "no such occasion") from None
+        except BadOccasion as e:
+            raise HTTPException(409, str(e)) from None
+        return occasions_view()
+
+    @app.post("/api/ui/occasions/{oid}/preview")
+    def ui_occasion_preview(oid: str) -> Response:
+        try:
+            occasions.preview(oid)
+        except KeyError:
+            raise HTTPException(404, "no such occasion") from None
+        poke_frame()
+        return occasions_view()
+
+    @app.delete("/api/ui/occasions-preview")
+    def ui_occasion_preview_stop() -> Response:
+        occasions.preview(None)
+        poke_frame()
+        return occasions_view()
 
     @app.put("/api/ui/settings")
     def ui_settings(body: Settings) -> Response:

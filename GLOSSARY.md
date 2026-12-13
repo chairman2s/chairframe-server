@@ -79,3 +79,14 @@ _Avoid_: Fallback gallery, cache, local gallery
 A short message from Home Assistant shown on the frame over the current art for a while, then gone; the
 cycle does not move. An urgent one also wakes a sleeping screen.
 _Avoid_: Alert, message, toast
+
+**Special day**:
+A day in the calendar (a birthday, 17. mai, an Advent Sunday) on which the frame shows only that day's own
+scene and pictures, from midnight to midnight; the cycle comes back the next day. Norwegian holidays are known
+already; people add their own. An album attached to a special day plays only on that day.
+_Avoid_: Occasion (the code's word for it), event, holiday (not all are)
+
+**Scene**:
+A moving picture the server draws itself for a special day, such as the Advent candles with the right number lit
+or a birthday cake with the age; made a few days ahead, as a video rendition.
+_Avoid_: Template, card, animation

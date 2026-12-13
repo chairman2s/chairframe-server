@@ -20,8 +20,9 @@ from . import __version__, notecard, offline
 from .catalog import Catalog, Entry, Status
 from .config import Config
 from .cycle import Cycle, Now
-from .models import Kind
+from .models import Kind, SourceFile
 from .notify import Note, Notes
+from .occasions import Occasions
 
 log = logging.getLogger(__name__)
 
@@ -47,17 +48,20 @@ class Player:
         *,
         clock: Callable[[], float] = time.time,
         rng: random.Random | None = None,
+        occasions: Occasions | None = None,
     ) -> None:
         self.config, self.catalog, self._clock = config, catalog, clock
+        self.occasions = occasions or Occasions(config, clock=clock)
+        self._special: dict[str, Entry] = {}  # today's scenes, as entries the cycle can hold
         self._rng = rng or random.Random()
         self._lock = threading.RLock()
         self._albums: dict[str, bool] = {}  # only albums someone switched; new albums are on
         self.transition = config.default_transition_seconds
         self.cycle = Cycle(config.default_display_seconds, now=clock, rng=self._rng)
-        self._synced: tuple[int, int] | None = None  # (catalog version, album switches version) last synced
+        self._synced: tuple | None = None  # (catalog version, album switches version, occasions state) last synced
         self._albums_version = 0
         self._saved_now: str | None = None
-        self._offline: tuple[tuple[int, int], list[Entry]] | None = None
+        self._offline: tuple[tuple, list[Entry]] | None = None
         self._frame: tuple[str, float] | None = None  # (address, when) of the last frame poll; not saved
         self.notes = Notes(clock)  # not saved either: a restart forgets them
         self._note_shown: Note | None = None  # the notification the cycle is held for
@@ -118,13 +122,45 @@ class Player:
 
     def _sync(self) -> None:
         """Brings the cycle in line with what can play. Cheap when nothing changed."""
-        stamp = (self.catalog.version, self._albums_version)
+        stamp = (self.catalog.version, self._albums_version, self.occasions.state())
         if stamp == self._synced:
             return
-        self.cycle.sync(
-            e.key for e in self.catalog.entries() if e.status is Status.READY and self._enabled(e.source.album)
-        )
+        special = self._occasion_entries()
+        self._special = {e.key: e for e in special}
+        if special:  # an occasion's day: only its own
+            self.cycle.sync(e.key for e in special)
+        else:
+            self.cycle.sync(e.key for e in self._everyday())
         self._synced = stamp
+
+    def _everyday(self) -> list[Entry]:
+        """What plays on ordinary days: ready files in switched-on albums, without the occasions' albums."""
+        claimed = self.occasions.claimed_albums()
+        return [
+            e
+            for e in self.catalog.entries()
+            if e.status is Status.READY and self._enabled(e.source.album) and e.source.album not in claimed
+        ]
+
+    def _occasion_entries(self) -> list[Entry]:
+        """What today's occasions show (their scenes and albums), ready ones only. Empty: an ordinary day."""
+        out: list[Entry] = []
+        today = self.occasions.today()
+        albums = {o.album for o, _ in today if o.album}
+        for o, day in today:
+            r = self.occasions.scene_for(o, day)
+            if r is not None:
+                # A scene is no source file, but the cycle and the frame only need an id, a title and a rendition.
+                name = r.file.rsplit("/", 1)[-1].split(".", 1)[0]
+                title = o.name.replace("/", "-").replace("_", " ")
+                rel = f"~occasions/{name}/{title}.scene"  # the title is the file name without its ending
+                out.append(Entry(SourceFile(rel, o.name, r.size, 0), Status.READY, r))
+        if albums:
+            out += [e for e in self.catalog.entries() if e.status is Status.READY and e.source.album in albums]
+        return out
+
+    def _entry(self, key: str) -> Entry | None:
+        return self._special.get(key) or self.catalog.get(key)
 
     def _now(self) -> tuple[Now, Entry] | None:
         """The current item and its entry. Call with the lock held."""
@@ -133,7 +169,7 @@ class Player:
             now = self.cycle.current()
             if now is None:
                 return None
-            entry = self.catalog.get(now.id)
+            entry = self._entry(now.id)
             if entry is not None and entry.status is Status.READY:
                 if now.id != self._saved_now:  # save when the item changes, so a restart resumes it
                     self._saved_now = now.id
@@ -241,7 +277,7 @@ class Player:
             if note is not None:
                 return self._note_state(note)
             cur = self._now()
-            nxt = self.catalog.get(self.cycle.peek_next() or "") if cur else None
+            nxt = self._entry(self.cycle.peek_next() or "") if cur else None
             state: dict[str, Any] = {
                 "item": _frame_item(cur[1]) if cur else None,
                 "transition": self.transition,
@@ -281,17 +317,11 @@ class Player:
         return {"items": items, "source": {"name": "eo1bian-server", "shuffle": True}, "transition": transition}
 
     def _offline_entries(self) -> list[Entry]:
-        stamp = (self.catalog.version, self._albums_version)
+        claimed = self.occasions.claimed_albums()
+        stamp = (self.catalog.version, self._albums_version, frozenset(claimed))
         if self._offline and self._offline[0] == stamp:
             return self._offline[1]
-        pictures = {
-            e.key: e
-            for e in self.catalog.entries()
-            if e.status is Status.READY
-            and e.rendition
-            and e.rendition.kind is Kind.PICTURE
-            and self._enabled(e.source.album)
-        }
+        pictures = {e.key: e for e in self._everyday() if e.rendition and e.rendition.kind is Kind.PICTURE}
         ids = offline.choose(((k, e.rendition.size) for k, e in pictures.items()), self.config.offline_budget_bytes)  # type: ignore[union-attr]
         chosen = [pictures[i] for i in ids]
         self._offline = (stamp, chosen)
@@ -327,9 +357,11 @@ class Player:
             note = self._note_step(start=False)
             notes_waiting = len(self.notes.waiting())
             cur = self._now()
-            nxt = self.catalog.get(self.cycle.peek_next() or "") if cur else None
+            nxt = self._entry(self.cycle.peek_next() or "") if cur else None
             offline_entries = self._offline_entries()
             albums_on = dict(self._albums)
+            showing = [o.name for o, _ in self.occasions.today()]
+            owners = self.occasions.album_owners()
             display, transition = self.cycle.display_seconds, self.transition
         entries = self.catalog.entries()
         counts: dict[str, dict[str, int]] = {name: {s.value: 0 for s in Status} for name in self.catalog.albums()}
@@ -350,7 +382,11 @@ class Player:
         return {
             "now": _ui_item(cur[1], cur[0]) if cur else None,
             "next": _ui_item(nxt) if nxt is not None and nxt.status is Status.READY else None,
-            "albums": [{"name": name, "enabled": albums_on.get(name, True), **c} for name, c in sorted(counts.items())],
+            "albums": [
+                {"name": name, "enabled": albums_on.get(name, True), "occasion": owners.get(name), **c}
+                for name, c in sorted(counts.items())
+            ],
+            "occasions": {"showing": showing, "special_day": bool(self._special)},
             "rejected": rejected,
             "work": {
                 "current": {"path": work[0], "started_at": work[1]} if work else None,

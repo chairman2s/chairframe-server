@@ -56,7 +56,7 @@ header .ver { color: var(--muted); font-size: .8rem; }
 }
 @media (max-width: 779px) {
   .col { display: contents; }
-  #c-now { order: 1; } #c-albums { order: 2; } #c-status { order: 3; } #c-set { order: 4; } #c-rej { order: 6; } #c-living { order: 5; }
+  #c-now { order: 1; } #c-albums { order: 2; } #c-occ { order: 3; } #c-status { order: 4; } #c-set { order: 5; } #c-living { order: 6; } #c-rej { order: 7; }
 }
 .card { background: var(--card); border-radius: var(--radius); padding: 16px; box-shadow: var(--shadow); border: 1px solid var(--line); min-width: 0; }
 .muted { color: var(--muted); }
@@ -127,6 +127,19 @@ header .ver { color: var(--muted); font-size: .8rem; }
 .photo:disabled { opacity: .6; cursor: default; }
 #living { margin-top: 10px; } #livingAlbum { margin-top: 8px; }
 summary { cursor: pointer; font-weight: 500; }
+
+/* Special days */
+.occ > li { flex-wrap: wrap; }
+.occ .when { font-variant-numeric: tabular-nums; }
+.occ .today .name { color: var(--accent); }
+.mark { font-size: .72rem; padding: 1px 8px; border-radius: 999px; font-weight: 500; white-space: nowrap; background: var(--accent-soft); color: var(--accent); }
+.mark.wait { background: var(--warn-soft); color: var(--warn); }
+.mark.fail { background: var(--bad-soft); color: var(--bad); }
+.occnow { margin: 10px 0 4px; padding: 10px 12px; border-radius: 10px; background: var(--accent-soft); display: flex; gap: 10px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+#occForm { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+#occForm h3 { font-size: 1rem; margin-bottom: 10px; }
+input[type=text] { padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); min-height: 42px; width: 100%; max-width: 22em; }
+#occDay { width: 5em; } #occBorn { width: 7em; }
 
 /* Settings */
 form .row { display: grid; gap: 4px; margin-bottom: 14px; }
@@ -253,6 +266,52 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
         <h2 id="h-albums">Albums</h2>
         <ul class="list" id="albums"></ul>
         <div class="empty" id="albumsEmpty" hidden>No albums yet. Put album folders in the library.</div>
+      </section>
+
+      <section class="card" id="c-occ" aria-labelledby="h-occ">
+        <h2 id="h-occ">Special days</h2>
+        <div class="small muted">On a special day the frame shows only that day's scene and pictures, from midnight to midnight. An album you attach to a day plays only on that day.</div>
+        <div class="occnow" id="occNow" hidden><span id="occNowText"></span><button class="btn sm" type="button" id="occStop" hidden>Stop showing</button></div>
+        <ul class="list occ" id="occList"></ul>
+        <div class="btns">
+          <button class="btn sm" type="button" id="occMore" aria-controls="occList"></button>
+          <button class="btn sm" type="button" id="occAdd" aria-controls="occForm">Add a day…</button>
+        </div>
+        <form id="occForm" hidden novalidate>
+          <h3 id="occFormTitle"></h3>
+          <div class="row" id="occNameRow">
+            <label for="occName">Name</label>
+            <input id="occName" type="text" maxlength="60" autocomplete="off" placeholder="Emma">
+          </div>
+          <div class="row" id="occDateRow">
+            <label for="occDay">Date</label>
+            <div class="field">
+              <input id="occDay" type="number" inputmode="numeric" min="1" max="31" aria-label="Day">
+              <select id="occMonth" aria-label="Month"></select>
+            </div>
+          </div>
+          <div class="row" id="occBornRow">
+            <label for="occBorn">Year of birth</label>
+            <div class="field"><input id="occBorn" type="number" inputmode="numeric" min="1900" placeholder="optional"></div>
+            <div class="small muted">For a birthday: the scene then shows the age.</div>
+          </div>
+          <div class="row">
+            <label for="occScene">Scene</label>
+            <select id="occScene"></select>
+            <div class="small muted">A moving picture the server draws for the day, made a few days before.</div>
+          </div>
+          <div class="row">
+            <label for="occAlbum">Album</label>
+            <select id="occAlbum"></select>
+            <div class="small muted">Your own pictures for the day. The album then plays only on that day.</div>
+          </div>
+          <div class="field">
+            <button class="btn primary" type="submit" id="occSave">Save</button>
+            <button class="btn" type="button" id="occTry" title="Shows it on the frame now, for 15 minutes">Show now</button>
+            <button class="btn" type="button" id="occDelete">Delete</button>
+            <button class="btn" type="button" id="occCancel">Cancel</button>
+          </div>
+        </form>
       </section>
 
       <section class="card" id="c-status" aria-labelledby="h-status">
@@ -527,6 +586,7 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
 
   function albumCounts(a) {
     const parts = [`${a.ready} ready`];
+    if (a.occasion) parts.push(" · ", el("span", "", `only on ${a.occasion}`));
     if (a.waiting) parts.push(" · ", el("span", "warn-n", `${a.waiting} waiting`));
     if (a.rejected) parts.push(" · ", el("span", "bad-n", `${a.rejected} rejected`));
     return parts;
@@ -696,6 +756,135 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
   }
   $("living").addEventListener("toggle", () => { if ($("living").open) loadPhotos(); });
   $("livingAlbum").addEventListener("change", drawPhotos);
+
+  // ---- special days ----
+  const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+  const OCC_SHOW = 8;
+  let occ = null, occAll = false, occEditing = null, occBusy = false, occAt = 0;
+  const SCENE_MARK = { ready: ["Scene ready", ""], making: ["Making the scene…", " wait"], waiting: ["Scene to be made", " wait"], failed: ["Scene failed", " fail"] };
+
+  async function loadOccasions() {
+    if (occBusy) return;
+    occBusy = true;
+    try { showOccasions(await api("GET", "/api/ui/occasions")); }
+    catch { /* the status poll shows a lost connection */ }
+    finally { occBusy = false; }
+  }
+  function when(iso) {
+    if (!iso) return "not in the next years";
+    const d = new Date(iso + "T12:00:00"), today = new Date(occ.today + "T12:00:00");
+    const days = Math.round((d - today) / 86400000);
+    const text = d.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "long", year: d.getFullYear() !== today.getFullYear() ? "numeric" : undefined });
+    return days === 0 ? `Today, ${text}` : days === 1 ? `Tomorrow, ${text}` : days < 7 ? `${text} (in ${days} days)` : text;
+  }
+  function sceneTitle(id) { const sc = occ.scenes.find((x) => x.id === id); return sc ? sc.title : id; }
+  function showOccasions(o) {
+    occ = o; occAt = Date.now();
+    const p = o.preview, showing = o.occasions.filter((x) => x.showing);
+    $("occNow").hidden = !p && !showing.length;
+    $("occStop").hidden = !p;
+    if (p) {
+      const x = o.occasions.find((y) => y.id === p.id);
+      $("occNowText").textContent = `Showing ${x ? x.name : "a day"} now, until ${new Date((p.until + clockSkew) * 1000).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}`;
+    } else if (showing.length) {
+      const waits = showing.some((x) => x.scene_state === "making" || x.scene_state === "waiting");
+      $("occNowText").textContent = `Today: ${showing.map((x) => x.name).join(", ")}` + (waits && !(status && status.occasions && status.occasions.special_day) ? ". Its scene is being made; the usual pictures play until it is ready." : "");
+    }
+    const list = occAll ? o.occasions : o.occasions.filter((x) => x.enabled).slice(0, OCC_SHOW);
+    const frag = document.createDocumentFragment();
+    for (const x of list) {
+      const li = el("li", (x.enabled ? "" : "off") + (x.showing && !p ? " today" : ""));
+      const id = "oc-" + x.id;
+      const body = el("div", "grow");
+      const lab = el("label", "name", x.name); lab.htmlFor = id;
+      const line = el("div", "small muted when", when(x.next) + (x.age != null ? ` · turns ${x.age}` : ""));
+      const what = el("div", "small meta");
+      if (x.scene) what.append(el("span", "muted", sceneTitle(x.scene)));
+      if (x.album) what.append(el("span", "tag", x.album));
+      if (!x.scene && !x.album) what.append(el("span", "muted", "Nothing to show yet"));
+      const m = SCENE_MARK[x.scene_state];
+      if (m) { const mk = el("span", "mark" + m[1], m[0]); if (x.scene_error) mk.title = x.scene_error; what.append(mk); }
+      body.append(lab, line, what);
+      const edit = el("button", "btn sm", "Edit"); edit.type = "button";
+      edit.setAttribute("aria-label", `Edit ${x.name}`);
+      edit.addEventListener("click", () => openOccasion(x));
+      const sw = el("span", "switch");
+      const cb = el("input"); cb.type = "checkbox"; cb.id = id; cb.setAttribute("role", "switch"); cb.checked = x.enabled;
+      cb.addEventListener("change", () => occAct("PUT", `/api/ui/occasions/${encodeURIComponent(x.id)}`, { enabled: cb.checked }, cb).catch(() => { cb.checked = !cb.checked; }));
+      sw.append(cb, el("span"));
+      li.append(body, edit, sw);
+      frag.append(li);
+    }
+    $("occList").replaceChildren(frag);
+    const off = o.occasions.length - list.length;
+    $("occMore").textContent = occAll ? "Show fewer" : `Show all ${o.occasions.length}`;
+    $("occMore").hidden = !occAll && off === 0;
+  }
+  async function occAct(method, url, body, btn) {
+    if (btn) btn.disabled = true;
+    try { const o = await api(method, url, body); setConn(true); showOccasions(o); setTimeout(poll, 300); return o; }
+    catch (e) { if (e.http) banner(`Couldn't do that: ${e.message}`); else setConn(false); throw e; }
+    finally { if (btn) btn.disabled = false; }
+  }
+  function options(sel, items, none) {
+    sel.replaceChildren(...[["", none], ...items].map(([v, t]) => { const o = el("option", "", t); o.value = v; return o; }));
+  }
+  function openOccasion(x) {
+    occEditing = x;
+    const own = !x || !x.builtin;
+    $("occFormTitle").textContent = x ? x.name : "A new day";
+    $("occNameRow").hidden = $("occDateRow").hidden = $("occBornRow").hidden = !own;
+    $("occDelete").hidden = !x || x.builtin;
+    $("occTry").hidden = !x;
+    options($("occMonth"), MONTHS.map((m, i) => [String(i + 1).padStart(2, "0"), m]), "Month");
+    options($("occScene"), occ.scenes.map((sc) => [sc.id, sc.title]), "No scene");
+    options($("occAlbum"), occ.albums.map((a) => [a, a]), "No album");
+    const md = x && /^\d\d-\d\d$/.test(x.rule) ? x.rule.split("-") : ["", ""];
+    $("occName").value = x ? x.name : "";
+    $("occDay").value = md[1] ? +md[1] : "";
+    $("occMonth").value = md[0];
+    $("occBorn").value = x && x.born ? x.born : "";
+    $("occScene").value = x ? x.scene || "" : "birthday";
+    if (x && x.album && !occ.albums.includes(x.album)) $("occAlbum").append(Object.assign(el("option", "", `${x.album} (missing)`), { value: x.album }));
+    $("occAlbum").value = x ? x.album || "" : "";
+    $("occForm").hidden = false;
+    (own ? $("occName") : $("occScene")).focus();
+    $("occForm").scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }
+  function closeOccasion() { occEditing = null; $("occForm").hidden = true; }
+  $("occForm").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const x = occEditing, body = { scene: $("occScene").value || null, album: $("occAlbum").value || null };
+    if (!x || !x.builtin) {
+      const day = parseInt($("occDay").value, 10), month = $("occMonth").value, born = $("occBorn").value.trim();
+      body.name = $("occName").value.trim();
+      if (!body.name) { banner("Give the day a name."); $("occName").focus(); return; }
+      if (!month || !(day >= 1 && day <= 31)) { banner("Choose the day and the month."); $("occDay").focus(); return; }
+      body.rule = `${month}-${String(day).padStart(2, "0")}`;
+      body.born = born ? parseInt(born, 10) : null;
+    }
+    try {
+      if (x) await occAct("PUT", `/api/ui/occasions/${encodeURIComponent(x.id)}`, body, $("occSave"));
+      else await occAct("POST", "/api/ui/occasions", body, $("occSave"));
+      closeOccasion();
+    } catch { /* shown */ }
+  });
+  $("occCancel").addEventListener("click", closeOccasion);
+  $("occDelete").addEventListener("click", async () => {
+    if (!occEditing) return;
+    try { await occAct("DELETE", `/api/ui/occasions/${encodeURIComponent(occEditing.id)}`, null, $("occDelete")); closeOccasion(); }
+    catch { /* shown */ }
+  });
+  $("occTry").addEventListener("click", async () => {
+    if (!occEditing) return;
+    try { await occAct("POST", `/api/ui/occasions/${encodeURIComponent(occEditing.id)}/preview`, null, $("occTry")); closeOccasion(); }
+    catch { /* shown */ }
+  });
+  $("occStop").addEventListener("click", () => occAct("DELETE", "/api/ui/occasions-preview", null, $("occStop")).catch(() => {}));
+  $("occAdd").addEventListener("click", () => { if (occ) openOccasion(null); });
+  $("occMore").addEventListener("click", () => { occAll = !occAll; if (occ) showOccasions(occ); });
+  setInterval(() => { if (!document.hidden && $("occForm").hidden && Date.now() - occAt > 30000) loadOccasions(); }, 5000);
+  loadOccasions();
 
   // ---- events ----
   $("next").addEventListener("click", () => act("POST", "/api/now/next", null, $("next")).catch(() => {}));

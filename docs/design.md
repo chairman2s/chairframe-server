@@ -265,3 +265,18 @@ Built in this order; each is useful on its own.
 - The choice is kept by library path (`living.json`), so it outlives a changed file. The still stays: the offline
   copy uses it, and the frame shows it until the video is ready or if it fails.
 - The model (99 MB) is in the Docker image, pinned by checksum. Without `DEPTH_MODEL` the feature is off.
+
+## Special days (2026-12-13)
+
+- A special day (`occasions.py`) has a date rule and shows a scene, an album, or both. Norwegian holidays and
+  special days are built in, the movable ones (Easter, Pentecost, Advent, Mother's and Father's Day) worked out
+  each year; people add their own fixed dates (birthdays, with a year of birth for the age). Saved in
+  `occasions.json`: one's own days, and only what was changed of the built-in ones.
+- On the day, from local midnight to midnight (the container's `TZ`), the cycle holds only that day's scenes and
+  album pictures; with nothing ready yet it stays the ordinary cycle. On other days the day's album is out of the
+  cycle and the offline copy. Decided with the user: the day takes over the frame; not mixed in.
+- Scenes (`scenes/`, one module each: Advent candles, birthday cake, 17. mai flags, Christmas tree, New Year
+  fireworks) are drawn with numpy and Pillow as 12 s seamless loops and made into video renditions by
+  `render.render_frames`, 6 days ahead, one at a time, in a background thread (2–5 minutes each). Adding a
+  scene is adding a module. The fonts (Noto Serif Display, OFL) are in the package.
+- "Show now" previews a day for 15 minutes, so a scene can be seen without waiting for its date.

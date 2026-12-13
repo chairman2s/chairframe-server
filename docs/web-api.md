@@ -17,8 +17,8 @@ Everything the page shows, in one call. The page polls it every 5 s.
   "next": {"id": "9a0b…", "title": "Tree", "album": "Christmas", "kind": "picture",
            "preview": "/media/img/9a0b….jpg"},
   "albums": [
-    {"name": "Christmas", "enabled": true, "ready": 40, "waiting": 2, "rejected": 3},
-    {"name": "Unsorted", "enabled": false, "ready": 1, "waiting": 0, "rejected": 0}
+    {"name": "Christmas", "enabled": true, "occasion": "Julaften", "ready": 40, "waiting": 2, "rejected": 3},
+    {"name": "Unsorted", "enabled": false, "occasion": null, "ready": 1, "waiting": 0, "rejected": 0}
   ],
   "rejected": [
     {"path": "Christmas/IMG_0001.jpg", "album": "Christmas", "reason": "not portrait",
@@ -33,6 +33,7 @@ Everything the page shows, in one call. The page polls it every 5 s.
   "scan": {"last_at": 1764866000.0, "running": false},
   "frame": {"address": "192.168.1.41", "seen_at": 1764866790.0, "control_url": "http://192.168.1.41:2324/"},
   "notification": {"showing": {"title": "Door", "message": "Someone rang", "ends_at": 1764866830.0}, "waiting": 0},
+  "occasions": {"showing": ["3. søndag i advent"], "special_day": true},
   "server_time": 1764866800.0,
   "version": "0.1.0"
 }
@@ -47,7 +48,10 @@ Everything the page shows, in one call. The page polls it every 5 s.
   phone whose clock is off still shows the right "2 min ago".
 - `frame` is the address the frame last polled from (kept in memory only), and the link to eo1bian's own control
   page on it (brightness, sleep); `null` before the frame's first poll since the server started.
-- `albums` is sorted by name; `rejected` by path.
+- `albums` is sorted by name; `rejected` by path. `occasion` names the special day an album belongs to: it plays
+  only on that day.
+- `occasions.showing`: today's special days (or the one being shown for a test). `special_day` is true while they
+  have something ready to show, so only their scenes and albums play.
 - `reason` is one of `not portrait`, `too long`, `unreadable`.
 
 ## `POST /api/ui/albums/{name}`
@@ -71,7 +75,8 @@ The same endpoints the frame's control page uses. Return the new `status`.
 
 ## Renditions
 
-`GET /media/img/<key>.jpg`, `GET /media/img/<key>.poster.jpg`, `GET /media/vid/<key>.mp4`. Immutable (a
+`GET /media/img/<key>.jpg`, `GET /media/img/<key>.poster.jpg`, `GET /media/vid/<key>.mp4`, and scenes for special
+days at `GET /media/occ/vid/<key>.mp4` and `GET /media/occ/img/<key>.poster.jpg`. Immutable (a
 changed source gets a new key): served with `Cache-Control: public, max-age=31536000, immutable`.
 
 ## `GET /api/ui/photos`
@@ -92,3 +97,40 @@ false when the server has no depth model (`DEPTH_MODEL`).
 ## `PUT /api/ui/photos/{id}/living`
 
 Body `{"on": true}`. Returns the photos, as above. 404: no such photo; 409: not a ready picture; 503: no model.
+
+## Special days
+
+`GET /api/ui/occasions`:
+
+```json
+{
+  "today": "2026-12-13",
+  "preview": null,
+  "scenes": [{"id": "advent", "title": "Adventslys"}, {"id": "birthday", "title": "Bursdagskake"}],
+  "albums": ["Christmas", "Emma"],
+  "occasions": [
+    {"id": "advent3", "name": "3. søndag i advent", "rule": "advent:3", "scene": "advent", "album": null,
+     "enabled": true, "builtin": true, "born": null, "next": "2026-12-13", "age": null, "showing": true,
+     "scene_state": "ready", "scene_error": null},
+    {"id": "o3fa9c1b2d4", "name": "Emma", "rule": "03-02", "scene": "birthday", "album": "Emma",
+     "enabled": true, "builtin": false, "born": 2017, "next": "2027-03-02", "age": 10, "showing": false,
+     "scene_state": "later", "scene_error": null}
+  ]
+}
+```
+
+- Sorted by the next date. `rule`: `MM-DD`, `easter±N`, `advent:N` or `sunday:M:N` (the Nth Sunday of month M).
+- `scene_state` (`null` without a scene): `later` (made `MAKE_AHEAD_DAYS` = 6 days before), `waiting`, `making`,
+  `ready`, `failed` (then `scene_error` says why).
+- `preview`: `{"id": …, "until": <unix time>}` while one is shown for a test.
+
+Changes, each returning the same as `GET`:
+
+- `POST /api/ui/occasions` (201): `{"name", "rule", "scene"?, "album"?, "born"?}`: one's own day.
+- `PUT /api/ui/occasions/{id}`: any of `name`, `rule`, `scene`, `album`, `enabled`, `born`; built-in days take
+  only `scene`, `album`, `enabled`. `null` clears scene or album.
+- `DELETE /api/ui/occasions/{id}`: one's own only (409 for built-in days: switch them off).
+- `POST /api/ui/occasions/{id}/preview`: shows that day on the frame now, for 15 minutes, as if it were its day.
+  `DELETE /api/ui/occasions-preview` stops it.
+
+422: a bad name, date, scene or year of birth; 404: no such day.

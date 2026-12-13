@@ -78,7 +78,7 @@ def test_rejected_files_never_play(env):
         ("A/land.jpg", "not portrait"),
         ("A/long.mp4", "too long"),
     ]
-    assert st["albums"] == [{"name": "A", "enabled": True, "ready": 1, "waiting": 0, "rejected": 3}]
+    assert st["albums"] == [{"name": "A", "enabled": True, "occasion": None, "ready": 1, "waiting": 0, "rejected": 3}]
 
 
 def test_next_and_prev(env):
