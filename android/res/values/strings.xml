@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <string name="app_name">Photo frame</string>
+  <string name="admin_about">Lets the app turn the screen off at night. It asks for nothing else.</string>
+  <style name="Frame" parent="@android:style/Theme.Material.NoActionBar.Fullscreen">
+    <item name="android:windowBackground">@android:color/black</item>
+  </style>
+</resources>

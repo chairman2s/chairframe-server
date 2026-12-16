@@ -20,6 +20,8 @@ A self-hosted picture and video server for an Electric Objects EO1 frame running
 - [`docs/design.md`](docs/design.md): the v1 decisions: library and albums, portrait rule, renditions,
   playback, offline copy, web UI, deployment and switching the frame over.
 - [`GLOSSARY.md`](GLOSSARY.md): the project's terms (album, rendition, cycle, display time…).
+- [`android/`](android/README.md): the app for Android photo frames: the player page full screen, and the screen off at
+  night.
 - [`docs/adr/`](docs/adr/): decisions whose reasons should be kept.
 - [`docs/zimaos.md`](docs/zimaos.md): hosting on the ZimaCube: ZimaOS app format (`x-casaos`), the compose
   file, SSH, and what was checked on the device.

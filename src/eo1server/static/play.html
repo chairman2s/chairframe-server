@@ -32,6 +32,7 @@ html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor
 <script>
 (function () {
   "use strict";
+  var VERSION = "{{VERSION}}", started = new Date().getTime(); // the server fills it in
   var LOAD_MS = 60000, RETRY_MS = 10000;
   var shown = null;     // the layer on screen
   var shownKey = "";    // what it shows
@@ -91,6 +92,7 @@ html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor
     var v = document.createElement("video"), failed = false;
     v.muted = true; v.loop = true; v.autoplay = true;
     v.setAttribute("muted", ""); v.setAttribute("playsinline", "");
+    v.setAttribute("disableremoteplayback", ""); // or Android shows a cast button at a tap
     if (portrait()) v.className = "turned";
     v.addEventListener("playing", function () { reveal(key, layer, seconds); });
     v.onerror = function () { // cannot play it: its still picture instead
@@ -169,6 +171,10 @@ html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor
       var s;
       try { s = r.status === 200 && JSON.parse(r.responseText); } catch (e) { s = null; }
       if (!s) { again(RETRY_MS); return; }
+      if (s.page && s.page !== VERSION && new Date().getTime() - started > 60000) { // the server was updated
+        location.reload();
+        return;
+      }
       show(s.blank ? null : s.item, s.transition || 0);
       setOverlay(s.overlay);
       if (s.next && s.next.type === "image" && (!ahead || ahead.getAttribute("src") !== s.next.url)) {

@@ -61,6 +61,11 @@ class Player:
         self._lock = threading.RLock()
         self._albums: dict[str, bool] = {}  # only albums someone switched; new albums are on
         self.transition = config.default_transition_seconds
+        self.night_on, self.night_from, self.night_to = (
+            False,
+            "23:00",
+            "07:00",
+        )  # screen off (android/); the EO1 has its own
         self.clock_on = self.weather_on = False  # over the art on the player page (overlay.py); the EO1 has neither
         self.cycle = Cycle(config.default_display_seconds, now=clock, rng=self._rng)
         self._synced: tuple | None = None  # (catalog version, album switches version, occasions state) last synced
@@ -95,6 +100,9 @@ class Player:
                 float(s.get("transition_seconds", self.transition)), MIN_TRANSITION, MAX_TRANSITION
             )
             self.clock_on, self.weather_on = bool(s.get("clock", False)), bool(s.get("weather", False))
+            self.night_on = bool(s.get("night", False))
+            self.night_from = str(s.get("night_from", self.night_from))
+            self.night_to = str(s.get("night_to", self.night_to))
             try:
                 self.cycle = Cycle.from_dict(data["cycle"], now=self._clock, rng=self._rng)
             except Exception as e:  # an old or damaged cycle: start a fresh one
@@ -122,6 +130,9 @@ class Player:
             "transition_seconds": self.transition,
             "clock": self.clock_on,
             "weather": self.weather_on,
+            "night": self.night_on,
+            "night_from": self.night_from,
+            "night_to": self.night_to,
         }
 
     def _save_quietly(self) -> None:
@@ -277,6 +288,9 @@ class Player:
         transition_seconds: float | None = None,
         clock: bool | None = None,
         weather: bool | None = None,
+        night: bool | None = None,
+        night_from: str | None = None,
+        night_to: str | None = None,
     ) -> None:
         with self._lock:
             if display_seconds is not None:
@@ -287,6 +301,12 @@ class Player:
                 self.clock_on = clock
             if weather is not None:
                 self.weather_on = weather
+            if night is not None:
+                self.night_on = night
+            if night_from is not None:
+                self.night_from = night_from
+            if night_to is not None:
+                self.night_to = night_to
             self._save_quietly()
 
     # ---- what the frame reads ----

@@ -4,6 +4,7 @@ renditions themselves."""
 from __future__ import annotations
 
 import base64
+import hashlib
 import hmac
 import io
 import json
@@ -31,6 +32,7 @@ from .player import MAX_DISPLAY, MAX_TRANSITION, MIN_DISPLAY, MIN_TRANSITION, Pl
 log = logging.getLogger(__name__)
 
 _RENDITION_NAME = re.compile(r"^[0-9a-f]{20}(?:\.poster)?\.(?:jpg|mp4)$")
+_TIME = r"^([01][0-9]|2[0-3]):[0-5][0-9]$"
 _IMMUTABLE = {"Cache-Control": "public, max-age=31536000, immutable"}
 _NO_STORE = {"Cache-Control": "no-store"}
 
@@ -159,6 +161,9 @@ class Settings(BaseModel):
     transition_seconds: float | None = Field(None, ge=MIN_TRANSITION, le=MAX_TRANSITION)
     clock: bool | None = None
     weather: bool | None = None
+    night: bool | None = None
+    night_from: str | None = Field(None, pattern=_TIME)
+    night_to: str | None = Field(None, pattern=_TIME)
 
 
 def create_app(
@@ -204,6 +209,9 @@ def create_app(
     app = FastAPI(title="eo1bian-server", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.catalog, app.state.player = catalog, player
     static = files("eo1server") / "static"
+    play_page = (static / "play.html").read_bytes()
+    play_version = hashlib.sha256(play_page).hexdigest()[:12]  # when it changes, open pages load the new one
+    play_page = play_page.replace(b"{{VERSION}}", play_version.encode())
 
     # ---- the frame ----
 
@@ -221,11 +229,19 @@ def create_app(
         state = frame_show.frame_state(watching=page)
         # Only for the page: the EO1's player draws no overlay. Left out while a notification shows, which fills the
         # screen with its own text; null when it is switched off.
+        if page:
+            state["page"] = play_version
         if page and frame_show.notes.showing(start=False) is None:
             on = frame_show.clock_on or frame_show.weather_on
             weather = latest_weather.view() if frame_show.weather_on else None
             state["overlay"] = {"clock": frame_show.clock_on, "weather": weather} if on else None
         return _json(state)
+
+    @app.get("/api/frame/screen")
+    def frame_screen(scr: str | None = None) -> Response:
+        """For the Android app (android/): when to have the screen off, in the frame's own time. null: never."""
+        s = show(screen_orientation(scr))
+        return _json({"night": {"from": s.night_from, "to": s.night_to} if s.night_on else None})
 
     @app.get("/api/frame/playlist")
     def frame_playlist(scr: str | None = None) -> Response:
@@ -359,7 +375,7 @@ def create_app(
     def play() -> Response:
         """The player for frames with a web browser (docs/play.md)."""
         return Response(
-            (static / "play.html").read_bytes(),
+            play_page,
             media_type="text/html; charset=utf-8",
             headers={"Cache-Control": "no-cache"},
         )

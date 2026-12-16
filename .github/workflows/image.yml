@@ -32,6 +32,16 @@ jobs:
       - name: Tests
         run: uv run pytest
 
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # The runner has a JDK and the SDK. This only checks that it builds: the key is thrown away, so the app on a frame
+      # is built by hand.
+      - name: Build the photo frame app
+        run: |
+          ANDROID_JAR="$(ls "$ANDROID_HOME"/platforms/*/android.jar | sort -V | tail -1)" ./android/build.sh
+
   image:
     needs: test
     if: github.event_name != 'pull_request'
