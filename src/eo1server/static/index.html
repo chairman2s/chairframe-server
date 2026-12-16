@@ -92,6 +92,8 @@ header .ver { color: var(--muted); font-size: .8rem; }
 .nextup { display: flex; gap: 12px; align-items: center; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
 .nextup .thumb { flex: none; width: 40px; aspect-ratio: 9/16; border-radius: 3px; overflow: hidden; background: #0b0d10; }
 .nextup .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.landscape .frame { width: clamp(160px, 45vw, 260px); aspect-ratio: 16 / 10; }
+.landscape .nextup .thumb { width: 64px; aspect-ratio: 16 / 10; }
 .nextup .t { font-weight: 500; overflow-wrap: anywhere; }
 
 /* Albums */
@@ -185,6 +187,10 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
     <img src="icon.svg" alt="">
     <h1>EO1 server</h1>
     <span class="ver" id="ver"></span>
+    <select id="show" aria-label="Frames to show">
+      <option value="portrait">Portrait frames</option>
+      <option value="landscape">Landscape frames</option>
+    </select>
     <span class="conn" id="conn"><span class="dot"></span><span id="connText">Connecting…</span></span>
     <a class="framelink" id="frameLink" target="_blank" rel="noopener" hidden title="Brightness, sleep and the frame's own settings">Frame page ↗</a>
   </header>
@@ -364,6 +370,9 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
   const rows = new Map(); // album name -> its row
   let settingsDirty = false, rejAll = false, rejKey = "", albumKey = "", refreshAtZero = true;
   const pending = new Set();
+  const showSel = $("show"); // which frames the page is about: each orientation has its own show
+  if (location.hash === "#landscape") showSel.value = "landscape";
+  const ofShow = (url) => `${url}?orientation=${showSel.value}`;
 
   // ---- formatting ----
   const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
@@ -445,7 +454,7 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
       inflight = true;
       const done = actionsDone;
       let s = null;
-      try { s = await api("GET", "/api/ui/status"); setConn(true); }
+      try { s = await api("GET", ofShow("/api/ui/status")); setConn(true); }
       catch { setConn(false); }
       finally { inflight = false; }
       // an action ran meanwhile: its own reply is newer than this one
@@ -480,7 +489,9 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
     catch (e) { console.error(e); banner(`Something went wrong showing the status: ${e.message}`); }
   }
   function render(s) {
+    if (s.orientation && s.orientation !== showSel.value) return; // an answer from before the switch
     status = s;
+    document.body.classList.toggle("landscape", s.orientation === "landscape");
     if (typeof s.server_time === "number") clockSkew = Date.now() / 1000 - s.server_time; fetchedAt = performance.now(); refreshAtZero = !!(s.now && s.now.remaining_s > 1);
     $("ver").textContent = s.version ? `v${s.version}` : "";
     const frameUrl = safeUrl(s.frame && s.frame.control_url);
@@ -595,7 +606,7 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
   async function toggleAlbum(name, cb) {
     const want = cb.checked;
     pending.add(name); cb.disabled = true;
-    try { await act("POST", `/api/ui/albums/${encodeURIComponent(name)}`, { enabled: want }); }
+    try { await act("POST", ofShow(`/api/ui/albums/${encodeURIComponent(name)}`), { enabled: want }); }
     catch { cb.checked = !want; }
     finally { pending.delete(name); if (status) renderAlbums(); }
   }
@@ -887,8 +898,8 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
   loadOccasions();
 
   // ---- events ----
-  $("next").addEventListener("click", () => act("POST", "/api/now/next", null, $("next")).catch(() => {}));
-  $("prev").addEventListener("click", () => act("POST", "/api/now/prev", null, $("prev")).catch(() => {}));
+  $("next").addEventListener("click", () => act("POST", ofShow("/api/now/next"), null, $("next")).catch(() => {}));
+  $("prev").addEventListener("click", () => act("POST", ofShow("/api/now/prev"), null, $("prev")).catch(() => {}));
   $("rescan").addEventListener("click", async () => {
     const b = $("rescan");
     try {
@@ -914,7 +925,7 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
     const f = validate();
     if (!f.dOk || !f.tOk) return;
     try {
-      await act("PUT", "/api/ui/settings", { display_seconds: f.ds, transition_seconds: f.t }, $("save"));
+      await act("PUT", ofShow("/api/ui/settings"), { display_seconds: f.ds, transition_seconds: f.t }, $("save"));
       const now = readForm();
       settingsDirty = now.ds !== f.ds || now.t !== f.t; // typed on while saving: keep that
       $("saved").textContent = "Saved";
@@ -927,6 +938,12 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) clearTimeout(timer);
     else poll();
+  });
+  showSel.addEventListener("change", () => {
+    history.replaceState(null, "", showSel.value === "landscape" ? "#landscape" : location.pathname);
+    settingsDirty = false;
+    actionsDone++; // a status on its way is about the other show
+    poll();
   });
   setInterval(() => { if (!document.hidden) tick(); }, 1000);
   poll();

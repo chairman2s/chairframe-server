@@ -3,6 +3,10 @@
 The frame's own endpoints are in [`frame-contract.md`](frame-contract.md). These are the ones the server's web UI
 (`GET /`, a single page) uses. All JSON. No login: LAN only (see `design.md`).
 
+**Orientation:** `status`, `albums`, `settings`, `now/next` and `now/prev` are about the portrait show (the EO1's).
+Add `?orientation=landscape` for the landscape one. In `status`, `orientation` says which it is, and an album's
+`ready` counts the files that show can play.
+
 ## `GET /api/ui/status`
 
 Everything the page shows, in one call. The page polls it every 5 s.
@@ -21,8 +25,8 @@ Everything the page shows, in one call. The page polls it every 5 s.
     {"name": "Unsorted", "enabled": false, "occasion": null, "ready": 1, "waiting": 0, "rejected": 0}
   ],
   "rejected": [
-    {"path": "Christmas/IMG_0001.jpg", "album": "Christmas", "reason": "not portrait",
-     "detail": "landscape 4032×3024"}
+    {"path": "Christmas/IMG_0001.jpg", "album": "Christmas", "reason": "square",
+     "detail": "1080×1080"}
   ],
   "work": {
     "current": {"path": "Christmas/clip.mov", "started_at": 1764866700.0},
@@ -52,7 +56,7 @@ Everything the page shows, in one call. The page polls it every 5 s.
   only on that day.
 - `occasions.showing`: today's special days (or the one being shown for a test). `special_day` is true while they
   have something ready to show, so only their scenes and albums play.
-- `reason` is one of `not portrait`, `too long`, `unreadable`.
+- `reason` is one of `square`, `too long`, `unreadable`.
 
 ## `POST /api/ui/albums/{name}`
 

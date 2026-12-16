@@ -17,10 +17,10 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__, notecard, offline
-from .catalog import Catalog, Entry, Status
+from .catalog import Catalog, Entry, Status, can_live
 from .config import Config
 from .cycle import Cycle, Now
-from .models import Kind, SourceFile
+from .models import Kind, Orientation, SourceFile
 from .notify import Note, Notes
 from .occasions import Occasions
 
@@ -41,6 +41,8 @@ class UnknownAlbum(KeyError):
 
 
 class Player:
+    """One show: what frames of one orientation play, with its own cycle, album switches and timing."""
+
     def __init__(
         self,
         config: Config,
@@ -49,7 +51,9 @@ class Player:
         clock: Callable[[], float] = time.time,
         rng: random.Random | None = None,
         occasions: Occasions | None = None,
+        orientation: Orientation = Orientation.PORTRAIT,
     ) -> None:
+        self.orientation = orientation
         self.config, self.catalog, self._clock = config, catalog, clock
         self.occasions = occasions or Occasions(config, clock=clock)
         self._special: dict[str, Entry] = {}  # today's scenes, as entries the cycle can hold
@@ -70,7 +74,8 @@ class Player:
 
     @property
     def _path(self) -> Path:
-        return self.config.data_dir / "state.json"
+        name = "state.json" if self.orientation is Orientation.PORTRAIT else f"state-{self.orientation}.json"
+        return self.config.data_dir / name
 
     def load(self) -> None:
         try:
@@ -117,6 +122,10 @@ class Player:
 
     # ---- the cycle ----
 
+    def _plays(self, e: Entry) -> bool:
+        """Ready, and the shape of this show's screen."""
+        return e.status is Status.READY and e.rendition is not None and e.rendition.orientation is self.orientation
+
     def _enabled(self, album: str) -> bool:
         return self._albums.get(album, True)
 
@@ -139,7 +148,7 @@ class Player:
         return [
             e
             for e in self.catalog.entries()
-            if e.status is Status.READY and self._enabled(e.source.album) and e.source.album not in claimed
+            if self._plays(e) and self._enabled(e.source.album) and e.source.album not in claimed
         ]
 
     def _occasion_entries(self) -> list[Entry]:
@@ -149,14 +158,14 @@ class Player:
         albums = {o.album for o, _ in today if o.album}
         for o, day in today:
             r = self.occasions.scene_for(o, day)
-            if r is not None:
+            if r is not None and r.orientation is self.orientation:
                 # A scene is no source file, but the cycle and the frame only need an id, a title and a rendition.
                 name = r.file.rsplit("/", 1)[-1].split(".", 1)[0]
                 title = o.name.replace("/", "-").replace("_", " ")
                 rel = f"~occasions/{name}/{title}.scene"  # the title is the file name without its ending
                 out.append(Entry(SourceFile(rel, o.name, r.size, 0), Status.READY, r))
         if albums:
-            out += [e for e in self.catalog.entries() if e.status is Status.READY and e.source.album in albums]
+            out += [e for e in self.catalog.entries() if self._plays(e) and e.source.album in albums]
         return out
 
     def _entry(self, key: str) -> Entry | None:
@@ -270,10 +279,10 @@ class Player:
         f = self._frame
         return f[0] if f and self._clock() - f[1] < 3 * self.config.poll_ms / 1000 + 30 else None
 
-    def frame_state(self) -> dict[str, Any]:
-        """GET /api/frame/state."""
+    def frame_state(self, *, watching: bool = False) -> dict[str, Any]:
+        """GET /api/frame/state. watching: a player page that only follows along, so it starts no notification."""
         with self._lock:
-            note = self._note_step(start=True)  # the frame asks: its screen is on
+            note = self._note_step(start=not watching)  # the frame asks: its screen is on
             if note is not None:
                 return self._note_state(note)
             cur = self._now()
@@ -330,10 +339,10 @@ class Player:
     # ---- what the web UI reads ----
 
     def photos(self) -> dict[str, Any]:
-        """GET /api/ui/photos: the pictures, and which are living photos."""
+        """GET /api/ui/photos: the portrait pictures, and which are living photos."""
         items = []
         for e in self.catalog.entries():
-            if e.status is not Status.READY or not e.rendition or e.rendition.kind is not Kind.PICTURE:
+            if not can_live(e) or not e.rendition:
                 continue
             on = self.catalog.is_living(e)
             state = "off" if not on else "ready" if e.living else "failed" if e.living_error else "waiting"
@@ -367,7 +376,9 @@ class Player:
         counts: dict[str, dict[str, int]] = {name: {s.value: 0 for s in Status} for name in self.catalog.albums()}
         rejected = []
         for e in entries:
-            counts.setdefault(e.source.album, {s.value: 0 for s in Status})[e.status.value] += 1
+            count = counts.setdefault(e.source.album, {s.value: 0 for s in Status})
+            if e.status is not Status.READY or self._plays(e):  # ready: the ones this show can play
+                count[e.status.value] += 1
             if e.status is Status.REJECTED and e.rejection:
                 rejected.append(
                     {
@@ -380,6 +391,7 @@ class Player:
         rejected.sort(key=lambda r: r["path"])
         work, waiting = self.catalog.work()
         return {
+            "orientation": self.orientation.value,
             "now": _ui_item(cur[1], cur[0]) if cur else None,
             "next": _ui_item(nxt) if nxt is not None and nxt.status is Status.READY else None,
             "albums": [

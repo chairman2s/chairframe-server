@@ -68,15 +68,15 @@ def test_titles_from_filenames(env):
 
 def test_rejected_files_never_play(env):
     client, fill, *_ = env
-    fill("A/land.jpg", "A/long.mp4", "A/bad.jpg", "A/ok.jpg")
+    fill("A/square.jpg", "A/long.mp4", "A/bad.jpg", "A/ok.jpg")
     for _ in range(4):
         assert client.get("/api/frame/state").json()["item"]["title"] == "ok"
         client.post("/api/now/next")
     st = client.get("/api/ui/status").json()
     assert [(r["path"], r["reason"]) for r in st["rejected"]] == [
         ("A/bad.jpg", "unreadable"),
-        ("A/land.jpg", "not portrait"),
         ("A/long.mp4", "too long"),
+        ("A/square.jpg", "square"),
     ]
     assert st["albums"] == [{"name": "A", "enabled": True, "occasion": None, "ready": 1, "waiting": 0, "rejected": 3}]
 

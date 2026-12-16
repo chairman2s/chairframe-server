@@ -1,4 +1,4 @@
-"""Probing source files and deciding whether they may play (the portrait rule, the too-long rule).
+"""Probing source files and deciding whether they may play (the square rule, the too-long rule).
 
 Owned by the media work. Contract (other modules rely on exactly this):
 
@@ -12,7 +12,7 @@ Owned by the media work. Contract (other modules rely on exactly this):
         Raises UnreadableError(detail) for unknown types, zero-length files, and anything that cannot be decoded.
 
     check(info: MediaInfo, limits: Limits) -> Rejection | None
-        Pure. NOT_PORTRAIT for landscape or square ("landscape 4032×3024", "square 1080×1080");
+        Pure. SQUARE for pictures that fit neither a portrait nor a landscape frame ("1080×1080");
         TOO_LONG for a VIDEO whose duration exceeds limits.max_video_seconds ("2 min 14 s, the limit is 60 s").
         None when the file may play. (The rendition-size limit is checked after rendering, see render.py.)
 
@@ -96,9 +96,8 @@ def probe(path: Path) -> MediaInfo:
 
 
 def check(info: MediaInfo, limits: Limits) -> Rejection | None:
-    w, h = info.width, info.height
-    if not info.portrait:
-        return Rejection(RejectReason.NOT_PORTRAIT, f"{'square' if w == h else 'landscape'} {w}×{h}")
+    if info.square:
+        return Rejection(RejectReason.SQUARE, f"{info.width}×{info.height}")
     limit = limits.max_video_seconds
     if info.kind is Kind.VIDEO and info.duration is not None and info.duration > limit:
         shown = format_seconds(info.duration)

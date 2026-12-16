@@ -24,7 +24,7 @@ from pathlib import Path
 from . import library, living, media
 from . import render as render_mod
 from .config import Config
-from .models import Kind, MediaInfo, Rejection, RejectReason, Rendition, SourceFile
+from .models import Kind, MediaInfo, Orientation, Rejection, RejectReason, Rendition, SourceFile
 
 log = logging.getLogger(__name__)
 
@@ -71,7 +71,14 @@ _LIVING_PRIORITY = 2
 
 
 class NotAPhoto(ValueError):
-    """Only ready pictures can be living photos."""
+    """Only ready portrait pictures can be living photos (living.py draws them for a portrait screen)."""
+
+
+def can_live(e: Entry) -> bool:
+    r = e.rendition
+    return (
+        e.status is Status.READY and r is not None and r.kind is Kind.PICTURE and r.orientation is Orientation.PORTRAIT
+    )
 
 
 def _mb(n: int) -> str:
@@ -307,7 +314,7 @@ class Catalog:
         """Switches a photo's living version on (it is made in the background) or off. KeyError, NotAPhoto."""
         with self._lock:
             e = self._entries[key]
-            if on and (e.status is not Status.READY or not e.rendition or e.rendition.kind is not Kind.PICTURE):
+            if on and not can_live(e):
                 raise NotAPhoto(e.source.rel)
             before = set(self._living_on)
             (self._living_on.add if on else self._living_on.discard)(e.source.rel)
@@ -341,8 +348,7 @@ class Catalog:
     def _follow_living(self, e: Entry) -> None:
         """Brings an entry in line with its switch: uses the living photo, queues it, or drops it. Call with the
         lock held."""
-        wanted = e.source.rel in self._living_on and e.status is Status.READY and self.living_available
-        if not wanted or not e.rendition or e.rendition.kind is not Kind.PICTURE:
+        if not (e.source.rel in self._living_on and can_live(e) and self.living_available):
             e.living = None
             return
         if e.living or e.living_error:
@@ -573,7 +579,13 @@ def _entry_to_dict(e: Entry) -> dict:
     }
     if e.rendition:
         r = e.rendition
-        d["rendition"] = {"kind": r.kind.value, "file": r.file, "size": r.size, "poster": r.poster}
+        d["rendition"] = {
+            "kind": r.kind.value,
+            "file": r.file,
+            "size": r.size,
+            "poster": r.poster,
+            "orientation": r.orientation.value,
+        }
     if e.rejection:
         d["rejection"] = {"reason": e.rejection.reason.value, "detail": e.rejection.detail}
     return d
@@ -583,8 +595,10 @@ def _entry_from_dict(d: dict) -> Entry:
     sf = SourceFile(rel=d["rel"], album=d["album"], size=int(d["size"]), mtime_ns=int(d["mtime_ns"]))
     e = Entry(sf, Status(d["status"]))
     if r := d.get("rendition"):
-        e.rendition = Rendition(Kind(r["kind"]), r["file"], int(r["size"]), r.get("poster"))
+        shape = Orientation(r.get("orientation", "portrait"))  # older catalogs only had portrait ones
+        e.rendition = Rendition(Kind(r["kind"]), r["file"], int(r["size"]), r.get("poster"), shape)
     if j := d.get("rejection"):
+        # An older catalog's "not portrait" is a ValueError here: load() skips it, and the scan tries the file again.
         e.rejection = Rejection(RejectReason(j["reason"]), j["detail"])
     if e.status is Status.READY and e.rendition is None:
         raise ValueError("ready without a rendition")

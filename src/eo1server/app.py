@@ -24,6 +24,7 @@ from pydantic import AwareDatetime, BaseModel, Field, model_validator
 from . import frame_agent, notify, skycard, weathercard
 from .catalog import Catalog, NotAPhoto
 from .config import Config
+from .models import Orientation
 from .occasions import BadOccasion
 from .player import MAX_DISPLAY, MAX_TRANSITION, MIN_DISPLAY, MIN_TRANSITION, Player, UnknownAlbum
 
@@ -159,18 +160,29 @@ class Settings(BaseModel):
 
 
 def create_app(
-    config: Config, *, catalog: Catalog | None = None, player: Player | None = None, background: bool = True
+    config: Config,
+    *,
+    catalog: Catalog | None = None,
+    player: Player | None = None,
+    landscape: Player | None = None,
+    background: bool = True,
 ) -> FastAPI:
     """`background=False` runs no scanner or worker threads (for tests, which drive the catalog themselves)."""
     catalog = catalog or Catalog(config)
     player = player or Player(config, catalog)
     occasions = player.occasions
+    # The landscape show shares the library and the special days, and has its own cycle, album switches and timing.
+    landscape = landscape or Player(config, catalog, occasions=occasions, orientation=Orientation.LANDSCAPE)
+
+    def show(orientation: Orientation) -> Player:
+        return landscape if orientation is Orientation.LANDSCAPE else player
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         config.cache_dir.mkdir(parents=True, exist_ok=True)
         catalog.load()
         player.load()
+        landscape.load()
         occasions.load()
         if background:
             catalog.start()
@@ -182,6 +194,7 @@ def create_app(
             occasions.stop()
             catalog.stop()  # joins the threads (if any) and saves the catalog
             player.save()
+            landscape.save()
 
     app = FastAPI(title="eo1bian-server", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.catalog, app.state.player = catalog, player
@@ -194,24 +207,27 @@ def create_app(
         return {"ok": True}
 
     @app.get("/api/frame/state")
-    def frame_state(request: Request, scr: str | None = None) -> Response:
-        if request.client:  # where the frame is: the web UI links to its own control page
-            player.saw_frame(request.client.host)
-        return _json(player.frame_state())
+    def frame_state(request: Request, scr: str | None = None, client: str = "") -> Response:
+        """`scr` picks the show. client=page is the player page (/play): it must not pass for the EO1, whose
+        address, notifications and control page the portrait show keeps track of."""
+        frame_show, page = show(screen_orientation(scr)), client == "page"
+        if request.client and not page:  # where the frame is: the web UI links to its own control page
+            frame_show.saw_frame(request.client.host)
+        return _json(frame_show.frame_state(watching=page))
 
     @app.get("/api/frame/playlist")
     def frame_playlist(scr: str | None = None) -> Response:
-        return _json(player.playlist())
+        return _json(show(screen_orientation(scr)).playlist())
 
     @app.post("/api/now/next")
-    def now_next() -> Response:
-        player.next()
-        return _json(player.status())
+    def now_next(orientation: Orientation = Orientation.PORTRAIT) -> Response:
+        show(orientation).next()
+        return _json(show(orientation).status())
 
     @app.post("/api/now/prev")
-    def now_prev() -> Response:
-        player.prev()
-        return _json(player.status())
+    def now_prev(orientation: Orientation = Orientation.PORTRAIT) -> Response:
+        show(orientation).prev()
+        return _json(show(orientation).status())
 
     @app.get("/media/{folder}/{name}")
     def rendition(folder: str, name: str) -> FileResponse:
@@ -313,6 +329,15 @@ def create_app(
             headers={"Cache-Control": "no-cache"},
         )
 
+    @app.get("/play", response_class=HTMLResponse)
+    def play() -> Response:
+        """The player for frames with a web browser (docs/play.md)."""
+        return Response(
+            (static / "play.html").read_bytes(),
+            media_type="text/html; charset=utf-8",
+            headers={"Cache-Control": "no-cache"},
+        )
+
     @app.get("/icon.svg")
     def icon() -> Response:
         return Response(
@@ -322,16 +347,16 @@ def create_app(
         )
 
     @app.get("/api/ui/status")
-    def ui_status() -> Response:
-        return _json(player.status())
+    def ui_status(orientation: Orientation = Orientation.PORTRAIT) -> Response:
+        return _json(show(orientation).status())
 
     @app.post("/api/ui/albums/{name:path}")
-    def ui_album(name: str, body: AlbumSwitch) -> Response:
+    def ui_album(name: str, body: AlbumSwitch, orientation: Orientation = Orientation.PORTRAIT) -> Response:
         try:
-            player.set_album(name, body.enabled)
+            show(orientation).set_album(name, body.enabled)
         except UnknownAlbum:
             raise HTTPException(404, f"no album called {name!r}") from None
-        return _json(player.status())
+        return _json(show(orientation).status())
 
     @app.get("/api/ui/photos")
     def ui_photos() -> Response:
@@ -346,7 +371,7 @@ def create_app(
         except KeyError:
             raise HTTPException(404, "no such photo") from None
         except NotAPhoto:
-            raise HTTPException(409, "only pictures that are ready can be living photos") from None
+            raise HTTPException(409, "only portrait pictures that are ready can be living photos") from None
         return _json(player.photos())
 
     # ---- occasions (occasions.py) ----
@@ -404,15 +429,21 @@ def create_app(
         return occasions_view()
 
     @app.put("/api/ui/settings")
-    def ui_settings(body: Settings) -> Response:
-        player.set_settings(body.display_seconds, body.transition_seconds)
-        return _json(player.status())
+    def ui_settings(body: Settings, orientation: Orientation = Orientation.PORTRAIT) -> Response:
+        show(orientation).set_settings(body.display_seconds, body.transition_seconds)
+        return _json(show(orientation).status())
 
     @app.post("/api/ui/rescan")
     def ui_rescan() -> Response:
         return _json({"started": catalog.request_rescan()})
 
     return app
+
+
+def screen_orientation(scr: str | None) -> Orientation:
+    """From the frame's "WIDTHxHEIGHT". Portrait, the EO1's, when it is missing or makes no sense."""
+    m = re.fullmatch(r"(\d{1,5})x(\d{1,5})", scr or "")
+    return Orientation.LANDSCAPE if m and int(m[1]) > int(m[2]) else Orientation.PORTRAIT
 
 
 def _json(data: Any) -> Response:
