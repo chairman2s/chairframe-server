@@ -14,7 +14,7 @@ rm -rf build && mkdir -p build/gen build/classes build/test
 "$BT/aapt2" compile --dir res -o build/res.zip
 # Target 28: newer targets restrict starting things from the background, for no gain on a frame
 "$BT/aapt2" link -o build/base.apk -I "$JAR" --manifest AndroidManifest.xml build/res.zip --java build/gen \
-  --min-sdk-version 26 --target-sdk-version 28 --version-code 1 --version-name 1.0
+  --min-sdk-version 26 --target-sdk-version 28 --version-code 2 --version-name 1.1
 
 find src build/gen -name '*.java' -print0 | xargs -0 javac -Xlint:-options --release 11 -classpath "$JAR" -d build/classes
 

@@ -22,6 +22,8 @@ import android.util.Log;
 import android.view.Display;
 import android.view.WindowManager;
 
+import org.json.JSONObject;
+
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
@@ -29,8 +31,8 @@ import java.net.URL;
 import java.util.Calendar;
 
 /**
- * Turns the screen off at night and on in the morning. It asks the server for the hours and keeps them, so they also
- * hold while the server is away. The frame runs on mains power, so the CPU stays awake with the screen off.
+ * Turns the screen off at night and on in the morning. It asks the server for the hours (and for the dashboard that
+ * MainActivity shows) and keeps them, so they also hold while the server is away. The frame runs on mains power, so the CPU stays awake with the screen off.
  */
 public class ScreenService extends Service {
     private static final String TAG = "eo1frame";
@@ -161,7 +163,11 @@ public class ScreenService extends Service {
             String server = prefs.server();
             if (!server.isEmpty()) {
                 try {
-                    Night n = Night.parse(get(server + "/api/frame/screen?scr=" + screenSize()));
+                    String answer = get(server + "/api/frame/screen?scr=" + screenSize());
+                    JSONObject all = new JSONObject(answer);
+                    String url = all.isNull("dashboard") ? "" : all.getString("dashboard");
+                    if (!url.equals(prefs.dashboard())) prefs.setDashboard(url);
+                    Night n = Night.parse(answer);
                     Night old = prefs.night();
                     if (n.from != old.from || n.to != old.to) {
                         prefs.setNight(n);

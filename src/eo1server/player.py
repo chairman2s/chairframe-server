@@ -66,6 +66,7 @@ class Player:
             "23:00",
             "07:00",
         )  # screen off (android/); the EO1 has its own
+        self.dashboard = ""  # an address the Android app shows beside the photos
         self.clock_on = self.weather_on = False  # over the art on the player page (overlay.py); the EO1 has neither
         self.cycle = Cycle(config.default_display_seconds, now=clock, rng=self._rng)
         self._synced: tuple | None = None  # (catalog version, album switches version, occasions state) last synced
@@ -103,6 +104,7 @@ class Player:
             self.night_on = bool(s.get("night", False))
             self.night_from = str(s.get("night_from", self.night_from))
             self.night_to = str(s.get("night_to", self.night_to))
+            self.dashboard = str(s.get("dashboard", ""))
             try:
                 self.cycle = Cycle.from_dict(data["cycle"], now=self._clock, rng=self._rng)
             except Exception as e:  # an old or damaged cycle: start a fresh one
@@ -133,6 +135,7 @@ class Player:
             "night": self.night_on,
             "night_from": self.night_from,
             "night_to": self.night_to,
+            "dashboard": self.dashboard,
         }
 
     def _save_quietly(self) -> None:
@@ -291,6 +294,7 @@ class Player:
         night: bool | None = None,
         night_from: str | None = None,
         night_to: str | None = None,
+        dashboard: str | None = None,
     ) -> None:
         with self._lock:
             if display_seconds is not None:
@@ -307,6 +311,8 @@ class Player:
                 self.night_from = night_from
             if night_to is not None:
                 self.night_to = night_to
+            if dashboard is not None:
+                self.dashboard = dashboard
             self._save_quietly()
 
     # ---- what the frame reads ----

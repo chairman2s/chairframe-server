@@ -1,7 +1,8 @@
 # The photo frame app
 
 A small Android app (about 25 kB, no libraries) that makes an Android photo frame or tablet a frame for this server. It
-shows the player page ([`docs/play.md`](../docs/play.md)) full screen and turns the screen off at night.
+shows the player page ([`docs/play.md`](../docs/play.md)) full screen, with a Home Assistant dashboard a swipe away, and
+turns the screen off at night.
 
 Android 8 or newer. Tried on an Exibel (Clas Ohlson) Frameo frame: Rockchip RK3326, 1 GB RAM, Android 11.
 
@@ -46,6 +47,9 @@ To undo: `--ez home false`, or the menu, gives the home screen back, and
 - **A tap** hides or shows the clock and weather.
 - **Hold a finger on the screen** for 1.5 seconds for the menu: reload, server address, start with the
   frame, Wi-Fi, Android settings, Frameo.
+- **Swipe left** for the dashboard. **Bilder** at the top, or a swipe to the right from the left edge, goes back to the
+  photos; they also come back two minutes after the last touch. Set the dashboard's address in the server's web UI, and
+  log in on the frame the first time, with a user that is not an administrator: anyone at the frame can use it.
 - **Night:** set the hours in the server's web UI, under **Settings** for landscape frames. The app asks the server
   every 30 seconds and remembers the hours, so they also hold while the server is away. They are in the frame's own time.
 - **At night the power button** turns the screen on; it goes off again after five minutes without a touch. On the Exibel
@@ -56,10 +60,14 @@ To undo: `--ez home false`, or the menu, gives the home screen back, and
 
 | File | |
 |---|---|
-| `MainActivity.java` | The page in a WebView, the menu, trying again |
+| `MainActivity.java` | The photos, the dashboard beside them, swipes and the menu |
+| `Page.java` | One web page in a WebView, trying again when it fails |
 | `ScreenService.java` | Asks for the hours; turns the screen off (device admin) and on (wake lock) |
 | `Night.java` | The hours; tested by `test/NightTest.java` at each build |
 | `Prefs.java` | What survives a restart |
+
+The dashboard loads half a minute after the start, so that it opens at once, and sleeps while the photos show. The app
+turns on Home Assistant's own kiosk mode in it, which hides the sidebar and header.
 
 The service keeps the CPU awake with the screen off, so a frame should be on mains power. An alarm starts it again at the
 next change if Android has stopped it.

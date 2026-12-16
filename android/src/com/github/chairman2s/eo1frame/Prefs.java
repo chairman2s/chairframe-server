@@ -3,7 +3,7 @@ package com.github.chairman2s.eo1frame;
 import android.content.Context;
 import android.content.SharedPreferences;
 
-/** What survives a restart: the server's address, the night it last sent, and whether it is night now. */
+/** What survives a restart: the server's address, the night and the dashboard it last sent, and whether it is night now. */
 final class Prefs {
     private final SharedPreferences p;
 
@@ -34,6 +34,25 @@ final class Prefs {
 
     void setNight(Night n) {
         p.edit().putInt("from", n.from).putInt("to", n.to).apply();
+    }
+
+    /** The dashboard's address from the server, or "" for none. */
+    String dashboard() {
+        return p.getString("dashboard", "");
+    }
+
+    void setDashboard(String url) {
+        boolean web = url.startsWith("http://") || url.startsWith("https://");
+        p.edit().putString("dashboard", web ? url : "").apply();
+    }
+
+    /** Keep the listener somewhere: Android holds it only weakly. */
+    void listen(SharedPreferences.OnSharedPreferenceChangeListener l) {
+        p.registerOnSharedPreferenceChangeListener(l);
+    }
+
+    void unlisten(SharedPreferences.OnSharedPreferenceChangeListener l) {
+        p.unregisterOnSharedPreferenceChangeListener(l);
     }
 
     boolean dark() {
