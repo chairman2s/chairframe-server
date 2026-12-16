@@ -32,7 +32,8 @@ Everything the page shows, in one call. The page polls it every 5 s.
     "current": {"path": "Christmas/clip.mov", "started_at": 1764866700.0},
     "waiting": 2
   },
-  "settings": {"display_seconds": 900, "transition_seconds": 3.0, "clock": false, "weather": false},
+  "settings": {"display_seconds": 900, "transition_seconds": 3.0, "clock": false, "weather": false,
+               "night": false, "night_from": "23:00", "night_to": "07:00"},
   "offline": {"items": 120, "bytes": 98304000, "budget_bytes": 157286400},
   "scan": {"last_at": 1764866000.0, "running": false},
   "frame": {"address": "192.168.1.41", "seen_at": 1764866790.0, "control_url": "http://192.168.1.41:2324/"},
@@ -65,9 +66,9 @@ album. `{name}` is URL-encoded (album names have spaces).
 
 ## `PUT /api/ui/settings`
 
-Body: any of `{"display_seconds": 900, "transition_seconds": 3.0, "clock": true, "weather": true}`.
-`display_seconds` 10–86400, `transition_seconds` 0–10. `clock` and `weather`: over the art on the player page
-([`play.md`](play.md)). Returns the new `status`. 422 on values out of range.
+Body: any of the `settings` in `status`. `display_seconds` 10–86400, `transition_seconds` 0–10. `clock` and
+`weather`: over the art on the player page ([`play.md`](play.md)). `night`, `night_from` and `night_to` (`HH:MM`): when
+the Android app has the screen off. Returns the new `status`. 422 on values out of range.
 
 ## `POST /api/ui/rescan`
 

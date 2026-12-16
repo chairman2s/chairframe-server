@@ -119,6 +119,9 @@ def test_settings(env):
         "transition_seconds": 1.5,
         "clock": False,
         "weather": False,
+        "night": False,
+        "night_from": "23:00",
+        "night_to": "07:00",
     }
     st = client.get("/api/frame/state").json()
     assert st["transition"] == 1.5 and st["remaining_ms"] <= 60_000
