@@ -122,6 +122,7 @@ def test_settings(env):
         "night": False,
         "night_from": "23:00",
         "night_to": "07:00",
+        "dashboard": "",
     }
     st = client.get("/api/frame/state").json()
     assert st["transition"] == 1.5 and st["remaining_ms"] <= 60_000

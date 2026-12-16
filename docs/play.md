@@ -22,17 +22,18 @@ resolution the screen has. It is written for old browsers (plain ES5), because o
 `client=page`, so the server never mistakes it for the EO1 (its address, its notifications).
 
 On an Android frame, use the app in [`android/`](../android/README.md): it starts with the frame and turns the screen
-off at night. In another kiosk app, such as Fully Kiosk, use it as the start URL. With a Home Assistant dashboard as the start URL it can be
-the screensaver URL instead, but then a tap ends the screensaver rather than reaching the page.
+off at night. In another kiosk app, such as Fully Kiosk, use it as the start URL. With a Home Assistant dashboard as
+the start URL it can be the screensaver URL instead, but then a tap ends the screensaver rather than reaching the
+page.
 
 An open page loads itself again when the server has a newer one: `/api/frame/state` tells the page (`client=page`) its
 version in `page`.
 
-## Night
+## Night and dashboard
 
-Under **Settings** for landscape frames: when the screen is off. Only the Android app follows it. It asks
-`GET /api/frame/screen?scr=1280x800`, which answers `{"night": {"from": "23:00", "to": "07:00"}}` in the frame's own time,
-or `{"night": null}` for never.
+Under **Settings** for landscape frames: when the screen is off, and a Home Assistant dashboard to swipe to. Only the
+Android app follows them. It asks `GET /api/frame/screen?scr=1280x800`, which answers `{"night": {"from": "23:00",
+"to": "07:00"}, "dashboard": "http://…"}`. The hours are in the frame's own time. Either is `null` when it is not set.
 
 ## Clock and weather
 

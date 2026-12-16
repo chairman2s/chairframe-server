@@ -33,6 +33,7 @@ log = logging.getLogger(__name__)
 
 _RENDITION_NAME = re.compile(r"^[0-9a-f]{20}(?:\.poster)?\.(?:jpg|mp4)$")
 _TIME = r"^([01][0-9]|2[0-3]):[0-5][0-9]$"
+_WEB_ADDRESS = r"^(https?://[^\s/]+\S*)?$"  # or none
 _IMMUTABLE = {"Cache-Control": "public, max-age=31536000, immutable"}
 _NO_STORE = {"Cache-Control": "no-store"}
 
@@ -164,6 +165,7 @@ class Settings(BaseModel):
     night: bool | None = None
     night_from: str | None = Field(None, pattern=_TIME)
     night_to: str | None = Field(None, pattern=_TIME)
+    dashboard: str | None = Field(None, max_length=500, pattern=_WEB_ADDRESS)
 
 
 def create_app(
@@ -239,9 +241,11 @@ def create_app(
 
     @app.get("/api/frame/screen")
     def frame_screen(scr: str | None = None) -> Response:
-        """For the Android app (android/): when to have the screen off, in the frame's own time. null: never."""
+        """For the Android app (android/): when to have the screen off, in the frame's own time (null: never), and the
+        dashboard beside the photos (null: none)."""
         s = show(screen_orientation(scr))
-        return _json({"night": {"from": s.night_from, "to": s.night_to} if s.night_on else None})
+        night = {"from": s.night_from, "to": s.night_to} if s.night_on else None
+        return _json({"night": night, "dashboard": s.dashboard or None})
 
     @app.get("/api/frame/playlist")
     def frame_playlist(scr: str | None = None) -> Response:

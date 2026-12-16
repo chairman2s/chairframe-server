@@ -33,7 +33,7 @@ Everything the page shows, in one call. The page polls it every 5 s.
     "waiting": 2
   },
   "settings": {"display_seconds": 900, "transition_seconds": 3.0, "clock": false, "weather": false,
-               "night": false, "night_from": "23:00", "night_to": "07:00"},
+               "night": false, "night_from": "23:00", "night_to": "07:00", "dashboard": ""},
   "offline": {"items": 120, "bytes": 98304000, "budget_bytes": 157286400},
   "scan": {"last_at": 1764866000.0, "running": false},
   "frame": {"address": "192.168.1.41", "seen_at": 1764866790.0, "control_url": "http://192.168.1.41:2324/"},
@@ -66,9 +66,10 @@ album. `{name}` is URL-encoded (album names have spaces).
 
 ## `PUT /api/ui/settings`
 
-Body: any of the `settings` in `status`. `display_seconds` 10–86400, `transition_seconds` 0–10. `clock` and
-`weather`: over the art on the player page ([`play.md`](play.md)). `night`, `night_from` and `night_to` (`HH:MM`): when
-the Android app has the screen off. Returns the new `status`. 422 on values out of range.
+Body: any of the `settings` in `status`. `display_seconds` 10–86400, `transition_seconds` 0–10. `clock` and `weather`:
+over the art on the player page ([`play.md`](play.md)). `night`, `night_from` and `night_to` (`HH:MM`): when the
+Android app has the screen off. `dashboard`: an `http` or `https` address it shows beside the photos, or empty.
+Returns the new `status`. 422 on values out of range.
 
 ## `POST /api/ui/rescan`
 

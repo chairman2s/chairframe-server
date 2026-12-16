@@ -24,10 +24,10 @@ def env(tmp_path):
 
 def test_the_night_is_per_show_and_survives_a_restart(env):
     client, config = env
-    assert client.get(WIDE).json() == {"night": None}
+    assert client.get(WIDE).json() == {"night": None, "dashboard": None}
     client.put(SETTINGS, json={"night": True, "night_from": "22:30"})
-    assert client.get(WIDE).json() == {"night": {"from": "22:30", "to": "07:00"}}
-    assert client.get(TALL).json() == {"night": None}
+    assert client.get(WIDE).json() == {"night": {"from": "22:30", "to": "07:00"}, "dashboard": None}
+    assert client.get(TALL).json() == {"night": None, "dashboard": None}
     again = Player(config, Catalog(config), orientation=Orientation.LANDSCAPE)
     again.load()
     assert (again.night_on, again.night_from, again.night_to) == (True, "22:30", "07:00")
@@ -44,3 +44,14 @@ def test_the_page_can_tell_that_the_server_has_a_newer_one(env):
     inside = re.search(r'VERSION = "([0-9a-f]{12})"', client.get("/play").text)
     assert inside and client.get("/api/frame/state?client=page").json()["page"] == inside[1]
     assert "page" not in client.get("/api/frame/state?scr=1080x1920").json()
+
+
+def test_the_dashboard(env):
+    client, _ = env
+    url = "http://192.168.1.40:8123/photo-frame"
+    assert client.put(SETTINGS, json={"dashboard": url}).json()["settings"]["dashboard"] == url
+    assert client.get(WIDE).json()["dashboard"] == url and client.get(TALL).json()["dashboard"] is None
+    for bad in ("javascript:alert(1)", "file:///etc/passwd", "http://", "http:///x", "http://a b", "192.168.1.40"):
+        assert client.put(SETTINGS, json={"dashboard": bad}).status_code == 422, bad
+    client.put(SETTINGS, json={"dashboard": ""})
+    assert client.get(WIDE).json()["dashboard"] is None

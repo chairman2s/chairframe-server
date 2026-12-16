@@ -140,7 +140,7 @@ summary { cursor: pointer; font-weight: 500; }
 .occnow { margin: 10px 0 4px; padding: 10px 12px; border-radius: 10px; background: var(--accent-soft); display: flex; gap: 10px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
 #occForm { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
 #occForm h3 { font-size: 1rem; margin-bottom: 10px; }
-input[type=text] { padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); min-height: 42px; width: 100%; max-width: 22em; }
+input[type=text], input[type=url] { padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); min-height: 42px; width: 100%; max-width: 22em; }
 #occDay { width: 5em; } #occBorn { width: 7em; }
 
 /* Settings */
@@ -269,6 +269,11 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
             </div>
             <div class="small muted" id="nightHint">Needs the photo frame app on the frame.</div>
           </fieldset>
+          <div class="row" id="dashSet" hidden>
+            <label for="dash">Dashboard</label>
+            <input id="dash" type="url" inputmode="url" maxlength="500" placeholder="http://homeassistant.local:8123/photo-frame" aria-describedby="dashHint">
+            <div class="small muted" id="dashHint">A Home Assistant dashboard: swipe left on the frame to see it. Needs the photo frame app. Empty for none.</div>
+          </div>
           <div class="field">
             <button class="btn primary" type="submit" id="save" disabled>Save</button>
             <span class="saved" id="saved" role="status" aria-live="polite"></span>
@@ -633,12 +638,13 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
 
   function renderSettings() {
     const st = status.settings || {};
-    $("overlaySet").hidden = $("nightSet").hidden = status.orientation !== "landscape"; // not for the EO1
+    $("overlaySet").hidden = $("nightSet").hidden = $("dashSet").hidden = status.orientation !== "landscape"; // not for the EO1
     if (!settingsDirty && !$("settings").contains(document.activeElement)) {
       $("display").value = st.display_seconds != null ? +(st.display_seconds / 60).toFixed(2) : "";
       $("transition").value = st.transition_seconds != null ? st.transition_seconds : "";
       $("clock").checked = !!st.clock; $("weather").checked = !!st.weather;
       $("night").checked = !!st.night; $("nightFrom").value = st.night_from || ""; $("nightTo").value = st.night_to || "";
+      $("dash").value = st.dashboard || "";
       validate();
     }
     markPreset();
@@ -654,7 +660,8 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
     const ds = Math.round(d * 60);
     const clock = $("clock").checked, weather = $("weather").checked;
     const night = $("night").checked, night_from = $("nightFrom").value, night_to = $("nightTo").value;
-    return { ds, t, clock, weather, night, night_from, night_to, nOk: !!night_from && !!night_to && (!night || night_from !== night_to), dOk: Number.isFinite(d) && ds >= 10 && ds <= 86400, tOk: Number.isFinite(t) && t >= 0 && t <= 10 };
+    const dashboard = $("dash").value.trim();
+    return { ds, t, clock, weather, night, night_from, night_to, dashboard, aOk: !dashboard || /^https?:\/\/[^\s/]+\S*$/.test(dashboard), nOk: !!night_from && !!night_to && (!night || night_from !== night_to), dOk: Number.isFinite(d) && ds >= 10 && ds <= 86400, tOk: Number.isFinite(t) && t >= 0 && t <= 10 };
   }
   function validate() {
     const f = readForm();
@@ -663,10 +670,11 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
     const st = (status && status.settings) || {};
     const changed = f.ds !== st.display_seconds || f.t !== st.transition_seconds
       || f.clock !== !!st.clock || f.weather !== !!st.weather
-      || f.night !== !!st.night || f.night_from !== st.night_from || f.night_to !== st.night_to;
+      || f.night !== !!st.night || f.night_from !== st.night_from || f.night_to !== st.night_to || f.dashboard !== (st.dashboard || "");
+    $("dash").setAttribute("aria-invalid", String(!f.aOk));
     $("nightFrom").setAttribute("aria-invalid", String(!f.nOk));
     $("nightTo").setAttribute("aria-invalid", String(!f.nOk));
-    $("save").disabled = !(f.dOk && f.tOk && f.nOk && changed);
+    $("save").disabled = !(f.dOk && f.tOk && f.nOk && f.aOk && changed);
     if (!changed) settingsDirty = false;
     $("displayHint").textContent = f.dOk
       ? `${spoken(f.ds)} per item. 10 seconds to 24 hours.`
@@ -941,7 +949,7 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
   $("rejAlbum").addEventListener("change", () => { rejAll = false; rejKey = ""; renderRejected(); });
   $("rejMore").addEventListener("click", () => { rejAll = !rejAll; rejKey = ""; renderRejected(); });
 
-  for (const id of ["display", "transition", "clock", "weather", "night", "nightFrom", "nightTo"]) {
+  for (const id of ["display", "transition", "clock", "weather", "night", "nightFrom", "nightTo", "dash"]) {
     $(id).addEventListener("input", () => { settingsDirty = true; $("saved").textContent = ""; validate(); markPreset(); });
   }
   for (const c of document.querySelectorAll(".chip")) {
@@ -952,15 +960,15 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
   $("settings").addEventListener("submit", async (ev) => {
     ev.preventDefault();
     const f = validate();
-    if (!f.dOk || !f.tOk || !f.nOk) return;
+    if (!f.dOk || !f.tOk || !f.nOk || !f.aOk) return;
     try {
       await act("PUT", ofShow("/api/ui/settings"), {
         display_seconds: f.ds, transition_seconds: f.t, clock: f.clock, weather: f.weather,
-        night: f.night, night_from: f.night_from, night_to: f.night_to,
+        night: f.night, night_from: f.night_from, night_to: f.night_to, dashboard: f.dashboard,
       }, $("save"));
       const now = readForm();
       settingsDirty = now.ds !== f.ds || now.t !== f.t || now.clock !== f.clock || now.weather !== f.weather
-        || now.night !== f.night || now.night_from !== f.night_from || now.night_to !== f.night_to; // typed on while saving: keep that
+        || now.night !== f.night || now.night_from !== f.night_from || now.night_to !== f.night_to || now.dashboard !== f.dashboard; // typed on while saving: keep that
       $("saved").textContent = "Saved";
       setTimeout(() => { $("saved").textContent = ""; }, 4000);
       if (document.activeElement && $("settings").contains(document.activeElement)) document.activeElement.blur();
