@@ -118,6 +118,9 @@ like a notification with a picture. Home Assistant's `eo1bian.show_weather` fill
 | `days` | empty | Up to 5 shown: `time`, `condition`, `high`, `low`, `precipitation`. |
 | `seconds`, `urgent`, `tag` | 120, false, `weather` | As for notifications. |
 
+`PUT /api/weather` takes the same body, but only for the clock and weather on the player page ([`play.md`](play.md)):
+nothing is queued. `POST` updates that too.
+
 ## The sky
 
 `POST /api/sky` (the same key) draws the sky as seen from a place right now (`skycard.py`) and queues it like the

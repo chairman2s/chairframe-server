@@ -205,6 +205,20 @@
         }
       }
     },
+    "update_weather": {
+      "name": "Update the weather",
+      "description": "Sends the weather now for the corner of landscape frames (the player page). Shows nothing on the EO1. Call it every 15 to 30 minutes.",
+      "fields": {
+        "entity_id": {
+          "name": "Weather",
+          "description": "The weather entity."
+        },
+        "config_entry_id": {
+          "name": "Frame",
+          "description": "Only needed with more than one EO1."
+        }
+      }
+    },
     "show_sky": {
       "name": "Show the sky",
       "description": "The stars, planets and Moon above your home right now, on the EO1 for a while (in Norwegian), then the art comes back.",

@@ -35,6 +35,7 @@ SERVICE_NOTIFY = "show_notification"
 SERVICE_CLEAR = "clear_notification"
 SERVICE_PICTURE = "show_picture"
 SERVICE_WEATHER = "show_weather"
+SERVICE_UPDATE_WEATHER = "update_weather"
 SERVICE_SKY = "show_sky"
 MAX_PICTURE_BYTES = 10 * 1024 * 1024
 ATTR_ENTRY = "config_entry_id"
@@ -70,6 +71,9 @@ WEATHER_SCHEMA = vol.Schema(
         vol.Optional("urgent"): cv.boolean,
         vol.Optional("tag"): vol.All(cv.string, vol.Length(max=100)),
     }
+)
+UPDATE_WEATHER_SCHEMA = vol.Schema(
+    {vol.Optional(ATTR_ENTRY): cv.string, vol.Required("entity_id"): cv.entity_domain("weather")}
 )
 SKY_SCHEMA = vol.Schema(
     {
@@ -125,6 +129,14 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         except Eo1Error as e:
             raise HomeAssistantError(str(e)) from e
 
+    async def update_weather(call: ServiceCall) -> None:
+        payload = await _weather(hass, call)
+        try:
+            await (await _server(call)).update_weather(payload)
+        except Eo1Error as e:
+            raise HomeAssistantError(str(e)) from e
+
+    hass.services.async_register(DOMAIN, SERVICE_UPDATE_WEATHER, update_weather, schema=UPDATE_WEATHER_SCHEMA)
     hass.services.async_register(DOMAIN, SERVICE_PICTURE, picture, schema=PICTURE_SCHEMA)
     hass.services.async_register(DOMAIN, SERVICE_WEATHER, weather, schema=WEATHER_SCHEMA)
 

@@ -14,9 +14,21 @@ html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor
 /* The EO1's videos are stored turned 90 degrees clockwise: turned back here */
 .layer video.turned { top: 50%; left: 50%; width: 100vh; height: 100vw;
   -webkit-transform: translate(-50%, -50%) rotate(-90deg); transform: translate(-50%, -50%) rotate(-90deg); }
+#overlay { position: absolute; left: 4vmin; bottom: 4vmin; z-index: 1; display: none; color: #fff; line-height: 1.1;
+  font-family: Roboto, "Helvetica Neue", Arial, sans-serif; text-shadow: 0 0 .06em rgba(0,0,0,.9), 0 .03em .35em rgba(0,0,0,.75); }
+/* a soft shade in the corner, so the text stays readable on a bright photo; it goes past the screen's edges */
+#overlay:before { content: ""; position: absolute; z-index: -1; left: -55vmin; bottom: -45vmin; width: 125vmin; height: 95vmin;
+  background: radial-gradient(closest-side, rgba(0,0,0,.55), rgba(0,0,0,.42) 40%, rgba(0,0,0,.14) 75%, rgba(0,0,0,0)); }
+#time { font-size: 15vmin; font-weight: 300; }
+#date { font-size: 4.4vmin; }
+#weather { font-size: 5vmin; margin-top: 1.6vmin; }
+#weather img { width: 8vmin; height: 8vmin; vertical-align: middle; margin-right: 1.4vmin;
+  -webkit-filter: drop-shadow(0 0 .5vmin rgba(0,0,0,.6)); filter: drop-shadow(0 0 .5vmin rgba(0,0,0,.6)); }
+#weather span { vertical-align: middle; }
 </style>
 </head>
 <body>
+<div id="overlay"><div id="time"></div><div id="date"></div><div id="weather"><img alt=""><span></span></div></div>
 <script>
 (function () {
   "use strict";
@@ -93,6 +105,60 @@ html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor
     if (p && p["catch"]) p["catch"](function () {}); // not allowed yet: "playing" comes later, or LOAD_MS passes
   }
 
+  // ---- the clock and the weather over the art: what the server switched on; a tap hides or shows it on this frame ----
+
+  var DAYS = ["s\u00f8ndag", "mandag", "tirsdag", "onsdag", "torsdag", "fredag", "l\u00f8rdag"];
+  var MONTHS = ["januar", "februar", "mars", "april", "mai", "juni", "juli", "august", "september", "oktober",
+    "november", "desember"];
+  var over = null;         // the server's last word: {clock, weather}; null: nothing to show
+  var weatherUntil = 0;    // when the weather is too old to show, also if the server is away
+  var tick = 0, lastTap = 0;
+  var hidden = false;
+  try { hidden = localStorage.getItem("overlay") === "hidden"; } catch (e) {} // no storage: forgotten at a reload
+
+  function byId(id) { return document.getElementById(id); }
+  function setHidden(on) {
+    hidden = on;
+    try { if (on) localStorage.setItem("overlay", "hidden"); else localStorage.removeItem("overlay"); } catch (e) {}
+  }
+  function two(n) { return (n < 10 ? "0" : "") + n; }
+
+  function drawOverlay() {
+    clearTimeout(tick);
+    var now = new Date(), clock = !!over && over.clock;
+    var weather = over && over.weather && now.getTime() < weatherUntil ? over.weather : null;
+    byId("overlay").style.display = !hidden && (clock || weather) ? "block" : "none";
+    byId("time").style.display = byId("date").style.display = clock ? "block" : "none";
+    byId("weather").style.display = weather ? "block" : "none";
+    byId("time").textContent = two(now.getHours()) + ":" + two(now.getMinutes());
+    byId("date").textContent = DAYS[now.getDay()] + " " + now.getDate() + ". " + MONTHS[now.getMonth()];
+    if (weather) {
+      var img = byId("weather").querySelector("img");
+      if (img.getAttribute("src") !== weather.icon) img.src = weather.icon;
+      byId("weather").querySelector("span").textContent = weather.temperature + (weather.text ? "  " + weather.text : "");
+    }
+    // somewhere slightly else every few minutes, so it does not burn into the screen
+    var step = Math.floor(now.getTime() / 300000) % 8, a = step * Math.PI / 4;
+    var move = "translate(" + (1.5 * Math.cos(a)).toFixed(2) + "vmin," + (1.5 * Math.sin(a)).toFixed(2) + "vmin)";
+    byId("overlay").style.webkitTransform = byId("overlay").style.transform = move;
+    tick = setTimeout(drawOverlay, 60000 - now.getTime() % 60000 + 20); // when the minute changes
+  }
+
+  function setOverlay(o) {
+    if (o === null) setHidden(false); // switched off on the server: when it comes on again, it shows
+    over = o || null;
+    weatherUntil = over && over.weather ? new Date().getTime() + over.weather.valid_ms : 0;
+    drawOverlay();
+  }
+
+  document.addEventListener("click", function () {
+    var t = new Date().getTime();
+    if (!over || t - lastTap < 400) return; // a double tap counts once
+    lastTap = t;
+    setHidden(!hidden);
+    drawOverlay();
+  });
+
   function again(ms) { clearTimeout(timer); timer = setTimeout(poll, ms); }
 
   function poll() {
@@ -104,6 +170,7 @@ html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor
       try { s = r.status === 200 && JSON.parse(r.responseText); } catch (e) { s = null; }
       if (!s) { again(RETRY_MS); return; }
       show(s.blank ? null : s.item, s.transition || 0);
+      setOverlay(s.overlay);
       if (s.next && s.next.type === "image" && (!ahead || ahead.getAttribute("src") !== s.next.url)) {
         ahead = new Image();
         ahead.src = s.next.url;

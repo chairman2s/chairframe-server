@@ -114,7 +114,12 @@ def test_settings(env):
     client, fill, *_ = env
     fill("A/a.jpg", "A/b.jpg")
     r = client.put("/api/ui/settings", json={"display_seconds": 60, "transition_seconds": 1.5})
-    assert r.json()["settings"] == {"display_seconds": 60, "transition_seconds": 1.5}
+    assert r.json()["settings"] == {
+        "display_seconds": 60,
+        "transition_seconds": 1.5,
+        "clock": False,
+        "weather": False,
+    }
     st = client.get("/api/frame/state").json()
     assert st["transition"] == 1.5 and st["remaining_ms"] <= 60_000
     assert client.put("/api/ui/settings", json={"display_seconds": 1}).status_code == 422

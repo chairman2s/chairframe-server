@@ -75,6 +75,10 @@ class Server:
     async def weather(self, payload: dict[str, Any]) -> dict[str, Any]:
         return await self._call("POST", "/api/weather", payload, auth=True)
 
+    async def update_weather(self, payload: dict[str, Any]) -> None:
+        """For the clock and weather on the player page; nothing shows on the EO1."""
+        await self._call("PUT", "/api/weather", payload, auth=True)
+
     async def sky(self, payload: dict[str, Any]) -> dict[str, Any]:
         return await self._call("POST", "/api/sky", payload, auth=True)
 

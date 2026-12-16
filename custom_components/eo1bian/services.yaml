@@ -104,6 +104,18 @@ show_weather:
       selector:
         config_entry:
           integration: eo1bian
+update_weather:
+  fields:
+    entity_id:
+      required: true
+      example: weather.forecast_home
+      selector:
+        entity:
+          domain: weather
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: eo1bian
 show_sky:
   fields:
     direction:

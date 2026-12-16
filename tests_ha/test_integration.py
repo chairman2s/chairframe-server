@@ -213,6 +213,14 @@ async def test_show_weather_collects_the_numbers(hass: HomeAssistant, entry, aio
     assert body["seconds"] == 60
 
 
+async def test_update_weather_shows_nothing_on_the_eo1(hass: HomeAssistant, entry, aioclient_mock):
+    aioclient_mock.put(f"{SERVER}/api/weather", json={"ok": True})
+    hass.states.async_set("weather.home", "snowy", {"temperature": -2.6})
+    await hass.services.async_call(DOMAIN, "update_weather", {"entity_id": "weather.home"}, blocking=True)
+    method, _, body, _ = next(c for c in aioclient_mock.mock_calls if str(c[1]).endswith("/api/weather"))
+    assert method.upper() == "PUT" and (body["condition"], body["temperature"]) == ("snowy", -2.6)
+
+
 async def test_show_sky_sends_where_and_when(hass: HomeAssistant, entry, aioclient_mock):
     aioclient_mock.post(f"{SERVER}/api/sky", json={"tag": "sky", "place": 1})
     hass.config.latitude, hass.config.longitude = 59.9, 10.7
