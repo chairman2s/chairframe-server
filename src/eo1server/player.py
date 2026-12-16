@@ -61,6 +61,7 @@ class Player:
         self._lock = threading.RLock()
         self._albums: dict[str, bool] = {}  # only albums someone switched; new albums are on
         self.transition = config.default_transition_seconds
+        self.clock_on = self.weather_on = False  # over the art on the player page (overlay.py); the EO1 has neither
         self.cycle = Cycle(config.default_display_seconds, now=clock, rng=self._rng)
         self._synced: tuple | None = None  # (catalog version, album switches version, occasions state) last synced
         self._albums_version = 0
@@ -93,6 +94,7 @@ class Player:
             self.transition = _clamp(
                 float(s.get("transition_seconds", self.transition)), MIN_TRANSITION, MAX_TRANSITION
             )
+            self.clock_on, self.weather_on = bool(s.get("clock", False)), bool(s.get("weather", False))
             try:
                 self.cycle = Cycle.from_dict(data["cycle"], now=self._clock, rng=self._rng)
             except Exception as e:  # an old or damaged cycle: start a fresh one
@@ -106,13 +108,21 @@ class Player:
             data = {
                 "format": STATE_FORMAT,
                 "albums": self._albums,
-                "settings": {"display_seconds": self.cycle.display_seconds, "transition_seconds": self.transition},
+                "settings": self._settings(),
                 "cycle": self.cycle.to_dict(),
             }
         self.config.data_dir.mkdir(parents=True, exist_ok=True)
         tmp = self._path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, self._path)
+
+    def _settings(self) -> dict[str, Any]:
+        return {
+            "display_seconds": self.cycle.display_seconds,
+            "transition_seconds": self.transition,
+            "clock": self.clock_on,
+            "weather": self.weather_on,
+        }
 
     def _save_quietly(self) -> None:
         try:
@@ -261,12 +271,22 @@ class Player:
             self._albums_version += 1
             self._save_quietly()
 
-    def set_settings(self, display_seconds: float | None = None, transition_seconds: float | None = None) -> None:
+    def set_settings(
+        self,
+        display_seconds: float | None = None,
+        transition_seconds: float | None = None,
+        clock: bool | None = None,
+        weather: bool | None = None,
+    ) -> None:
         with self._lock:
             if display_seconds is not None:
                 self.cycle.display_seconds = _clamp(display_seconds, MIN_DISPLAY, MAX_DISPLAY)
             if transition_seconds is not None:
                 self.transition = _clamp(transition_seconds, MIN_TRANSITION, MAX_TRANSITION)
+            if clock is not None:
+                self.clock_on = clock
+            if weather is not None:
+                self.weather_on = weather
             self._save_quietly()
 
     # ---- what the frame reads ----
@@ -371,7 +391,7 @@ class Player:
             albums_on = dict(self._albums)
             showing = [o.name for o, _ in self.occasions.today()]
             owners = self.occasions.album_owners()
-            display, transition = self.cycle.display_seconds, self.transition
+            settings = self._settings()
         entries = self.catalog.entries()
         counts: dict[str, dict[str, int]] = {name: {s.value: 0 for s in Status} for name in self.catalog.albums()}
         rejected = []
@@ -404,7 +424,7 @@ class Player:
                 "current": {"path": work[0], "started_at": work[1]} if work else None,
                 "waiting": waiting,
             },
-            "settings": {"display_seconds": display, "transition_seconds": transition},
+            "settings": settings,
             "offline": {
                 "items": len(offline_entries),
                 "bytes": sum(e.rendition.size for e in offline_entries if e.rendition),

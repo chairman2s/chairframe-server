@@ -21,7 +21,7 @@ from fastapi.responses import FileResponse, HTMLResponse, Response
 from PIL import Image
 from pydantic import AwareDatetime, BaseModel, Field, model_validator
 
-from . import frame_agent, notify, skycard, weathercard
+from . import frame_agent, notify, overlay, skycard, weathercard
 from .catalog import Catalog, NotAPhoto
 from .config import Config
 from .models import Orientation
@@ -157,6 +157,8 @@ class OccasionChange(BaseModel):
 class Settings(BaseModel):
     display_seconds: float | None = Field(None, ge=MIN_DISPLAY, le=MAX_DISPLAY)
     transition_seconds: float | None = Field(None, ge=MIN_TRANSITION, le=MAX_TRANSITION)
+    clock: bool | None = None
+    weather: bool | None = None
 
 
 def create_app(
@@ -165,6 +167,7 @@ def create_app(
     catalog: Catalog | None = None,
     player: Player | None = None,
     landscape: Player | None = None,
+    latest_weather: overlay.LatestWeather | None = None,
     background: bool = True,
 ) -> FastAPI:
     """`background=False` runs no scanner or worker threads (for tests, which drive the catalog themselves)."""
@@ -173,6 +176,8 @@ def create_app(
     occasions = player.occasions
     # The landscape show shares the library and the special days, and has its own cycle, album switches and timing.
     landscape = landscape or Player(config, catalog, occasions=occasions, orientation=Orientation.LANDSCAPE)
+
+    latest_weather = latest_weather or overlay.LatestWeather()  # one for both shows
 
     def show(orientation: Orientation) -> Player:
         return landscape if orientation is Orientation.LANDSCAPE else player
@@ -213,7 +218,14 @@ def create_app(
         frame_show, page = show(screen_orientation(scr)), client == "page"
         if request.client and not page:  # where the frame is: the web UI links to its own control page
             frame_show.saw_frame(request.client.host)
-        return _json(frame_show.frame_state(watching=page))
+        state = frame_show.frame_state(watching=page)
+        # Only for the page: the EO1's player draws no overlay. Left out while a notification shows, which fills the
+        # screen with its own text; null when it is switched off.
+        if page and frame_show.notes.showing(start=False) is None:
+            on = frame_show.clock_on or frame_show.weather_on
+            weather = latest_weather.view() if frame_show.weather_on else None
+            state["overlay"] = {"clock": frame_show.clock_on, "weather": weather} if on else None
+        return _json(state)
 
     @app.get("/api/frame/playlist")
     def frame_playlist(scr: str | None = None) -> Response:
@@ -228,6 +240,13 @@ def create_app(
     def now_prev(orientation: Orientation = Orientation.PORTRAIT) -> Response:
         show(orientation).prev()
         return _json(show(orientation).status())
+
+    @app.get("/media/weather/{condition}-{when}.png")
+    def weather_icon(condition: str, when: Literal["day", "night"]) -> Response:
+        if condition not in weathercard.CONDITIONS:
+            raise HTTPException(404)
+        png = overlay.icon_png(condition, when == "day")
+        return Response(png, media_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
 
     @app.get("/media/{folder}/{name}")
     def rendition(folder: str, name: str) -> FileResponse:
@@ -283,8 +302,15 @@ def create_app(
     @app.post("/api/weather", dependencies=[Depends(notify_key)])
     def weather_post(body: WeatherPost) -> Response:
         """The weather picture (weathercard.py) from Home Assistant's numbers, shown like a notification."""
+        latest_weather.set(body.weather())
         picture = weathercard.card(body.weather())
         return queue("", seconds=body.seconds, urgent=body.urgent, tag=body.tag, picture=picture)
+
+    @app.put("/api/weather", dependencies=[Depends(notify_key)])
+    def weather_put(body: WeatherPost) -> Response:
+        """The same numbers, only for the player page's overlay: no frame shows the weather picture."""
+        latest_weather.set(body.weather())
+        return _json({"ok": True})
 
     @app.post("/api/sky", dependencies=[Depends(notify_key)])
     def sky_post(body: SkyPost) -> Response:
@@ -430,7 +456,7 @@ def create_app(
 
     @app.put("/api/ui/settings")
     def ui_settings(body: Settings, orientation: Orientation = Orientation.PORTRAIT) -> Response:
-        show(orientation).set_settings(body.display_seconds, body.transition_seconds)
+        show(orientation).set_settings(**body.model_dump())
         return _json(show(orientation).status())
 
     @app.post("/api/ui/rescan")

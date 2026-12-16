@@ -145,7 +145,11 @@ input[type=text] { padding: 8px 10px; border: 1px solid var(--line); border-radi
 
 /* Settings */
 form .row { display: grid; gap: 4px; margin-bottom: 14px; }
-label { font-weight: 500; }
+label, legend { font-weight: 500; }
+fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+fieldset[hidden] { display: none; }
+.check { display: flex; align-items: center; gap: 10px; font-weight: 400; min-height: 36px; }
+.check input { width: 20px; height: 20px; margin: 0; accent-color: var(--accent); }
 .field { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 input[type=number] {
   width: 7.5em; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); min-height: 42px;
@@ -249,6 +253,12 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
             </div>
             <div class="small muted" id="transHint">Fade between items. 0 to 10 seconds.</div>
           </div>
+          <fieldset class="row" id="overlaySet" hidden>
+            <legend>Over the photos</legend>
+            <label class="check"><input id="clock" type="checkbox" aria-describedby="overHint"> Clock and date</label>
+            <label class="check"><input id="weather" type="checkbox" aria-describedby="overHint"> Weather</label>
+            <div class="small muted" id="overHint">In the bottom left corner. Tap a frame's screen to hide or show it there. The weather comes from Home Assistant.</div>
+          </fieldset>
           <div class="field">
             <button class="btn primary" type="submit" id="save" disabled>Save</button>
             <span class="saved" id="saved" role="status" aria-live="polite"></span>
@@ -613,9 +623,11 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
 
   function renderSettings() {
     const st = status.settings || {};
+    $("overlaySet").hidden = status.orientation !== "landscape"; // the EO1 draws no overlay
     if (!settingsDirty && !$("settings").contains(document.activeElement)) {
       $("display").value = st.display_seconds != null ? +(st.display_seconds / 60).toFixed(2) : "";
       $("transition").value = st.transition_seconds != null ? st.transition_seconds : "";
+      $("clock").checked = !!st.clock; $("weather").checked = !!st.weather;
       validate();
     }
     markPreset();
@@ -629,14 +641,16 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
   function readForm() {
     const d = parseFloat($("display").value), t = parseFloat($("transition").value);
     const ds = Math.round(d * 60);
-    return { ds, t, dOk: Number.isFinite(d) && ds >= 10 && ds <= 86400, tOk: Number.isFinite(t) && t >= 0 && t <= 10 };
+    const clock = $("clock").checked, weather = $("weather").checked;
+    return { ds, t, clock, weather, dOk: Number.isFinite(d) && ds >= 10 && ds <= 86400, tOk: Number.isFinite(t) && t >= 0 && t <= 10 };
   }
   function validate() {
     const f = readForm();
     $("display").setAttribute("aria-invalid", String(!f.dOk));
     $("transition").setAttribute("aria-invalid", String(!f.tOk));
     const st = (status && status.settings) || {};
-    const changed = f.ds !== st.display_seconds || f.t !== st.transition_seconds;
+    const changed = f.ds !== st.display_seconds || f.t !== st.transition_seconds
+      || f.clock !== !!st.clock || f.weather !== !!st.weather;
     $("save").disabled = !(f.dOk && f.tOk && changed);
     if (!changed) settingsDirty = false;
     $("displayHint").textContent = f.dOk
@@ -912,7 +926,7 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
   $("rejAlbum").addEventListener("change", () => { rejAll = false; rejKey = ""; renderRejected(); });
   $("rejMore").addEventListener("click", () => { rejAll = !rejAll; rejKey = ""; renderRejected(); });
 
-  for (const id of ["display", "transition"]) {
+  for (const id of ["display", "transition", "clock", "weather"]) {
     $(id).addEventListener("input", () => { settingsDirty = true; $("saved").textContent = ""; validate(); markPreset(); });
   }
   for (const c of document.querySelectorAll(".chip")) {
@@ -925,9 +939,11 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
     const f = validate();
     if (!f.dOk || !f.tOk) return;
     try {
-      await act("PUT", ofShow("/api/ui/settings"), { display_seconds: f.ds, transition_seconds: f.t }, $("save"));
+      await act("PUT", ofShow("/api/ui/settings"), {
+        display_seconds: f.ds, transition_seconds: f.t, clock: f.clock, weather: f.weather,
+      }, $("save"));
       const now = readForm();
-      settingsDirty = now.ds !== f.ds || now.t !== f.t; // typed on while saving: keep that
+      settingsDirty = now.ds !== f.ds || now.t !== f.t || now.clock !== f.clock || now.weather !== f.weather; // typed on while saving: keep that
       $("saved").textContent = "Saved";
       setTimeout(() => { $("saved").textContent = ""; }, 4000);
       if (document.activeElement && $("settings").contains(document.activeElement)) document.activeElement.blur();

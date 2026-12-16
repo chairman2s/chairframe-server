@@ -60,6 +60,21 @@ forecasts; optionally `location`, `seconds`, `urgent`, `tag` (`weather` by defau
         seconds: 120
 ```
 
+`eo1bian.update_weather`: the weather now (`entity_id`) for the corner of landscape frames
+([`play.md`](play.md)). Nothing shows on the EO1. It is gone after two hours without an update, so call it often:
+
+```yaml
+- triggers:
+    - trigger: time_pattern
+      minutes: "/15"
+    - trigger: homeassistant
+      event: start
+  actions:
+    - action: eo1bian.update_weather
+      data:
+        entity_id: weather.forecast_home
+```
+
 `eo1bian.show_sky`: the stars, planets and Moon above the home right now, as through a window facing `direction`
 (`south` by default, `north`, `east`, `west`). Optionally `location`, `seconds`, `urgent`, `tag` (`sky` by default).
 

@@ -21,7 +21,21 @@ sends) is portrait. Missing or square: portrait. Nothing needs to be configured.
 resolution the screen has. It is written for old browsers (plain ES5), because old frames have them. It sends
 `client=page`, so the server never mistakes it for the EO1 (its address, its notifications).
 
-In a kiosk app such as Fully Kiosk, use it as the screensaver URL, with a Home Assistant dashboard as the start URL.
+In a kiosk app such as Fully Kiosk, use it as the start URL. With a Home Assistant dashboard as the start URL it can be
+the screensaver URL instead, but then a tap ends the screensaver rather than reaching the page.
+
+## Clock and weather
+
+The page can draw the time, the date (Norwegian) and the weather now over the art, in the bottom left corner. Both are
+off at first: switch them on under **Settings** in the web UI, with **Landscape frames** chosen at the top.
+
+- **Tap the screen** to hide or show them on that frame. It remembers, also after a restart. Switching both off and on
+  again in the web UI brings them back on every frame.
+- The time is the frame's own, so its time zone must be right. The page moves the text a little every few minutes, so
+  it does not burn into the screen.
+- The weather is what Home Assistant sent last. Let it call `eo1bian.update_weather` every 15 to 30 minutes
+  ([`home-assistant.md`](home-assistant.md)); after two hours without news it goes away.
+- The EO1 is not affected: only the player page draws this.
 
 ## Renditions
 

@@ -77,6 +77,7 @@ on/off and brightness, what is showing, next/previous, album switches, display t
 | `offline.py` | Chooses the offline copy |
 | `notify.py`, `notecard.py` | The notification queue; the picture of one over the art |
 | `frame_agent.py` | Asks the frame's own agent to do something (look again now) |
+| `overlay.py` | The weather for the player page's corner, beside its clock |
 | `player.py` | Album switches, settings, and the JSON for the frame and the web UI |
 | `app.py` | The HTTP endpoints ([`frame-contract.md`](docs/frame-contract.md), [`web-api.md`](docs/web-api.md)) |
 | `static/index.html` | The web UI |
