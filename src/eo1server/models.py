@@ -22,8 +22,15 @@ class Kind(StrEnum):
     VIDEO = "video"
 
 
+class Orientation(StrEnum):
+    """The shape of a source file as displayed, and of a frame's screen: a file plays on frames of its own shape."""
+
+    PORTRAIT = "portrait"
+    LANDSCAPE = "landscape"
+
+
 class RejectReason(StrEnum):
-    NOT_PORTRAIT = "not portrait"
+    SQUARE = "square"
     TOO_LONG = "too long"
     UNREADABLE = "unreadable"
 
@@ -31,7 +38,7 @@ class RejectReason(StrEnum):
 @dataclass(frozen=True, slots=True)
 class Rejection:
     reason: RejectReason
-    detail: str  # for people: "landscape 4032×3024", "2 min 14 s, the limit is 60 s", "41 MB, the limit is 35 MB"
+    detail: str  # for people: "1080×1080", "2 min 14 s, the limit is 60 s", "41 MB, the limit is 35 MB"
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,8 +54,12 @@ class MediaInfo:
     hdr: bool = False  # videos only: HDR (PQ or HLG), which must be tone-mapped for the frame's plain screen
 
     @property
-    def portrait(self) -> bool:
-        return self.height > self.width
+    def square(self) -> bool:
+        return self.height == self.width
+
+    @property
+    def orientation(self) -> Orientation:
+        return Orientation.LANDSCAPE if self.width > self.height else Orientation.PORTRAIT
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,3 +97,4 @@ class Rendition:
     file: str
     size: int  # bytes of `file`
     poster: str | None = None  # video renditions only: "img/<key>.poster.jpg"
+    orientation: Orientation = Orientation.PORTRAIT

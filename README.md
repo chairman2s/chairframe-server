@@ -5,7 +5,8 @@ A self-hosted picture and video server for an Electric Objects EO1 frame running
 
 - **Streaming:** the frame streams art over the LAN instead of storing it all on its 488 MB storage.
 - **Albums:** folders of photos and videos become albums.
-- **Portrait only:** anything that isn't portrait is rejected.
+- **Portrait and landscape:** each file plays only on frames of its own shape: portrait on the EO1, landscape on
+  other frames, through the player page at `/play` ([`docs/play.md`](docs/play.md)). Square files are rejected.
 - **Special days:** birthdays, 17. mai, Advent, Christmas and more take over the frame for the day, with
   animated scenes the server draws (candles, cake, flags, a tree, fireworks) and albums of your own.
 

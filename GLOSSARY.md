@@ -39,11 +39,20 @@ One entry in what the frame plays, pointing at one rendition.
 _Avoid_: Slide, track, media item
 
 **Portrait**:
-Taller than wide after the picture's or video's own rotation metadata is applied. Square is not portrait.
+Taller than wide after the picture's or video's own rotation metadata is applied. Square is neither portrait nor landscape.
 _Avoid_: Vertical, upright
 
+**Landscape**:
+Wider than tall, judged the same way. Landscape files play only on landscape frames.
+_Avoid_: Horizontal, wide
+
+**Show**:
+What the frames of one orientation play: its own cycle, album switches and display time, over the shared library.
+Frames of the same orientation follow the same show.
+_Avoid_: Channel, profile, stream
+
 **Rejected file**:
-A source file that never plays, kept on a list with its reason: not portrait, too long (a video over a minute,
+A source file that never plays, kept on a list with its reason: square, too long (a video over a minute,
 or too big for the frame), or unreadable.
 _Avoid_: Error, skipped file, invalid file
 

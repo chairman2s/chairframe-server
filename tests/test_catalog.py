@@ -34,20 +34,20 @@ def test_new_files_wait_then_become_ready(tmp_path):
 
 def test_rejections_with_reasons(tmp_path):
     c, cat, render, _ = make(tmp_path)
-    add(c, "A/land.jpg")
+    add(c, "A/square.jpg")
     add(c, "A/long.mp4")
     add(c, "A/bad.jpg")
     add(c, "A/huge.mp4")
     cat.rescan()
     cat.run_pending()
     es = by_rel(cat)
-    assert es["A/land.jpg"].rejection.reason is RejectReason.NOT_PORTRAIT
+    assert es["A/square.jpg"].rejection.reason is RejectReason.SQUARE
     assert es["A/long.mp4"].rejection.reason is RejectReason.TOO_LONG
     assert es["A/bad.jpg"].rejection.reason is RejectReason.UNREADABLE
     huge = es["A/huge.mp4"]
     assert huge.rejection.reason is RejectReason.TOO_LONG and "MB" in huge.rejection.detail
     assert not list((c.cache_dir / "vid").iterdir())  # the oversized rendition is deleted
-    assert render.calls == ["huge.mp4"]  # long and landscape files are never rendered
+    assert render.calls == ["huge.mp4"]  # long and square files are never rendered
 
 
 def test_pictures_are_made_before_videos(tmp_path):
@@ -128,7 +128,7 @@ def test_missing_library_keeps_the_catalog(tmp_path):
 def test_save_and_load(tmp_path):
     c, cat, render, _ = make(tmp_path)
     add(c, "A/x.jpg")
-    add(c, "A/land.jpg")
+    add(c, "A/square.jpg")
     add(c, "A/gone.jpg")
     cat.rescan()
     cat.run_pending()
@@ -139,8 +139,8 @@ def test_save_and_load(tmp_path):
     cat2 = Catalog(c, probe=fake_probe, check=fake_check, render=render)
     cat2.load()
     es = by_rel(cat2)
-    assert set(es) == {"A/x.jpg", "A/land.jpg"}  # ready at once, without a scan
-    assert es["A/land.jpg"].status is Status.REJECTED
+    assert set(es) == {"A/x.jpg", "A/square.jpg"}  # ready at once, without a scan
+    assert es["A/square.jpg"].status is Status.REJECTED
     render.calls.clear()
     cat2.rescan()
     cat2.run_pending()

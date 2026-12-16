@@ -12,6 +12,8 @@ Owned by the media work. Contract:
                    repeated to at least 12 s.
                    plus cache_dir/img/<key>.poster.jpg: first frame of the rendition, upright (transpose=2),
                    no bigger than 1080×1920.
+        LANDSCAPE sources are for other frames, whose player scales to its own screen: pictures fit inside
+                   1920×1200; videos are upright, not turned or padded, no bigger than 1920×1080.
         Files appear atomically (written to a temp name, then os.replace). Directories are created as needed.
         ffmpeg runs at the given niceness. Raises RenderError(detail) on failure, leaving no partial files.
         Rendition.file/poster are relative to cache_dir ("vid/<key>.mp4", "img/<key>.poster.jpg").
@@ -37,10 +39,11 @@ from pathlib import Path
 from PIL import Image, ImageCms, ImageFilter
 
 from .media import ANIMATION_EXT, VIDEO_EXT, exif_orientation, frame_durations_ms, run_tool, stderr_summary
-from .models import Kind, MediaInfo, Rendition
+from .models import Kind, MediaInfo, Orientation, Rendition
 
 W, H = 1080, 1920  # portrait panel as the viewer sees it
 VW, VH = 1920, 1080  # video as the decoder outputs it (portrait sources turned)
+LANDSCAPE_PICTURE = (1920, 1200)  # covers 16:9 and 16:10 screens up to this size
 MIN_LOOP_S = 12.0
 RENDER_TIMEOUT = 3600.0
 FRAME_TIMEOUT = 300.0
@@ -66,14 +69,15 @@ def render(src: Path, info: MediaInfo, cache_dir: Path, key: str, nice: int = 10
     src, cache_dir = Path(src), Path(cache_dir)
     img_dir = cache_dir / "img"
     img_dir.mkdir(parents=True, exist_ok=True)
+    landscape = info.orientation is Orientation.LANDSCAPE
     if info.kind is Kind.PICTURE:
         dst = img_dir / f"{key}.jpg"
         with _temp(img_dir, key, ".jpg") as tmp:
-            _render_picture(src, tmp, nice)
+            _render_picture(src, tmp, nice, LANDSCAPE_PICTURE if landscape else (W, H))
             os.replace(tmp, dst)
-        return Rendition(Kind.PICTURE, f"img/{key}.jpg", dst.stat().st_size)
+        return Rendition(Kind.PICTURE, f"img/{key}.jpg", dst.stat().st_size, orientation=info.orientation)
 
-    return _video_rendition(lambda dst: _render_video(src, info, dst, nice), cache_dir, key, nice)
+    return _video_rendition(lambda dst: _render_video(src, info, dst, nice), cache_dir, key, nice, info.orientation)
 
 
 def render_frames(frames: Callable[[], Iterator[bytes]], fps: int, cache_dir: Path, key: str, nice: int) -> Rendition:
@@ -109,7 +113,13 @@ def filled_picture(src: Path, size: tuple[int, int]) -> Image.Image:
     return out.crop((x, y, x + size[0], y + size[1]))
 
 
-def _video_rendition(make: Callable[[Path], None], cache_dir: Path, key: str, nice: int) -> Rendition:
+def _video_rendition(
+    make: Callable[[Path], None],
+    cache_dir: Path,
+    key: str,
+    nice: int,
+    orientation: Orientation = Orientation.PORTRAIT,
+) -> Rendition:
     """Runs make(temp file) and puts the video and its poster in place together."""
     img_dir, vid_dir = cache_dir / "img", cache_dir / "vid"
     img_dir.mkdir(parents=True, exist_ok=True)
@@ -117,14 +127,14 @@ def _video_rendition(make: Callable[[Path], None], cache_dir: Path, key: str, ni
     dst, poster = vid_dir / f"{key}.mp4", img_dir / f"{key}.poster.jpg"
     with _temp(vid_dir, key, ".mp4") as tmp_mp4, _temp(img_dir, key, ".jpg") as tmp_jpg:
         make(tmp_mp4)
-        _render_poster(tmp_mp4, tmp_jpg, nice)
+        _render_poster(tmp_mp4, tmp_jpg, nice, turned=orientation is Orientation.PORTRAIT)
         os.replace(tmp_jpg, poster)
         try:
             os.replace(tmp_mp4, dst)
         except BaseException:
             poster.unlink(missing_ok=True)
             raise
-    return Rendition(Kind.VIDEO, f"vid/{key}.mp4", dst.stat().st_size, poster=f"img/{key}.poster.jpg")
+    return Rendition(Kind.VIDEO, f"vid/{key}.mp4", dst.stat().st_size, f"img/{key}.poster.jpg", orientation)
 
 
 @contextlib.contextmanager
@@ -143,19 +153,19 @@ def _temp(directory: Path, key: str, suffix: str) -> Iterator[Path]:
 # --- pictures ---
 
 
-def _render_picture(src: Path, dst: Path, nice: int) -> None:
+def _render_picture(src: Path, dst: Path, nice: int, size: tuple[int, int]) -> None:
     if src.suffix.lower() in VIDEO_EXT:  # a one-frame "video": ffmpeg gives the frame, already turned upright
         frame = _ffmpeg_first_frame(src, nice)
         try:
             im = Image.open(io.BytesIO(frame))
-            out = _fit_picture(im, orientation=1)
+            out = _fit_picture(im, 1, size)
         except Exception as e:
             raise RenderError(f"cannot read the video's frame ({_short(e)})") from e
     else:
         with open(src, "rb") as f:  # OSError opening the file gets through: it is not about the content
             try:
                 with Image.open(f) as im:
-                    out = _fit_picture(im, exif_orientation(im))
+                    out = _fit_picture(im, exif_orientation(im), size)
             except Exception as e:
                 raise RenderError(f"cannot decode the picture ({_short(e)})") from e
     try:
@@ -232,14 +242,24 @@ _TONEMAP = [
 ]
 
 
-def _video_args(fps_out: int, tune: str, dst: Path, *, hdr: bool = False) -> list[str]:
-    """build.py's recipe, after the input: turned clockwise into the panel's raw landscape frame, padded black."""
+def _video_args(fps_out: int, tune: str, dst: Path, *, hdr: bool = False, landscape: bool = False) -> list[str]:
+    """build.py's recipe, after the input: turned clockwise into the panel's raw landscape frame, padded black.
+    A landscape one stays upright and unpadded: the player fits it to its own screen."""
+    if landscape:
+        fit = [
+            f"scale=w='min({VW},iw)':h='min({VH},ih)':force_original_aspect_ratio=decrease:flags=lanczos",
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1",
+        ]
+    else:
+        fit = [
+            "transpose=1",
+            f"scale=w={VW}:h={VH}:force_original_aspect_ratio=decrease:flags=lanczos",
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            f"pad={VW}:{VH}:(ow-iw)/2:(oh-ih)/2:black,setsar=1",
+        ]
     vf = [
         *(_TONEMAP if hdr else []),
-        "transpose=1",
-        f"scale=w={VW}:h={VH}:force_original_aspect_ratio=decrease:flags=lanczos",
-        "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-        f"pad={VW}:{VH}:(ow-iw)/2:(oh-ih)/2:black,setsar=1",
+        *fit,
         f"fps={fps_out}",
         "format=yuv420p",
     ]
@@ -254,8 +274,9 @@ def _video_args(fps_out: int, tune: str, dst: Path, *, hdr: bool = False) -> lis
 
 
 def _render_video(src: Path, info: MediaInfo, dst: Path, nice: int) -> None:
+    landscape = info.orientation is Orientation.LANDSCAPE
     if src.suffix.lower() in ANIMATION_EXT:
-        _render_animation(src, dst, nice)
+        _render_animation(src, dst, nice, landscape)
         return
     fps = info.fps
     fps_out = 30 if not fps or fps > 30 else max(10, round(fps))
@@ -263,11 +284,11 @@ def _render_video(src: Path, info: MediaInfo, dst: Path, nice: int) -> None:
     loops = math.ceil(MIN_LOOP_S / dur) - 1 if 0 < dur < MIN_LOOP_S else 0
     # ffmpeg applies the source's own rotation (display matrix / rotate tag) on input; transpose=1 comes after
     loop = ["-stream_loop", str(loops)] if loops else []
-    cmd = [*loop, "-i", str(src), *_video_args(fps_out, "film", dst, hdr=info.hdr)]
+    cmd = [*loop, "-i", str(src), *_video_args(fps_out, "film", dst, hdr=info.hdr, landscape=landscape)]
     _run_ffmpeg(cmd, nice)
 
 
-def _render_animation(src: Path, dst: Path, nice: int) -> None:
+def _render_animation(src: Path, dst: Path, nice: int, landscape: bool) -> None:
     """GIF / animated webp / APNG: frames decoded by Pillow, timed by their own durations, sampled at a constant
     frame rate and piped to ffmpeg as raw RGB."""
     with open(src, "rb") as f:
@@ -305,7 +326,8 @@ def _render_animation(src: Path, dst: Path, nice: int) -> None:
 
             input_args = ["-f", "rawvideo", "-pixel_format", "rgb24", "-video_size", f"{w}x{h}"]
             input_args += ["-framerate", str(fps_out), "-i", "-"]
-            _run_ffmpeg([*input_args, *_video_args(fps_out, "animation", dst)], nice, stdin_chunks=frames())
+            args = _video_args(fps_out, "animation", dst, landscape=landscape)
+            _run_ffmpeg([*input_args, *args], nice, stdin_chunks=frames())
             if failure:
                 raise RenderError(f"cannot decode the animation ({_short(failure[0])})")
 
@@ -317,8 +339,10 @@ def _rgb_on_black(im: Image.Image) -> Image.Image:
     return bg
 
 
-def _render_poster(video: Path, dst: Path, nice: int) -> None:
-    vf = f"transpose=2,scale=w='min({W},iw)':h='min({H},ih)':force_original_aspect_ratio=decrease"
+def _render_poster(video: Path, dst: Path, nice: int, *, turned: bool) -> None:
+    vf = "null"
+    if turned:
+        vf = f"transpose=2,scale=w='min({W},iw)':h='min({H},ih)':force_original_aspect_ratio=decrease"
     cmd = ["-i", str(video), "-frames:v", "1", "-vf", vf, "-q:v", "3", "-update", "1", "-f", "image2", str(dst)]
     code, _, err = _ffmpeg(cmd, nice=nice, timeout=FRAME_TIMEOUT)
     if code != 0 or dst.stat().st_size == 0:

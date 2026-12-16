@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<!-- The player page (docs/play.md). Old frames have old browsers (Android 6: Chrome 44), so this is plain ES5:
+     no fetch, let/const, arrow functions, promises or CSS grid/inset. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EO1 player</title>
+<style>
+html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor: none; }
+.layer { position: absolute; top: 0; left: 0; width: 100%; height: 100%; opacity: 0; background: #000;
+  -webkit-transition: opacity 0s linear; transition: opacity 0s linear; }
+.layer img, .layer video { position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: contain; }
+/* The EO1's videos are stored turned 90 degrees clockwise: turned back here */
+.layer video.turned { top: 50%; left: 50%; width: 100vh; height: 100vw;
+  -webkit-transform: translate(-50%, -50%) rotate(-90deg); transform: translate(-50%, -50%) rotate(-90deg); }
+</style>
+</head>
+<body>
+<script>
+(function () {
+  "use strict";
+  var LOAD_MS = 60000, RETRY_MS = 10000;
+  var shown = null;     // the layer on screen
+  var shownKey = "";    // what it shows
+  var loading = null;   // {key, layer, timer} while the next one loads
+  var timer = 0, ahead = null;
+
+  function portrait() { return window.innerHeight >= window.innerWidth; }
+  function screenSize() {
+    var d = window.devicePixelRatio || 1;
+    return Math.round(window.innerWidth * d) + "x" + Math.round(window.innerHeight * d);
+  }
+  function remove(layer) {
+    var v = layer.querySelector("video");
+    if (v) { v.pause(); v.removeAttribute("src"); v.load(); } // gives the decoder back: old frames have only one or two
+    if (layer.parentNode) layer.parentNode.removeChild(layer);
+  }
+  function drop() {
+    if (!loading) return;
+    clearTimeout(loading.timer);
+    remove(loading.layer);
+    loading = null;
+  }
+
+  function reveal(key, layer, seconds) {
+    if (!loading || loading.layer !== layer) return; // something newer took over
+    clearTimeout(loading.timer);
+    loading = null;
+    var old = shown;
+    shown = layer; shownKey = key;
+    layer.offsetWidth; // the browser must see opacity 0 first, or nothing fades
+    layer.style.webkitTransitionDuration = layer.style.transitionDuration = seconds + "s";
+    layer.style.opacity = 1;
+    if (old) setTimeout(function () { remove(old); }, seconds * 1000 + 100);
+  }
+
+  function show(item, seconds) {
+    var video = item && item.native && item.native.url;
+    var key = item ? [item.id, item.url, video].join("|") : "";
+    if (loading ? loading.key === key : shownKey === key) return;
+    drop();
+    if (shownKey === key) return;
+    var layer = document.createElement("div");
+    layer.className = "layer";
+    document.body.appendChild(layer);
+    loading = { key: key, layer: layer, timer: setTimeout(drop, LOAD_MS) }; // given up: the next poll tries again
+    if (!item) { reveal(key, layer, seconds); return; }
+
+    function picture() {
+      var img = document.createElement("img");
+      img.onload = function () { reveal(key, layer, seconds); };
+      img.onerror = function () { if (loading && loading.layer === layer) drop(); };
+      img.src = item.url;
+      layer.appendChild(img);
+    }
+    if (!video) { picture(); return; }
+
+    var v = document.createElement("video"), failed = false;
+    v.muted = true; v.loop = true; v.autoplay = true;
+    v.setAttribute("muted", ""); v.setAttribute("playsinline", "");
+    if (portrait()) v.className = "turned";
+    v.addEventListener("playing", function () { reveal(key, layer, seconds); });
+    v.onerror = function () { // cannot play it: its still picture instead
+      if (failed || !v.getAttribute("src")) return;
+      failed = true;
+      layer.removeChild(v);
+      if (item.url) picture();
+    };
+    v.src = video;
+    layer.appendChild(v);
+    var p = v.play();
+    if (p && p["catch"]) p["catch"](function () {}); // not allowed yet: "playing" comes later, or LOAD_MS passes
+  }
+
+  function again(ms) { clearTimeout(timer); timer = setTimeout(poll, ms); }
+
+  function poll() {
+    var r = new XMLHttpRequest();
+    r.open("GET", "/api/frame/state?client=page&scr=" + screenSize());
+    r.timeout = 8000;
+    r.onload = function () {
+      var s;
+      try { s = r.status === 200 && JSON.parse(r.responseText); } catch (e) { s = null; }
+      if (!s) { again(RETRY_MS); return; }
+      show(s.blank ? null : s.item, s.transition || 0);
+      if (s.next && s.next.type === "image" && (!ahead || ahead.getAttribute("src") !== s.next.url)) {
+        ahead = new Image();
+        ahead.src = s.next.url;
+      }
+      var wait = s.poll_ms || RETRY_MS;
+      if (typeof s.remaining_ms === "number") wait = Math.min(wait, s.remaining_ms + 300);
+      again(Math.max(500, wait));
+    };
+    r.onerror = r.ontimeout = function () { again(RETRY_MS); }; // what is on screen stays
+    r.send();
+  }
+
+  window.addEventListener("resize", function () { again(300); }); // turned: the other show
+  poll();
+})();
+</script>
+</body>
+</html>

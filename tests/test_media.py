@@ -11,7 +11,7 @@ from PIL import Image
 
 from eo1server.config import Limits
 from eo1server.media import UnreadableError, check, is_candidate, probe, video_info, video_rotation
-from eo1server.models import Kind, MediaInfo, RejectReason
+from eo1server.models import Kind, MediaInfo, Orientation, RejectReason
 
 needs_ffmpeg = pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="no ffmpeg")
 
@@ -64,18 +64,17 @@ def test_is_candidate(name: str, ok: bool) -> None:
 # --- pictures ---
 
 
-def test_landscape_picture_is_rejected(tmp_path: Path) -> None:
+def test_landscape_picture_is_accepted(tmp_path: Path) -> None:
     info = probe(jpeg(tmp_path / "l.jpg", (400, 300)))
     assert (info.kind, info.width, info.height, info.rotation) == (Kind.PICTURE, 400, 300, 0)
-    r = check(info, Limits())
-    assert r is not None
-    assert (r.reason, r.detail) == (RejectReason.NOT_PORTRAIT, "landscape 400×300")
+    assert info.orientation is Orientation.LANDSCAPE
+    assert check(info, Limits()) is None
 
 
 def test_square_picture_is_rejected(tmp_path: Path) -> None:
     r = check(probe(jpeg(tmp_path / "s.jpg", (300, 300))), Limits())
     assert r is not None
-    assert (r.reason, r.detail) == (RejectReason.NOT_PORTRAIT, "square 300×300")
+    assert (r.reason, r.detail) == (RejectReason.SQUARE, "300×300")
 
 
 def test_narrow_portrait_is_accepted(tmp_path: Path) -> None:
@@ -96,7 +95,7 @@ def test_exif_rotated_landscape_pixels_are_portrait(tmp_path: Path, orientation:
 def test_exif_rotated_portrait_pixels_are_landscape(tmp_path: Path) -> None:
     info = probe(jpeg(tmp_path / "r.jpg", (300, 400), 6))
     assert (info.width, info.height) == (400, 300)
-    assert check(info, Limits()).detail == "landscape 400×300"  # type: ignore[union-attr]
+    assert info.orientation is Orientation.LANDSCAPE
 
 
 def test_upside_down_keeps_size(tmp_path: Path) -> None:
@@ -218,10 +217,10 @@ def test_long_picture_rule_ignores_pictures() -> None:
     assert check(MediaInfo(Kind.PICTURE, 1080, 1920), Limits(max_video_seconds=1)) is None
 
 
-def test_portrait_rule_comes_first() -> None:
-    r = check(MediaInfo(Kind.VIDEO, 1920, 1080, duration=500), Limits())
+def test_square_rule_comes_first() -> None:
+    r = check(MediaInfo(Kind.VIDEO, 1080, 1080, duration=500), Limits())
     assert r is not None
-    assert r.reason is RejectReason.NOT_PORTRAIT
+    assert r.reason is RejectReason.SQUARE
 
 
 # --- ffprobe JSON (pure) ---
@@ -293,7 +292,7 @@ def test_landscape_video(tmp_path: Path) -> None:
     assert (info.kind, info.width, info.height, info.rotation) == (Kind.VIDEO, 320, 180, 0)
     assert info.duration == pytest.approx(1.0, abs=0.05)
     assert info.fps == pytest.approx(25)
-    assert check(info, Limits()).detail == "landscape 320×180"  # type: ignore[union-attr]
+    assert info.orientation is Orientation.LANDSCAPE
 
 
 @pytest.mark.ffmpeg

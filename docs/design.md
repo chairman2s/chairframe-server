@@ -59,6 +59,10 @@ ZimaCube (Docker)                                       EO1 (eo1bian)
 
 ## Portrait check (the requirement)
 
+**Changed 2026-12-16:** landscape files are no longer rejected. They are made ready for landscape frames and never
+sent to the EO1; only square files are rejected for their shape. See [`play.md`](play.md). What follows is the
+original v1 decision; how the orientation is found still holds.
+
 Decide orientation **after** applying EXIF orientation to pictures and the rotation metadata to videos.
 Phone videos often store landscape pixels with a 90° rotation flag:
 - Pictures: `ImageOps.exif_transpose`.
