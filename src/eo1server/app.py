@@ -25,6 +25,8 @@ from pydantic import AwareDatetime, BaseModel, Field, model_validator
 from . import frame_agent, notify, overlay, skycard, weathercard
 from .catalog import Catalog, NotAPhoto
 from .config import Config
+from .devices import BadDevice, Device, Devices, UnknownDevice
+from .features import DeviceType
 from .models import Orientation
 from .occasions import BadOccasion
 from .player import MAX_DISPLAY, MAX_TRANSITION, MIN_DISPLAY, MIN_TRANSITION, Player, UnknownAlbum
@@ -166,6 +168,22 @@ class Settings(BaseModel):
     night_from: str | None = Field(None, pattern=_TIME)
     night_to: str | None = Field(None, pattern=_TIME)
     dashboard: str | None = Field(None, max_length=500, pattern=_WEB_ADDRESS)
+    videos: bool | None = None
+    living: bool | None = None
+    special_days: bool | None = None
+    notifications: bool | None = None
+
+
+class DeviceNew(BaseModel):
+    name: str
+    type: DeviceType = DeviceType.LCD
+    orientation: Orientation = Orientation.LANDSCAPE
+
+
+class DeviceChange(BaseModel):
+    name: str | None = None
+    type: DeviceType | None = None
+    orientation: Orientation | None = None
 
 
 def create_app(
@@ -181,21 +199,33 @@ def create_app(
     catalog = catalog or Catalog(config)
     player = player or Player(config, catalog)
     occasions = player.occasions
-    # The landscape show shares the library and the special days, and has its own cycle, album switches and timing.
+    # Every show shares the library and the special days, and has its own cycle, album switches, timing and features.
     landscape = landscape or Player(config, catalog, occasions=occasions, orientation=Orientation.LANDSCAPE)
 
     latest_weather = latest_weather or overlay.LatestWeather()  # one for both shows
 
-    def show(orientation: Orientation) -> Player:
-        return landscape if orientation is Orientation.LANDSCAPE else player
+    devices = Devices(config, catalog, occasions, player, landscape)
+
+    def chosen(device: str | None = None, orientation: Orientation = Orientation.PORTRAIT) -> Device:
+        """The device a request is about: `device`, or (Home Assistant, older pages) one of the two by shape."""
+        if device is None:
+            return devices.by_shape(orientation)
+        try:
+            return devices.get(device)
+        except UnknownDevice:
+            raise HTTPException(404, "no such device") from None
+
+    the_chosen = Depends(chosen)
+
+    def status_of(d: Device) -> Response:
+        return _json(d.player.status() | {"device": devices.view(d)})
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         config.cache_dir.mkdir(parents=True, exist_ok=True)
         catalog.load()
-        player.load()
-        landscape.load()
         occasions.load()
+        devices.load()
         if background:
             catalog.start()
             occasions.start()
@@ -205,8 +235,7 @@ def create_app(
         finally:
             occasions.stop()
             catalog.stop()  # joins the threads (if any) and saves the catalog
-            player.save()
-            landscape.save()
+            devices.save()
 
     app = FastAPI(title="ChairFrame-Server", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.catalog, app.state.player = catalog, player
@@ -222,10 +251,14 @@ def create_app(
         return {"ok": True}
 
     @app.get("/api/frame/state")
-    def frame_state(request: Request, scr: str | None = None, client: str = "") -> Response:
-        """`scr` picks the show. client=page is the player page (/play): it must not pass for the EO1, whose
-        address, notifications and control page the portrait show keeps track of."""
-        frame_show, page = show(screen_orientation(scr)), client == "page"
+    def frame_state(
+        request: Request, scr: str | None = None, client: str = "", device: str | None = None, name: str = ""
+    ) -> Response:
+        """`device` says which frame asks; without it, the shape of its screen (`scr`) picks one. client=page is the
+        player page (/play): it must not pass for the EO1, whose address, notifications and control page its show
+        keeps track of."""
+        address = request.client.host if request.client else None
+        frame_show, page = devices.asking(device, scr, name, address).player, client == "page"
         if request.client and not page:  # where the frame is: the web UI links to its own control page
             frame_show.saw_frame(request.client.host)
         state = frame_show.frame_state(watching=page)
@@ -233,33 +266,34 @@ def create_app(
         # screen with its own text; null when it is switched off.
         if page:
             state["page"] = play_version
+            state["turned"] = frame_show.orientation is Orientation.PORTRAIT  # how its videos are stored
         if page and frame_show.notes.showing(start=False) is None:
-            on = frame_show.clock_on or frame_show.weather_on
-            weather = latest_weather.view() if frame_show.weather_on else None
-            state["overlay"] = {"clock": frame_show.clock_on, "weather": weather} if on else None
+            clock, weather_on = frame_show.has("clock"), frame_show.has("weather")
+            weather = latest_weather.view() if weather_on else None
+            state["overlay"] = {"clock": clock, "weather": weather} if clock or weather_on else None
         return _json(state)
 
     @app.get("/api/frame/screen")
-    def frame_screen(scr: str | None = None) -> Response:
+    def frame_screen(request: Request, scr: str | None = None, device: str | None = None, name: str = "") -> Response:
         """For the Android app (android/): when to have the screen off, in the frame's own time (null: never), and the
         dashboard beside the photos (null: none)."""
-        s = show(screen_orientation(scr))
-        night = {"from": s.night_from, "to": s.night_to} if s.night_on else None
-        return _json({"night": night, "dashboard": s.dashboard or None})
+        s = devices.asking(device, scr, name, request.client.host if request.client else None).player
+        night = {"from": s.night_from, "to": s.night_to} if s.has("night") else None
+        return _json({"night": night, "dashboard": s.dashboard if s.has("dashboard") else None})
 
     @app.get("/api/frame/playlist")
-    def frame_playlist(scr: str | None = None) -> Response:
-        return _json(show(screen_orientation(scr)).playlist())
+    def frame_playlist(scr: str | None = None, device: str | None = None) -> Response:
+        return _json(devices.asking(device, scr).player.playlist())
 
     @app.post("/api/now/next")
-    def now_next(orientation: Orientation = Orientation.PORTRAIT) -> Response:
-        show(orientation).next()
-        return _json(show(orientation).status())
+    def now_next(d: Device = the_chosen) -> Response:
+        d.player.next()
+        return status_of(d)
 
     @app.post("/api/now/prev")
-    def now_prev(orientation: Orientation = Orientation.PORTRAIT) -> Response:
-        show(orientation).prev()
-        return _json(show(orientation).status())
+    def now_prev(d: Device = the_chosen) -> Response:
+        d.player.prev()
+        return status_of(d)
 
     @app.get("/media/weather/{condition}-{when}.png")
     def weather_icon(condition: str, when: Literal["day", "night"]) -> Response:
@@ -339,6 +373,8 @@ def create_app(
         return queue("", seconds=body.seconds, urgent=body.urgent, tag=body.tag, picture=skycard.card(view))
 
     def queue(message: str, *, urgent: bool, **fields: Any) -> Response:
+        if not player.has("notifications"):  # switched off in the web UI: no error, so automations carry on
+            return _json({"tag": fields.get("tag", ""), "place": None})
         try:
             note, place = player.notes.post(message, urgent=urgent, **fields)
         except notify.QueueFull:
@@ -393,16 +429,52 @@ def create_app(
         )
 
     @app.get("/api/ui/status")
-    def ui_status(orientation: Orientation = Orientation.PORTRAIT) -> Response:
-        return _json(show(orientation).status())
+    def ui_status(d: Device = the_chosen) -> Response:
+        return status_of(d)
+
+    # ---- devices (devices.py) ----
+
+    @app.get("/api/ui/devices")
+    def ui_devices() -> Response:
+        return _json(devices.describe())
+
+    @app.post("/api/ui/devices", status_code=201)
+    def ui_device_add(body: DeviceNew) -> Response:
+        try:
+            d = devices.add(body.name, body.type, body.orientation)
+        except BadDevice as e:
+            raise HTTPException(422, str(e)) from None
+        r = _json(devices.describe() | {"added": d.id})
+        r.status_code = 201
+        return r
+
+    @app.put("/api/ui/devices/{id_}")
+    def ui_device_change(id_: str, body: DeviceChange) -> Response:
+        try:
+            devices.change(id_, body.name, body.type, body.orientation)
+        except UnknownDevice:
+            raise HTTPException(404, "no such device") from None
+        except BadDevice as e:
+            raise HTTPException(422, str(e)) from None
+        return _json(devices.describe())
+
+    @app.delete("/api/ui/devices/{id_}")
+    def ui_device_remove(id_: str) -> Response:
+        try:
+            devices.remove(id_)
+        except UnknownDevice:
+            raise HTTPException(404, "no such device") from None
+        except BadDevice as e:
+            raise HTTPException(409, str(e)) from None
+        return _json(devices.describe())
 
     @app.post("/api/ui/albums/{name:path}")
-    def ui_album(name: str, body: AlbumSwitch, orientation: Orientation = Orientation.PORTRAIT) -> Response:
+    def ui_album(name: str, body: AlbumSwitch, d: Device = the_chosen) -> Response:
         try:
-            show(orientation).set_album(name, body.enabled)
+            d.player.set_album(name, body.enabled)
         except UnknownAlbum:
             raise HTTPException(404, f"no album called {name!r}") from None
-        return _json(show(orientation).status())
+        return status_of(d)
 
     @app.get("/api/ui/photos")
     def ui_photos() -> Response:
@@ -475,21 +547,15 @@ def create_app(
         return occasions_view()
 
     @app.put("/api/ui/settings")
-    def ui_settings(body: Settings, orientation: Orientation = Orientation.PORTRAIT) -> Response:
-        show(orientation).set_settings(**body.model_dump())
-        return _json(show(orientation).status())
+    def ui_settings(body: Settings, d: Device = the_chosen) -> Response:
+        d.player.set_settings(**body.model_dump())
+        return status_of(d)
 
     @app.post("/api/ui/rescan")
     def ui_rescan() -> Response:
         return _json({"started": catalog.request_rescan()})
 
     return app
-
-
-def screen_orientation(scr: str | None) -> Orientation:
-    """From the frame's "WIDTHxHEIGHT". Portrait, the EO1's, when it is missing or makes no sense."""
-    m = re.fullmatch(r"(\d{1,5})x(\d{1,5})", scr or "")
-    return Orientation.LANDSCAPE if m and int(m[1]) > int(m[2]) else Orientation.PORTRAIT
 
 
 def _json(data: Any) -> Response:

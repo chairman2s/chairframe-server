@@ -2,8 +2,15 @@ package com.github.chairman2s.eo1frame;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.net.Uri;
+import android.os.Build;
 
-/** What survives a restart: the server's address, the night and the dashboard it last sent, and whether it is night now. */
+import java.util.UUID;
+
+/**
+ * What survives a restart: the server's address, who this frame is, the night and the dashboard the server last sent,
+ * and whether it is night now.
+ */
 final class Prefs {
     private final SharedPreferences p;
 
@@ -26,6 +33,18 @@ final class Prefs {
             return false;
         p.edit().putString("server", scheme + "://" + u.getEncodedAuthority()).apply();
         return true;
+    }
+
+    /** For the server's addresses: who this frame is, made up once, and a name for people until they give it one. */
+    String me() {
+        synchronized (Prefs.class) { // the screen service and the page both ask at the first start
+            String id = p.getString("device", "");
+            if (id.isEmpty()) {
+                id = "app-" + UUID.randomUUID().toString().substring(0, 8);
+                p.edit().putString("device", id).commit();
+            }
+            return "device=" + id + "&name=" + Uri.encode(Build.MODEL);
+        }
     }
 
     Night night() {

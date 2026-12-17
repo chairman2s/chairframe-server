@@ -97,13 +97,12 @@ def test_old_weather_is_not_shown(env):
 
 def test_not_over_a_notification(env):
     client, *_ = env
-    client.put("/api/ui/settings", json={"clock": True})
-    page = "/api/frame/state?client=page&scr=800x1280"
+    page = "/api/frame/state?client=page&scr=800x1280"  # no name: it follows the EO1's show, which has no overlay
     client.post("/api/notify", json={"message": "hi", "seconds": 30}, headers=KEY)
     client.get(EO1)  # the EO1 starts it
     assert "overlay" not in client.get(page).json()
     client.delete("/api/notify", headers=KEY)
-    assert client.get(page).json()["overlay"]["clock"] is True
+    assert client.get(page).json()["overlay"] is None
 
 
 def test_icons(env):

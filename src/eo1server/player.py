@@ -20,7 +20,8 @@ from . import __version__, notecard, offline
 from .catalog import Catalog, Entry, Status, can_live
 from .config import Config
 from .cycle import Cycle, Now
-from .models import Kind, Orientation, SourceFile
+from .features import FEATURES, DeviceType, why_not
+from .models import Kind, Orientation, Rendition, SourceFile
 from .notify import Note, Notes
 from .occasions import Occasions
 
@@ -41,7 +42,7 @@ class UnknownAlbum(KeyError):
 
 
 class Player:
-    """One show: what frames of one orientation play, with its own cycle, album switches and timing."""
+    """One show: what a device plays, with its own cycle, album switches, timing and features (devices.py)."""
 
     def __init__(
         self,
@@ -52,8 +53,13 @@ class Player:
         rng: random.Random | None = None,
         occasions: Occasions | None = None,
         orientation: Orientation = Orientation.PORTRAIT,
+        kind: DeviceType | None = None,
+        state_file: str | None = None,
     ) -> None:
         self.orientation = orientation
+        portrait = orientation is Orientation.PORTRAIT
+        self.kind = kind or (DeviceType.EO1 if portrait else DeviceType.LCD)
+        self._state_file = state_file or ("state.json" if portrait else f"state-{orientation}.json")
         self.config, self.catalog, self._clock = config, catalog, clock
         self.occasions = occasions or Occasions(config, clock=clock)
         self._special: dict[str, Entry] = {}  # today's scenes, as entries the cycle can hold
@@ -68,6 +74,7 @@ class Player:
         )  # screen off (android/); the EO1 has its own
         self.dashboard = ""  # an address the Android app shows beside the photos
         self.clock_on = self.weather_on = False  # over the art on the player page (overlay.py); the EO1 has neither
+        self.videos_on = self.living_on = self.special_days_on = self.notifications_on = True
         self.cycle = Cycle(config.default_display_seconds, now=clock, rng=self._rng)
         self._synced: tuple | None = None  # (catalog version, album switches version, occasions state) last synced
         self._albums_version = 0
@@ -81,8 +88,7 @@ class Player:
 
     @property
     def _path(self) -> Path:
-        name = "state.json" if self.orientation is Orientation.PORTRAIT else f"state-{self.orientation}.json"
-        return self.config.data_dir / name
+        return self.config.data_dir / self._state_file
 
     def load(self) -> None:
         try:
@@ -105,6 +111,9 @@ class Player:
             self.night_from = str(s.get("night_from", self.night_from))
             self.night_to = str(s.get("night_to", self.night_to))
             self.dashboard = str(s.get("dashboard", ""))
+            self.videos_on, self.living_on = bool(s.get("videos", True)), bool(s.get("living", True))
+            self.special_days_on = bool(s.get("special_days", True))
+            self.notifications_on = bool(s.get("notifications", True))
             try:
                 self.cycle = Cycle.from_dict(data["cycle"], now=self._clock, rng=self._rng)
             except Exception as e:  # an old or damaged cycle: start a fresh one
@@ -136,6 +145,10 @@ class Player:
             "night_from": self.night_from,
             "night_to": self.night_to,
             "dashboard": self.dashboard,
+            "videos": self.videos_on,
+            "living": self.living_on,
+            "special_days": self.special_days_on,
+            "notifications": self.notifications_on,
         }
 
     def _save_quietly(self) -> None:
@@ -144,11 +157,51 @@ class Player:
         except OSError as e:
             log.error("cannot save the state: %s", e)
 
+    def forget(self) -> None:
+        """The device is gone: so is its state."""
+        with self._lock:
+            self._path.unlink(missing_ok=True)
+
+    # ---- the device ----
+
+    def become(self, kind: DeviceType, orientation: Orientation) -> None:
+        """Another type or shape of device. What people switched on stays stored for when it can do it again."""
+        with self._lock:
+            if (kind, orientation) != (self.kind, self.orientation):
+                self.kind, self.orientation = kind, orientation
+                self._albums_version += 1  # something else can play now
+                self._synced = None
+
+    def has(self, feature: str) -> bool:
+        """Switched on, and this device can do it."""
+        on = {
+            "videos": self.videos_on,
+            "living": self.living_on and self.videos_on,  # a living photo is a video
+            "special_days": self.special_days_on,
+            "notifications": self.notifications_on,
+            "clock": self.clock_on,
+            "weather": self.weather_on,
+            "night": self.night_on,
+            "dashboard": bool(self.dashboard),
+        }[feature]
+        return on and why_not(self.kind, self.orientation, feature) is None
+
+    def features(self) -> dict[str, bool]:
+        return {f: self.has(f) for f in FEATURES}
+
     # ---- the cycle ----
 
     def _plays(self, e: Entry) -> bool:
-        """Ready, and the shape of this show's screen."""
-        return e.status is Status.READY and e.rendition is not None and e.rendition.orientation is self.orientation
+        """Ready, the shape of this show's screen, and something the device can show."""
+        r = e.rendition
+        return e.status is Status.READY and r is not None and self._shows(r)
+
+    def _shows(self, r: Rendition) -> bool:
+        return r.orientation is self.orientation and (r.kind is not Kind.VIDEO or self.has("videos"))
+
+    def _still(self, e: Entry) -> bool:
+        """A living photo plays as the still it was made from."""
+        return e.living is not None and not self.has("living")
 
     def _enabled(self, album: str) -> bool:
         return self._albums.get(album, True)
@@ -178,11 +231,11 @@ class Player:
     def _occasion_entries(self) -> list[Entry]:
         """What today's occasions show (their scenes and albums), ready ones only. Empty: an ordinary day."""
         out: list[Entry] = []
-        today = self.occasions.today()
+        today = self._today()
         albums = {o.album for o, _ in today if o.album}
         for o, day in today:
             r = self.occasions.scene_for(o, day)
-            if r is not None and r.orientation is self.orientation:
+            if r is not None and self._shows(r):
                 # A scene is no source file, but the cycle and the frame only need an id, a title and a rendition.
                 name = r.file.rsplit("/", 1)[-1].split(".", 1)[0]
                 title = o.name.replace("/", "-").replace("_", " ")
@@ -191,6 +244,9 @@ class Player:
         if albums:
             out += [e for e in self.catalog.entries() if self._plays(e) and e.source.album in albums]
         return out
+
+    def _today(self) -> list:
+        return self.occasions.today() if self.has("special_days") else []
 
     def _entry(self, key: str) -> Entry | None:
         return self._special.get(key) or self.catalog.get(key)
@@ -295,6 +351,10 @@ class Player:
         night_from: str | None = None,
         night_to: str | None = None,
         dashboard: str | None = None,
+        videos: bool | None = None,
+        living: bool | None = None,
+        special_days: bool | None = None,
+        notifications: bool | None = None,
     ) -> None:
         with self._lock:
             if display_seconds is not None:
@@ -313,6 +373,19 @@ class Player:
                 self.night_to = night_to
             if dashboard is not None:
                 self.dashboard = dashboard
+            if videos is not None:
+                self.videos_on = videos
+            if living is not None:
+                self.living_on = living
+            if special_days is not None:
+                self.special_days_on = special_days
+            if notifications is not None:
+                self.notifications_on = notifications
+                if not notifications:
+                    self.notes.clear()
+                    self._note_step(start=False)
+            if videos is not None or special_days is not None:
+                self._albums_version += 1  # something else can play now
             self._save_quietly()
 
     # ---- what the frame reads ----
@@ -325,6 +398,9 @@ class Player:
         f = self._frame
         return f[0] if f and self._clock() - f[1] < 3 * self.config.poll_ms / 1000 + 30 else None
 
+    def frame_last_seen(self) -> tuple[str, float] | None:
+        return self._frame
+
     def frame_state(self, *, watching: bool = False) -> dict[str, Any]:
         """GET /api/frame/state. watching: a player page that only follows along, so it starts no notification."""
         with self._lock:
@@ -334,7 +410,7 @@ class Player:
             cur = self._now()
             nxt = self._entry(self.cycle.peek_next() or "") if cur else None
             state: dict[str, Any] = {
-                "item": _frame_item(cur[1]) if cur else None,
+                "item": self._item(cur[1]) if cur else None,
                 "transition": self.transition,
                 "poll_ms": self.config.poll_ms,
                 "blank": False,
@@ -342,8 +418,11 @@ class Player:
             if cur:
                 state["remaining_ms"] = int(cur[0].remaining * 1000)
             if nxt is not None and nxt.status is Status.READY and cur and nxt.key != cur[1].key:
-                state["next"] = _frame_item(nxt)
+                state["next"] = self._item(nxt)
             return state
+
+    def _item(self, e: Entry) -> dict[str, Any]:
+        return _frame_item(e, still=self._still(e))
 
     def _note_state(self, note: Note) -> dict[str, Any]:
         cur = self._now()
@@ -355,7 +434,7 @@ class Player:
             "blank": False,
         }
         if cur:
-            state["next"] = _frame_item(cur[1])  # the art comes back after it: fetched ahead
+            state["next"] = self._item(cur[1])  # the art comes back after it: fetched ahead
         return state
 
     def playlist(self) -> dict[str, Any]:
@@ -415,7 +494,7 @@ class Player:
             nxt = self._entry(self.cycle.peek_next() or "") if cur else None
             offline_entries = self._offline_entries()
             albums_on = dict(self._albums)
-            showing = [o.name for o, _ in self.occasions.today()]
+            showing = [o.name for o, _ in self._today()]
             owners = self.occasions.album_owners()
             settings = self._settings()
         entries = self.catalog.entries()
@@ -438,8 +517,8 @@ class Player:
         work, waiting = self.catalog.work()
         return {
             "orientation": self.orientation.value,
-            "now": _ui_item(cur[1], cur[0]) if cur else None,
-            "next": _ui_item(nxt) if nxt is not None and nxt.status is Status.READY else None,
+            "now": _ui_item(cur[1], cur[0], still=self._still(cur[1])) if cur else None,
+            "next": _ui_item(nxt, still=self._still(nxt)) if nxt is not None and nxt.status is Status.READY else None,
             "albums": [
                 {"name": name, "enabled": albums_on.get(name, True), "occasion": owners.get(name), **c}
                 for name, c in sorted(counts.items())
@@ -493,15 +572,15 @@ def _frame_item(e: Entry, *, still: bool = False) -> dict[str, Any]:
     return item
 
 
-def _ui_item(e: Entry, now: Now | None = None) -> dict[str, Any]:
-    r = e.shown
+def _ui_item(e: Entry, now: Now | None = None, *, still: bool = False) -> dict[str, Any]:
+    r = e.rendition if still else e.shown
     assert r is not None
     d: dict[str, Any] = {
         "id": e.key,
         "title": e.source.title,
         "album": e.source.album,
         "kind": r.kind.value,
-        "living": e.living is not None,
+        "living": e.living is not None and not still,
         "preview": media_url(r.poster or r.file) if r.kind is Kind.VIDEO else media_url(r.file),
     }
     if now is not None:
