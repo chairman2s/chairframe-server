@@ -69,5 +69,8 @@ To undo: `--ez home false`, or the menu, gives the home screen back, and
 The dashboard loads half a minute after the start, so that it opens at once, and sleeps while the photos show. The app
 turns on Home Assistant's own kiosk mode in it, which hides the sidebar and header.
 
+Frameo has a sleep schedule of its own. While it is the home screen, updating this app puts Frameo in front for a
+moment, and at its night it turns the screen off. The power button, or `input keyevent KEYCODE_WAKEUP`, turns it on.
+
 The service keeps the CPU awake with the screen off, so a frame should be on mains power. An alarm starts it again at the
 next change if Android has stopped it.
