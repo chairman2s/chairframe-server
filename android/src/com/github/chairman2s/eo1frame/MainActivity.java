@@ -28,7 +28,8 @@ import java.util.List;
 
 /**
  * The photos (the server's player page), filling the screen, and a dashboard beside them: a swipe to the left opens it,
- * and it goes away by itself. A long press on the photos opens the menu. Everything else goes to the page.
+ * and it goes away by itself. Home Assistant can also put a page there, which stays until it says so. A long press on
+ * the photos opens the menu. Everything else goes to the page.
  */
 public class MainActivity extends Activity {
     private static final String TAG = "eo1frame", FRAMEO = "net.frameo.frame";
@@ -48,12 +49,14 @@ public class MainActivity extends Activity {
     private Prefs prefs;
     private Page photos, dashboard;
     private FrameLayout side; // the dashboard, with the bar above it
+    private String sideShows = ""; // the address it was opened with
     private boolean sideOpen, menuOpen, swallow, swiping;
     private float downX, downY;
 
     private final Runnable longPress = this::longPressed, back = this::showPhotos, preload = this::preload;
     private final SharedPreferences.OnSharedPreferenceChangeListener changed = (p, key) -> {
         if ("dashboard".equals(key)) main.post(this::newDashboard);
+        if ("page".equals(key) || "page_url".equals(key)) main.post(this::newPage);
     };
 
     @Override
@@ -74,6 +77,7 @@ public class MainActivity extends Activity {
         startForegroundService(new Intent(this, ScreenService.class));
         if (prefs.server().isEmpty()) askServer();
         else openPhotos();
+        if (pageWanted()) main.post(this::newPage); // the app was restarted meanwhile
         main.postDelayed(preload, PRELOAD_MS);
     }
 
@@ -112,7 +116,7 @@ public class MainActivity extends Activity {
         bar.setTextColor(0xFFE1E1E1);
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setPadding(px(20), 0, px(40), 0);
-        bar.setOnClickListener(v -> showPhotos());
+        bar.setOnClickListener(v -> leave());
         f.addView(bar, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, px(BAR_DP)));
         dashboard = new Page(this, "Home Assistant", KIOSK);
         dashboard.setAwake(false);
@@ -127,19 +131,55 @@ public class MainActivity extends Activity {
         if (!dashboard.isOpen() && !prefs.dashboard().isEmpty()) openDashboard();
     }
 
+    /** Home Assistant's page is up, or should be. */
+    private boolean pageWanted() {
+        return !prefs.pageId().isEmpty() && !prefs.pageClosed();
+    }
+
+    /** What belongs beside the photos now. */
+    private String sideUrl() {
+        return pageWanted() ? prefs.pageUrl() : prefs.dashboard();
+    }
+
     private void openDashboard() {
         dashboard.say("Laster …");
-        dashboard.open(prefs.dashboard());
+        sideShows = sideUrl();
+        dashboard.open(sideShows);
     }
 
     private void newDashboard() {
+        if (pageWanted()) return; // for after it
         dashboard.close();
         if (prefs.dashboard().isEmpty()) showPhotos();
         else openDashboard();
     }
 
+    /** Home Assistant put a page up, changed it or took it away. */
+    private void newPage() {
+        if (pageWanted()) {
+            if (!sideUrl().equals(sideShows) || !dashboard.isOpen()) openDashboard();
+            showDashboard();
+            stay();
+        } else if (!sideUrl().equals(sideShows)) { // what is up is Home Assistant's page, and that is over
+            showPhotos();
+        } else {
+            stay(); // the same address as the dashboard: it goes away like the dashboard does
+        }
+    }
+
+    private void showPageAgain() {
+        prefs.setPageClosed(false);
+        newPage();
+    }
+
+    /** People go back to the photos. */
+    private void leave() {
+        if (sideOpen && pageWanted()) prefs.setPageClosed(true);
+        showPhotos();
+    }
+
     private void showDashboard() {
-        if (sideOpen || prefs.dashboard().isEmpty()) return;
+        if (sideOpen || sideUrl().isEmpty()) return;
         sideOpen = true;
         dashboard.setAwake(true);
         if (!dashboard.isOpen()) openDashboard();
@@ -160,7 +200,9 @@ public class MainActivity extends Activity {
             side.setVisibility(View.INVISIBLE);
             String at = dashboard.at();
             // someone went elsewhere in Home Assistant: next time, the frame's own dashboard. A login is left alone.
-            if (!at.isEmpty() && !isLogin(at) && !at.startsWith(prefs.dashboard())) openDashboard();
+            boolean elsewhere = !at.isEmpty() && !isLogin(at) && !at.startsWith(sideShows);
+            if (sideUrl().isEmpty()) dashboard.close();
+            else if (elsewhere || !sideUrl().equals(sideShows)) openDashboard();
             dashboard.setAwake(false);
         });
     }
@@ -172,7 +214,7 @@ public class MainActivity extends Activity {
     /** The photos come back this long after the last touch. */
     private void stay() {
         main.removeCallbacks(back);
-        if (sideOpen) main.postDelayed(back, isLogin(dashboard.at()) ? BACK_LOGIN_MS : BACK_MS);
+        if (sideOpen && !pageWanted()) main.postDelayed(back, isLogin(dashboard.at()) ? BACK_LOGIN_MS : BACK_MS);
     }
 
     // ---- touch ----
@@ -202,7 +244,7 @@ public class MainActivity extends Activity {
                     swiping = false;
                     if (sideOpen == dx > 0) {
                         takeTouch();
-                        if (sideOpen) showPhotos();
+                        if (sideOpen) leave();
                         else showDashboard();
                     }
                 }
@@ -238,6 +280,10 @@ public class MainActivity extends Activity {
         if (!prefs.dashboard().isEmpty()) {
             names.add("Home Assistant");
             actions.add(this::showDashboard);
+        }
+        if (!prefs.pageId().isEmpty() && prefs.pageClosed()) {
+            names.add("Show Home Assistant's page again");
+            actions.add(this::showPageAgain);
         }
         names.add("Reload the pages");
         actions.add(() -> {
@@ -362,6 +408,6 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() { // there is nothing behind the photos
-        showPhotos();
+        leave();
     }
 }

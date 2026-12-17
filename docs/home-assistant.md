@@ -91,6 +91,26 @@ forecasts; optionally `location`, `seconds`, `urgent`, `tag` (`weather` by defau
         seconds: 300
 ```
 
+`eo1bian.show_page`: a web page (`url`), such as a dashboard, on an Android frame instead of its pictures. Needs the
+[ChairFrame app](../android/README.md) 1.3. Optionally `device` (its id under **Devices**; the first landscape frame
+when left out), `seconds` and `tag`. It stays until `eo1bian.clear_page`, its time is up, or someone goes back to the
+pictures on the frame. Asking again with the same `tag` goes on with the same page, so one that people closed stays
+closed; a page that had `seconds` and is asked for again without them counts as a new one. It does not light a dark
+screen.
+
+```yaml
+# The 3D printer, for as long as it prints and ten minutes after
+- triggers:
+    - trigger: state
+      entity_id: sensor.printer_state
+  conditions: "{{ trigger.to_state.state in ['printing', 'complete', 'cancelled'] }}"
+  actions:
+    - action: eo1bian.show_page
+      data: >
+        {% set page = {'url': 'http://192.168.1.40:8123/photo-frame/printer', 'tag': 'printer'} %}
+        {{ page if trigger.to_state.state == 'printing' else dict(page, seconds=600) }}
+```
+
 `eo1bian.clear_notification`: `tag`, or nothing for all.
 
 ```yaml

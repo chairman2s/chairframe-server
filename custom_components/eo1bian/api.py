@@ -87,6 +87,18 @@ class Server:
 
         await self._call("DELETE", "/api/notify" + (f"/{quote(tag, safe='')}" if tag else ""), auth=True)
 
+    async def show_page(self, device: str, url: str, **fields: Any) -> None:
+        """A web page on an Android frame instead of its pictures."""
+        from urllib.parse import quote
+
+        await self._call("PUT", f"/api/devices/{quote(device, safe='')}/page", {"url": url, **fields}, auth=True)
+
+    async def clear_page(self, device: str, tag: str | None = None) -> None:
+        from urllib.parse import quote
+
+        query = f"?tag={quote(tag, safe='')}" if tag else ""
+        await self._call("DELETE", f"/api/devices/{quote(device, safe='')}/page{query}", auth=True)
+
     async def image(self, path: str) -> bytes:
         url = media_url(self.base, path)
         if url is None:

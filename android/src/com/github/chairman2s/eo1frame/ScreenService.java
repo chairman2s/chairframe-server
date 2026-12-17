@@ -31,13 +31,13 @@ import java.net.URL;
 import java.util.Calendar;
 
 /**
- * Turns the screen off at night and on in the morning. It asks the server for the hours (and for the dashboard that
+ * Turns the screen off at night and on in the morning. It asks the server for the hours (and for the pages that
  * MainActivity shows) and keeps them, so they also hold while the server is away. The frame runs on mains power, so the
  * CPU stays awake with the screen off.
  */
 public class ScreenService extends Service {
     private static final String TAG = "eo1frame";
-    private static final int TICK_MS = 5_000, ASK_MS = 30_000;
+    private static final int TICK_MS = 5_000, ASK_MS = 10_000;
     private static final int STAY_MS = 5 * 60_000; // how long the screen stays on at night after someone used it
 
     /** The last touch, or the screen being turned on by hand; elapsedRealtime. Far back: nobody yet. */
@@ -168,6 +168,10 @@ public class ScreenService extends Service {
                     JSONObject all = new JSONObject(answer);
                     String url = all.isNull("dashboard") ? "" : all.getString("dashboard");
                     if (!url.equals(prefs.dashboard())) prefs.setDashboard(url);
+                    JSONObject page = all.optJSONObject("page");
+                    String id = page == null ? "" : page.getString("id");
+                    String at = page == null ? "" : page.getString("url");
+                    if (!id.equals(prefs.pageId()) || !at.equals(prefs.pageUrl())) prefs.setPage(id, at);
                     Night n = Night.parse(answer);
                     Night old = prefs.night();
                     if (n.from != old.from || n.to != old.to) {
