@@ -30,7 +30,7 @@ type Eo1ConfigEntry = ConfigEntry[Eo1Data]
 
 
 class ServerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
-    """eo1bian-server's status: now showing, albums, display time, notifications."""
+    """ChairFrame-Server's status: now showing, albums, display time, notifications."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry, server: Server) -> None:
         super().__init__(

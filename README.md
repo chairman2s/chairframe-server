@@ -1,7 +1,7 @@
-# eo1bian-server
+# ChairFrame-Server
 
-A self-hosted picture and video server for an Electric Objects EO1 frame running
-[eo1bian](https://github.com/eo1bian/eo1bian), to run as a Docker app on a **ZimaCube running ZimaOS**.
+A self-hosted picture and video server for the photo frames in the house: an Electric Objects EO1 running
+[eo1bian](https://github.com/eo1bian/eo1bian), and Android frames. It runs as a Docker app on a **ZimaCube running ZimaOS**.
 
 - **Streaming:** the frame streams art over the LAN instead of storing it all on its 488 MB storage.
 - **Albums:** folders of photos and videos become albums.
@@ -12,6 +12,11 @@ A self-hosted picture and video server for an Electric Objects EO1 frame running
 
 **Status:** v0.1 written, not yet tried on the frame. Design in [`docs/design.md`](docs/design.md), terms in
 [`GLOSSARY.md`](GLOSSARY.md).
+
+**The name:** this was `eo1bian-server` until December 2026. These keep the old name, so nothing has to be set up again: the
+Home Assistant integration `eo1bian`, the data folder `/DATA/AppData/eo1bian-server`, the Python package `eo1server` and
+the Android app's id. An installed ZimaOS app needs one change: its image is now
+`ghcr.io/chairman2s/chairframe-server:latest`.
 
 ## Docs
 

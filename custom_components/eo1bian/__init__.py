@@ -1,4 +1,4 @@
-"""The EO1 frame: eo1bian-server (what plays, albums, notifications) and the frame's own agent (screen)."""
+"""The EO1 frame: ChairFrame-Server (what plays, albums, notifications) and the frame's own agent (screen)."""
 
 from __future__ import annotations
 

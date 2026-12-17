@@ -1,7 +1,7 @@
 [project]
-name = "eo1bian-server"
+name = "chairframe-server"
 version = "0.1.0"
-description = "Streams portrait pictures and videos to an Electric Objects EO1 frame running eo1bian"
+description = "Streams pictures and videos to the photo frames in the house"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -22,7 +22,7 @@ dev = [
 ]
 
 [project.scripts]
-eo1bian-server = "eo1server.__main__:main"
+chairframe-server = "eo1server.__main__:main"
 
 [build-system]
 requires = ["hatchling"]

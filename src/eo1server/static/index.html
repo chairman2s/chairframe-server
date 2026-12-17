@@ -6,7 +6,7 @@
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#f4f2ee" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#121417" media="(prefers-color-scheme: dark)">
-<title>EO1 server</title>
+<title>ChairFrame</title>
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <style>
 :root {
@@ -190,7 +190,7 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
 <div class="wrap">
   <header>
     <img src="icon.svg" alt="">
-    <h1>EO1 server</h1>
+    <h1>ChairFrame</h1>
     <span class="ver" id="ver"></span>
     <select id="show" aria-label="Frames to show">
       <option value="portrait">Portrait frames</option>
@@ -267,12 +267,12 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
               <label for="nightFrom">from</label> <input id="nightFrom" type="time">
               <label for="nightTo">to</label> <input id="nightTo" type="time">
             </div>
-            <div class="small muted" id="nightHint">Needs the photo frame app on the frame.</div>
+            <div class="small muted" id="nightHint">Needs the ChairFrame app on the frame.</div>
           </fieldset>
           <div class="row" id="dashSet" hidden>
             <label for="dash">Dashboard</label>
             <input id="dash" type="url" inputmode="url" maxlength="500" placeholder="http://homeassistant.local:8123/photo-frame" aria-describedby="dashHint">
-            <div class="small muted" id="dashHint">A Home Assistant dashboard: swipe left on the frame to see it. Needs the photo frame app. Empty for none.</div>
+            <div class="small muted" id="dashHint">A Home Assistant dashboard: swipe left on the frame to see it. Needs the ChairFrame app. Empty for none.</div>
           </div>
           <div class="field">
             <button class="btn primary" type="submit" id="save" disabled>Save</button>

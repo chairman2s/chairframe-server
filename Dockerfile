@@ -25,9 +25,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # --- runtime ----------------------------------------------------------------------------------------------------
 FROM python:3.12-slim-trixie
 
-LABEL org.opencontainers.image.title="eo1bian-server" \
-      org.opencontainers.image.description="Streams portrait pictures and videos to an Electric Objects EO1 frame running eo1bian" \
-      org.opencontainers.image.source="https://github.com/chairman2s/eo1bian-server"
+LABEL org.opencontainers.image.title="ChairFrame-Server" \
+      org.opencontainers.image.description="Streams pictures and videos to the photo frames in the house" \
+      org.opencontainers.image.source="https://github.com/chairman2s/chairframe-server"
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core \

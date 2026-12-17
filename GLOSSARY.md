@@ -1,12 +1,13 @@
-# eo1bian-server
+# ChairFrame-Server
 
-A server on the home NAS that plays portrait pictures and videos on an Electric Objects EO1 frame over the LAN,
-deciding what is on screen and for how long.
+A server on the home NAS that plays pictures and videos on the photo frames in the house over the LAN, deciding what
+is on screen and for how long.
 
 ## Language
 
 **Frame**:
-The EO1 picture frame running eo1bian, which shows whatever the server says is current.
+A screen that shows pictures: the EO1 running eo1bian, or an Android frame running the ChairFrame app. It shows
+whatever the server says is current.
 _Avoid_: Display, screen, client, device
 
 **Library**:

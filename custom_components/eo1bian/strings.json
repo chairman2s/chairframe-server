@@ -2,7 +2,7 @@
   "config": {
     "step": {
       "user": {
-        "title": "eo1bian-server",
+        "title": "ChairFrame-Server",
         "description": "The server that picks what the EO1 plays.",
         "data": {
           "server": "Server address",
@@ -29,7 +29,7 @@
       }
     },
     "error": {
-      "cannot_connect": "Cannot reach eo1bian-server at that address.",
+      "cannot_connect": "Cannot reach ChairFrame-Server at that address.",
       "cannot_connect_frame": "Cannot reach the frame at that address.",
       "invalid_auth": "The frame refused that access code."
     },

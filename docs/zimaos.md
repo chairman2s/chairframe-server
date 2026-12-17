@@ -20,7 +20,7 @@ pages read. Check it on the ZimaCube itself.
 
 | Field | Required | Notes |
 |---|---|---|
-| `id` | yes | Reverse-domain ID, e.g. `com.chairman2s.eo1bian-server`. Letters, digits, `.`, `_`, `-`. At least two segments. Lowercased at build |
+| `id` | yes | Reverse-domain ID, e.g. `com.chairman2s.chairframe-server`. Letters, digits, `.`, `_`, `-`. At least two segments. Lowercased at build |
 | `main` | yes | The `services:` entry that serves the web UI |
 | `index` | yes in practice | Path appended to the entry URL, usually `/` |
 | `port_map` | yes | Web UI port as a **quoted string** (`"8090"`). An unquoted number is a listed mistake |
@@ -107,11 +107,11 @@ Still to check when installing: the exact Custom Install steps in the ZimaOS UI.
 ## Draft compose for the ZimaCube
 
 ```yaml
-name: eo1bian-server
+name: chairframe-server
 services:
-  eo1bian-server:
-    image: ghcr.io/chairman2s/eo1bian-server:latest   # public image, built by GitHub Actions
-    container_name: eo1bian-server
+  chairframe-server:
+    image: ghcr.io/chairman2s/chairframe-server:latest   # public image, built by GitHub Actions
+    container_name: chairframe-server
     ports:
       - target: 8090
         published: "8090"          # fixed: the EO1's eo1.txt points at this port
@@ -129,8 +129,8 @@ services:
       MAX_JOBS: "1"
     restart: unless-stopped
 x-casaos:
-  id: com.chairman2s.eo1bian-server
-  main: eo1bian-server
+  id: com.chairman2s.chairframe-server
+  main: chairframe-server
   index: /
   port_map: "8090"
   scheme: http
