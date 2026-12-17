@@ -162,3 +162,45 @@ clear_notification:
       selector:
         config_entry:
           integration: eo1bian
+show_page:
+  fields:
+    url:
+      required: true
+      example: http://192.168.1.40:8123/photo-frame/printer
+      selector:
+        text:
+          type: url
+    device:
+      default: landscape
+      selector:
+        text:
+    seconds:
+      example: 600
+      selector:
+        number:
+          min: 5
+          max: 604800
+          unit_of_measurement: s
+          mode: box
+    tag:
+      example: printer
+      selector:
+        text:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: eo1bian
+clear_page:
+  fields:
+    device:
+      default: landscape
+      selector:
+        text:
+    tag:
+      example: printer
+      selector:
+        text:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: eo1bian

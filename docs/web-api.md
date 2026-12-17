@@ -108,6 +108,19 @@ Changes:
 
 422: a bad name, type or shape, or too many devices (40). 404: no such device.
 
+## A page instead of the pictures
+
+`PUT /api/devices/{id}/page`, body `{"url": "http://…", "tag": "printer", "seconds": 600}`: the frame shows this web
+page until it is cleared, or for `seconds` (5 to 604800). `tag` and `seconds` may be left out. Answers `{"id", "until"}`. The
+same tag again keeps the `id`, unless the page was about to end and now is not. The frame gets it with its next
+`GET /api/frame/screen`. 404: no such device; 409: not a frame with the app; 422: a bad address.
+
+`DELETE /api/devices/{id}/page`, optionally `?tag=`: answers `{"cleared": true}`. Both need `NOTIFY_KEY`, like
+notifications ([`notifications.md`](notifications.md)).
+
+`DELETE /api/ui/devices/{id}/page`: the same for the web UI, without the key. Answers the list of devices, where `page`
+says what is shown: `{"url", "tag", "until"}` or `null`.
+
 ## `POST /api/ui/rescan`
 
 Starts a scan of the library now (returns at once). Returns `{"started": true}`, or `{"started": false}` when

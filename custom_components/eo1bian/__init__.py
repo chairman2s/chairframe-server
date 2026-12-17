@@ -37,6 +37,9 @@ SERVICE_PICTURE = "show_picture"
 SERVICE_WEATHER = "show_weather"
 SERVICE_UPDATE_WEATHER = "update_weather"
 SERVICE_SKY = "show_sky"
+SERVICE_PAGE = "show_page"
+SERVICE_CLEAR_PAGE = "clear_page"
+FIRST_LANDSCAPE = "landscape"  # the device that is always there (docs/play.md)
 MAX_PICTURE_BYTES = 10 * 1024 * 1024
 ATTR_ENTRY = "config_entry_id"
 
@@ -86,6 +89,22 @@ SKY_SCHEMA = vol.Schema(
     }
 )
 CLEAR_SCHEMA = vol.Schema({vol.Optional(ATTR_ENTRY): cv.string, vol.Optional("tag"): cv.string})
+PAGE_SCHEMA = vol.Schema(
+    {
+        vol.Optional(ATTR_ENTRY): cv.string,
+        vol.Optional("device", default=FIRST_LANDSCAPE): cv.string,
+        vol.Required("url"): vol.All(cv.url, vol.Match(r"^https?://"), vol.Length(max=500)),
+        vol.Optional("seconds"): vol.All(vol.Coerce(float), vol.Range(min=5, max=604800)),
+        vol.Optional("tag"): vol.All(cv.string, vol.Length(max=100)),
+    }
+)
+CLEAR_PAGE_SCHEMA = vol.Schema(
+    {
+        vol.Optional(ATTR_ENTRY): cv.string,
+        vol.Optional("device", default=FIRST_LANDSCAPE): cv.string,
+        vol.Optional("tag"): cv.string,
+    }
+)
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
@@ -156,6 +175,21 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
     hass.services.async_register(DOMAIN, SERVICE_SKY, sky, schema=SKY_SCHEMA)
     hass.services.async_register(DOMAIN, SERVICE_CLEAR, clear, schema=CLEAR_SCHEMA)
+
+    async def show_page(call: ServiceCall) -> None:
+        try:
+            await (await _server(call)).show_page(**{k: v for k, v in call.data.items() if k != ATTR_ENTRY})
+        except Eo1Error as e:
+            raise HomeAssistantError(str(e)) from e
+
+    async def clear_page(call: ServiceCall) -> None:
+        try:
+            await (await _server(call)).clear_page(call.data["device"], call.data.get("tag"))
+        except Eo1Error as e:
+            raise HomeAssistantError(str(e)) from e
+
+    hass.services.async_register(DOMAIN, SERVICE_PAGE, show_page, schema=PAGE_SCHEMA)
+    hass.services.async_register(DOMAIN, SERVICE_CLEAR_PAGE, clear_page, schema=CLEAR_PAGE_SCHEMA)
     return True
 
 

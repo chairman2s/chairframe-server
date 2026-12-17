@@ -24,10 +24,10 @@ def env(tmp_path):
 
 def test_the_night_is_per_show_and_survives_a_restart(env):
     client, config = env
-    assert client.get(WIDE).json() == {"night": None, "dashboard": None}
+    assert client.get(WIDE).json() == {"night": None, "dashboard": None, "page": None}
     client.put(SETTINGS, json={"night": True, "night_from": "22:30"})
-    assert client.get(WIDE).json() == {"night": {"from": "22:30", "to": "07:00"}, "dashboard": None}
-    assert client.get(TALL).json() == {"night": None, "dashboard": None}
+    assert client.get(WIDE).json() == {"night": {"from": "22:30", "to": "07:00"}, "dashboard": None, "page": None}
+    assert client.get(TALL).json() == {"night": None, "dashboard": None, "page": None}
     again = Player(config, Catalog(config), orientation=Orientation.LANDSCAPE)
     again.load()
     assert (again.night_on, again.night_from, again.night_to) == (True, "22:30", "07:00")

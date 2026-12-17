@@ -39,8 +39,12 @@ version in `page`.
 ## Night and dashboard
 
 Under **Devices**: when the screen is off, and a Home Assistant dashboard to swipe to. Only the
-Android app follows them. It asks `GET /api/frame/screen?scr=1280x800&device=<id>`, which answers `{"night": {"from": "23:00",
-"to": "07:00"}, "dashboard": "http://…"}`. The hours are in the frame's own time. Either is `null` when it is not set.
+Android app follows them. It asks `GET /api/frame/screen?scr=1280x800&device=<id>`, which answers
+`{"night": {"from": "23:00", "to": "07:00"}, "dashboard": "http://…", "page": null}`. The hours are in the frame's own
+time. Each is `null` when it is not set.
+
+Home Assistant can also put a page on the frame by itself, such as a 3D printer while it prints: `eo1bian.show_page` in
+[`home-assistant.md`](home-assistant.md). The frame then gets it in `page`, as `{"id", "url"}`.
 
 ## Clock and weather
 

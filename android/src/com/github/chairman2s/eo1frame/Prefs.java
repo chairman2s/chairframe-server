@@ -65,6 +65,29 @@ final class Prefs {
         p.edit().putString("dashboard", web ? url : "").apply();
     }
 
+    /** The page Home Assistant wants on the screen now, by its id; "" for none. */
+    String pageId() {
+        return p.getString("page", "");
+    }
+
+    String pageUrl() {
+        return p.getString("page_url", "");
+    }
+
+    void setPage(String id, String url) {
+        boolean web = url.startsWith("http://") || url.startsWith("https://");
+        p.edit().putString("page_url", web ? url : "").putString("page", web ? id : "").apply();
+    }
+
+    /** Someone went back to the photos from it: it stays away. */
+    boolean pageClosed() {
+        return pageId().equals(p.getString("page_closed", ""));
+    }
+
+    void setPageClosed(boolean closed) {
+        p.edit().putString("page_closed", closed ? pageId() : "").apply();
+    }
+
     /** Keep the listener somewhere: Android holds it only weakly. */
     void listen(SharedPreferences.OnSharedPreferenceChangeListener l) {
         p.registerOnSharedPreferenceChangeListener(l);

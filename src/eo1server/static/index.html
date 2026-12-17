@@ -1038,6 +1038,12 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
         a.href = x.play; a.target = "_blank"; a.rel = "noopener"; a.title = "Open this on the frame";
         body.append(a);
       }
+      if (x.page) {
+        const line = el("div", "occnow"), stop = el("button", "btn sm", "Stop showing"); stop.type = "button";
+        stop.addEventListener("click", () => devAct("DELETE", `/api/ui/devices/${encodeURIComponent(x.id)}/page`));
+        line.append(el("span", "", `Home Assistant shows a page on it${x.page.tag ? `: ${x.page.tag}` : ""}`), stop);
+        body.append(line);
+      }
       const b = el("button", "btn sm", "Edit"); b.type = "button"; b.id = "dev-" + x.id;
       b.setAttribute("aria-label", `Edit ${x.name}`);
       b.addEventListener("click", () => openDevice(x));

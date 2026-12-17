@@ -10,7 +10,7 @@ import io
 import json
 import logging
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime
 from importlib.resources import files
@@ -174,6 +174,14 @@ class Settings(BaseModel):
     notifications: bool | None = None
 
 
+class PagePost(BaseModel):
+    """docs/web-api.md: a web page on a frame instead of its pictures."""
+
+    url: str = Field(min_length=1, max_length=500, pattern=_WEB_ADDRESS)
+    tag: str = Field("", max_length=100)
+    seconds: float | None = Field(None, ge=notify.MIN_SECONDS, le=7 * 86_400)
+
+
 class DeviceNew(BaseModel):
     name: str
     type: DeviceType = DeviceType.LCD
@@ -193,6 +201,7 @@ def create_app(
     player: Player | None = None,
     landscape: Player | None = None,
     latest_weather: overlay.LatestWeather | None = None,
+    clock: Callable[[], float] | None = None,
     background: bool = True,
 ) -> FastAPI:
     """`background=False` runs no scanner or worker threads (for tests, which drive the catalog themselves)."""
@@ -204,7 +213,7 @@ def create_app(
 
     latest_weather = latest_weather or overlay.LatestWeather()  # one for both shows
 
-    devices = Devices(config, catalog, occasions, player, landscape)
+    devices = Devices(config, catalog, occasions, player, landscape, clock=clock)
 
     def chosen(device: str | None = None, orientation: Orientation = Orientation.PORTRAIT) -> Device:
         """The device a request is about: `device`, or (Home Assistant, older pages) one of the two by shape."""
@@ -276,10 +285,16 @@ def create_app(
     @app.get("/api/frame/screen")
     def frame_screen(request: Request, scr: str | None = None, device: str | None = None, name: str = "") -> Response:
         """For the Android app (android/): when to have the screen off, in the frame's own time (null: never), and the
-        dashboard beside the photos (null: none)."""
-        s = devices.asking(device, scr, name, request.client.host if request.client else None).player
-        night = {"from": s.night_from, "to": s.night_to} if s.has("night") else None
-        return _json({"night": night, "dashboard": s.dashboard if s.has("dashboard") else None})
+        dashboard beside the photos, and the page to show instead of them now (null: none)."""
+        d = devices.asking(device, scr, name, request.client.host if request.client else None)
+        s, page = d.player, devices.page(d)
+        return _json(
+            {
+                "night": {"from": s.night_from, "to": s.night_to} if s.has("night") else None,
+                "dashboard": s.dashboard if s.has("dashboard") else None,
+                "page": {"id": page.id, "url": page.url} if page else None,
+            }
+        )
 
     @app.get("/api/frame/playlist")
     def frame_playlist(scr: str | None = None, device: str | None = None) -> Response:
@@ -401,6 +416,25 @@ def create_app(
             poke_frame()
         return _json({"cleared": cleared})
 
+    # ---- a page on a frame (Home Assistant; docs/web-api.md) ----
+
+    @app.put("/api/devices/{id_}/page", dependencies=[Depends(notify_key)])
+    def page_show(id_: str, body: PagePost) -> Response:
+        try:
+            page = devices.show_page(id_, body.url, body.tag, body.seconds)
+        except UnknownDevice:
+            raise HTTPException(404, "no such device") from None
+        except BadDevice as e:
+            raise HTTPException(409, str(e)) from None
+        return _json({"id": page.id, "until": page.until})
+
+    @app.delete("/api/devices/{id_}/page", dependencies=[Depends(notify_key)])
+    def page_clear(id_: str, tag: str | None = None) -> Response:
+        try:
+            return _json({"cleared": devices.clear_page(id_, tag)})
+        except UnknownDevice:
+            raise HTTPException(404, "no such device") from None
+
     # ---- the web UI ----
 
     @app.get("/", response_class=HTMLResponse)
@@ -456,6 +490,14 @@ def create_app(
             raise HTTPException(404, "no such device") from None
         except BadDevice as e:
             raise HTTPException(422, str(e)) from None
+        return _json(devices.describe())
+
+    @app.delete("/api/ui/devices/{id_}/page")
+    def ui_page_stop(id_: str) -> Response:
+        try:
+            devices.clear_page(id_)
+        except UnknownDevice:
+            raise HTTPException(404, "no such device") from None
         return _json(devices.describe())
 
     @app.delete("/api/ui/devices/{id_}")

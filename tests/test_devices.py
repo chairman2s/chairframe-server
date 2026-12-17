@@ -22,7 +22,7 @@ def serve(config, clock):
     catalog = Catalog(config, probe=fake_probe, check=fake_check, render=FakeRender(), clock=clock)
     player = Player(config, catalog, clock=clock, rng=random.Random(1))
     wide = Player(config, catalog, clock=clock, occasions=player.occasions, orientation=Orientation.LANDSCAPE)
-    app = create_app(config, catalog=catalog, player=player, landscape=wide, background=False)
+    app = create_app(config, catalog=catalog, player=player, landscape=wide, clock=clock, background=False)
     app.state.fill = lambda *rels: ([add(config, r) for r in rels], catalog.rescan(), catalog.run_pending())
     return app
 
@@ -215,7 +215,7 @@ def test_an_e_ink_frame_gets_stills_only(env):
     state = ask(client, id_)
     assert state["item"]["title"] == "land" and "next" not in state and state["overlay"] is None
     screen = client.get(f"/api/frame/screen?device={id_}&scr=1280x800").json()
-    assert screen == {"night": None, "dashboard": None}
+    assert screen == {"night": None, "dashboard": None, "page": None}
     client.put(f"/api/ui/devices/{id_}", json={"type": "lcd"})  # what was chosen is still there
     assert ask(client, id_)["overlay"]["clock"] is True
 

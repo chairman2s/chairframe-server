@@ -14,8 +14,9 @@ import random
 import re
 import threading
 import time
+import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any
 
 from .catalog import Catalog
@@ -43,6 +44,16 @@ class BadDevice(ValueError):
     """For people: why it cannot be done."""
 
 
+@dataclass(frozen=True, slots=True)
+class Page:
+    """A web page a frame shows instead of its pictures, because Home Assistant said so: the printer while it prints."""
+
+    id: str  # a new one each time it starts, so a frame knows which one people closed on it
+    url: str
+    tag: str = ""
+    until: float | None = None  # None: until it is cleared
+
+
 @dataclass(slots=True)
 class Device:
     id: str
@@ -51,6 +62,7 @@ class Device:
     key: str = ""  # what the frame calls itself, when that is not the id: a frame that took over LANDSCAPE
     new: bool = False  # it came by itself and nobody has looked at it yet
     screen: str = ""  # "1280x800", as it last reported
+    page: Page | None = None
     seen: tuple[str, float] | None = None  # (address, when); not saved
 
     @property
@@ -75,9 +87,9 @@ class Devices:
         eo1: Player,
         landscape: Player,
         *,
-        clock: Callable[[], float] = time.time,
+        clock: Callable[[], float] | None = None,
     ) -> None:
-        self._config, self._catalog, self._occasions, self._clock = config, catalog, occasions, clock
+        self._config, self._catalog, self._occasions, self._clock = config, catalog, occasions, clock or time.time
         self._lock = threading.RLock()
         self._all: dict[str, Device] = {
             EO1: Device(EO1, "EO1", eo1),
@@ -117,6 +129,8 @@ class Devices:
             d.player.become(kind, orientation)
         d.name, d.key = str(r["name"])[:MAX_NAME], str(r.get("key", ""))
         d.new, d.screen = bool(r.get("new", False)), str(r.get("screen", ""))
+        if p := r.get("page"):
+            d.page = Page(str(p["id"]), str(p["url"]), str(p["tag"]), None if p["until"] is None else float(p["until"]))
 
     def _save(self) -> None:
         """Call with the lock held."""
@@ -131,6 +145,7 @@ class Devices:
                     "key": d.key,
                     "new": d.new,
                     "screen": d.screen,
+                    "page": asdict(d.page) if d.page else None,
                 }
                 for d in self._all.values()
             ],
@@ -255,6 +270,38 @@ class Devices:
             self._save()
             d.player.forget()
 
+    # ---- a page instead of the pictures ----
+
+    def show_page(self, id_: str, url: str, tag: str = "", seconds: float | None = None) -> Page:
+        """Until it is cleared, or for `seconds`. Asking again with the same tag goes on with the one showing, so a
+        frame where people closed it keeps it closed; once it was about to end, it is a new one."""
+        with self._lock:
+            d = self.get(id_)
+            if why := why_not(d.player.kind, d.player.orientation, "dashboard"):
+                raise BadDevice(why)
+            old = self.page(d)
+            goes_on = old is not None and old.tag == tag and (old.until is None or seconds is not None)
+            until = None if seconds is None else self._clock() + seconds
+            d.page = Page(old.id if old and goes_on else uuid.uuid4().hex[:12], url, tag, until)
+            self._save()
+            return d.page
+
+    def clear_page(self, id_: str, tag: str | None = None) -> bool:
+        """With a tag, only a page with that tag."""
+        with self._lock:
+            d = self.get(id_)
+            if self.page(d) is None or (tag is not None and d.page and d.page.tag != tag):
+                return False
+            d.page = None
+            self._save()
+            return True
+
+    def page(self, d: Device) -> Page | None:
+        p = d.page
+        if p is not None and p.until is not None and p.until <= self._clock():
+            return None
+        return p if why_not(d.player.kind, d.player.orientation, "dashboard") is None else None
+
     @staticmethod
     def _checked_name(name: str) -> str:
         name = " ".join(name.split())
@@ -278,6 +325,7 @@ class Devices:
         p = d.player
         seen = [s for s in (d.seen, p.frame_last_seen()) if s]
         last = max(seen, key=lambda s: s[1]) if seen else None
+        page = self.page(d)
         return {
             "id": d.id,
             "name": d.name,
@@ -289,6 +337,7 @@ class Devices:
             "address": last[0] if last else None,
             "seen_at": last[1] if last else None,
             "play": None if p.kind is DeviceType.EO1 else f"/play?device={d.id}",
+            "page": {"url": page.url, "tag": page.tag, "until": page.until} if page else None,
             "features": p.features(),
             "cannot": {f: why for f in FEATURES if (why := why_not(p.kind, p.orientation, f))},
         }
