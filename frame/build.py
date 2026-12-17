@@ -104,7 +104,7 @@ def tarball(files: dict[str, tuple[bytes, int]]) -> bytes:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--frame", default="eo1@192.168.1.41", help="ssh login of the EO1")
-    ap.add_argument("--server-ui", default="http://192.168.1.13:8090/", help="eo1bian-server's web UI")
+    ap.add_argument("--server-ui", default="http://192.168.1.13:8090/", help="ChairFrame-Server's web UI")
     ap.add_argument("--install", action="store_true", help="write to the boot partition and apply now")
     a = ap.parse_args()
 

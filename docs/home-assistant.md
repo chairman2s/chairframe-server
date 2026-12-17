@@ -1,12 +1,12 @@
 # Home Assistant
 
 The `eo1bian` integration (in `custom_components/eo1bian/`) puts the EO1 in Home Assistant as one device. It
-talks to eo1bian-server for what plays, and to the frame's own agent for the screen.
+talks to ChairFrame-Server for what plays, and to the frame's own agent for the screen.
 
 ## Install
 
-1. HACS → ⋮ → Custom repositories → `https://github.com/chairman2s/eo1bian-server`, type **Integration**.
-2. Download "EO1 frame (eo1bian-server)" and restart Home Assistant.
+1. HACS → ⋮ → Custom repositories → `https://github.com/chairman2s/chairframe-server`, type **Integration**.
+2. Download "EO1 frame (ChairFrame-Server)" and restart Home Assistant.
 3. Settings → Devices & services → Add integration → **EO1 frame**:
    - **Server address**: `http://192.168.1.13:8090`.
    - **Notification key**: the server's `NOTIFY_KEY` (empty: no notifications).

@@ -1,8 +1,8 @@
-name: eo1bian-server
+name: chairframe-server
 services:
-  eo1bian-server:
-    image: ghcr.io/chairman2s/eo1bian-server:latest   # public image, built by GitHub Actions
-    container_name: eo1bian-server
+  chairframe-server:
+    image: ghcr.io/chairman2s/chairframe-server:latest   # public image, built by GitHub Actions
+    container_name: chairframe-server
     ports:
       - target: 8090
         published: "8090"          # fixed: the frame's eo1.txt points at this port and is only read at boot
@@ -13,28 +13,28 @@ services:
         target: /photos
         read_only: true
       - type: bind
-        source: /DATA/AppData/eo1bian-server         # renditions + saved state
+        source: /DATA/AppData/eo1bian-server         # renditions + saved state; keeps the server's first name
         target: /data
     environment:
       TZ: Europe/Oslo
       MAX_JOBS: "1"
     restart: unless-stopped
 x-casaos:
-  id: com.chairman2s.eo1bian-server
-  main: eo1bian-server
+  id: com.chairman2s.chairframe-server
+  main: chairframe-server
   index: /
   port_map: "8090"
   scheme: http
-  icon: https://raw.githubusercontent.com/chairman2s/eo1bian-server/main/src/eo1server/static/icon.svg
+  icon: https://raw.githubusercontent.com/chairman2s/chairframe-server/main/src/eo1server/static/icon.svg
   title:
-    en_US: EO1 server
+    en_US: ChairFrame
   tagline:
-    en_US: Streams portrait pictures and videos to an Electric Objects EO1 running eo1bian
+    en_US: Streams your pictures and videos to the photo frames in the house
   description:
     en_US: >-
-      Plays the albums in /DATA/Media/media/EO1 on an Electric Objects EO1 frame over the LAN. Switch albums on
-      or off, set the display time, see rejected files and what is on the frame now. LAN only: no login, so never
-      expose port 8090 through a proxy or tunnel.
+      Plays the albums in /DATA/Media/media/EO1 on the photo frames in the house over the LAN, such as an Electric
+      Objects EO1. Switch albums on or off, set the display time, see rejected files and what is on the frame now.
+      LAN only: no login, so never expose port 8090 through a proxy or tunnel.
   category: Media
   architectures:
     - amd64

@@ -369,7 +369,7 @@ class Player:
             item = _frame_item(e, still=True)
             item.update(duration=duration, size=e.rendition.size if e.rendition else 0)
             items.append(item)
-        return {"items": items, "source": {"name": "eo1bian-server", "shuffle": True}, "transition": transition}
+        return {"items": items, "source": {"name": "chairframe-server", "shuffle": True}, "transition": transition}
 
     def _offline_entries(self) -> list[Entry]:
         claimed = self.occasions.claimed_albums()

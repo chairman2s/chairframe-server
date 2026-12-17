@@ -1,10 +1,13 @@
-# The photo frame app
+# The ChairFrame app
 
 A small Android app (about 25 kB, no libraries) that makes an Android photo frame or tablet a frame for this server. It
 shows the player page ([`docs/play.md`](../docs/play.md)) full screen, with a Home Assistant dashboard a swipe away, and
 turns the screen off at night.
 
 Android 8 or newer. Tried on an Exibel (Clas Ohlson) Frameo frame: Rockchip RK3326, 1 GB RAM, Android 11.
+
+Inside, it keeps its first name, `eo1frame`: Android takes a new id for a new app, without the old one's settings, login
+and permissions.
 
 ## Build
 

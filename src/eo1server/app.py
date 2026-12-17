@@ -208,7 +208,7 @@ def create_app(
             player.save()
             landscape.save()
 
-    app = FastAPI(title="eo1bian-server", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(title="ChairFrame-Server", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.catalog, app.state.player = catalog, player
     static = files("eo1server") / "static"
     play_page = (static / "play.html").read_bytes()

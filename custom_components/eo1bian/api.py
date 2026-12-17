@@ -1,4 +1,4 @@
-"""Clients for eo1bian-server (docs/web-api.md, docs/notifications.md) and the frame's own agent (port 2324)."""
+"""Clients for ChairFrame-Server (docs/web-api.md, docs/notifications.md) and the frame's own agent (port 2324)."""
 
 from __future__ import annotations
 
@@ -49,7 +49,7 @@ class Server:
                     raise Eo1Error(f"{path}: {r.status} {await r.text()}")
                 return await r.json()
         except (aiohttp.ClientError, TimeoutError) as e:
-            raise Eo1Error(f"cannot reach eo1bian-server at {self.base}: {e}") from e
+            raise Eo1Error(f"cannot reach ChairFrame-Server at {self.base}: {e}") from e
 
     async def status(self) -> dict[str, Any]:
         return await self._call("GET", "/api/ui/status")

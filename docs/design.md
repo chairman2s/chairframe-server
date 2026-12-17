@@ -1,4 +1,4 @@
-# eo1bian-server: design
+# ChairFrame-Server: design
 
 The decisions for v1, settled on 2026-12-04. Terms in **bold** are defined in [`GLOSSARY.md`](../GLOSSARY.md).
 Decisions that need their reasons kept are in [`adr/`](adr/).
@@ -146,7 +146,7 @@ See [ADR 0001](adr/0001-server-offline-copy-replaces-github-gallery.md).
 ## Deployment on the ZimaCube (ZimaOS)
 
 See [`zimaos.md`](zimaos.md) for the compose file and what was checked on the device. In short:
-- **Image:** a **public** GitHub repo; GitHub Actions builds and pushes `ghcr.io/chairman2s/eo1bian-server`.
+- **Image:** a **public** GitHub repo; GitHub Actions builds and pushes `ghcr.io/chairman2s/chairframe-server`.
   The code holds no secrets, so the ZimaCube needs no registry credentials.
 - **Install:** ZimaOS Custom Install with `image:`. (`docker compose` isn't available to the SSH user.)
 - **Port:** fixed at **8090**: the frame's `eo1.txt` points at it and is only read at boot.

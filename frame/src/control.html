@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- eo1bian-server's control page for the EO1 (replaces eo1bian's /usr/share/eo1/control.html through
+<!-- ChairFrame-Server's control page for the EO1 (replaces eo1bian's /usr/share/eo1/control.html through
      patches/50-local.tar.gz). Built by frame/build.py: @@server_ui@@ is filled in there. -->
 <html lang="en">
 <head>
@@ -15,7 +15,7 @@
 <link rel="apple-touch-icon" href="/icon.png">
 <title>EO1</title>
 <style>
-  /* the same look as eo1bian-server's web UI (src/eo1server/static/index.html) */
+  /* the same look as ChairFrame-Server's web UI (src/eo1server/static/index.html) */
   :root {
     --bg: #f4f2ee; --card: #fff; --text: #1d2125; --muted: #646b73; --line: #e4e1db;
     --accent: #2f6f8f; --accent-text: #fff; --accent-soft: #e3eef3; --track: #d8d5cf;
@@ -126,7 +126,7 @@
       <button onclick="cmd('next')">Next ▶</button>
     </div>
     <a class="btn" href="@@server_ui@@" target="_blank" rel="noopener">Albums, display time, rescan ↗</a>
-    <div class="muted">Those are set on eo1bian-server, which picks what the EO1 plays.</div>
+    <div class="muted">Those are set on ChairFrame-Server, which picks what the EO1 plays.</div>
   </section>
 
   <section class="card">
@@ -305,7 +305,7 @@ function on(id, yes) { const b = $(id); b.classList.toggle('on', yes); b.setAttr
 function render() {
   const s = st.showing || {};
   $('title').textContent = s.title || (s.showing === 'blank' ? 'Black screen' : '–');
-  $('source').textContent = {server: 'from eo1bian-server', auto: 'from eo1bian-server (its offline copy when it is away)',
+  $('source').textContent = {server: 'from ChairFrame-Server', auto: 'from ChairFrame-Server (its offline copy when it is away)',
     github: 'from the GitHub gallery'}[st.source] || '';
   $('screenbtn').textContent = st.screenOn ? 'Screen off' : 'Screen on';
   $('screenbtn').classList.toggle('primary', !st.screenOn);
