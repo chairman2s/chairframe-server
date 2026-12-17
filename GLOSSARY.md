@@ -8,7 +8,13 @@ is on screen and for how long.
 **Frame**:
 A screen that shows pictures: the EO1 running eo1bian, or an Android frame running the ChairFrame app. It shows
 whatever the server says is current.
-_Avoid_: Display, screen, client, device
+_Avoid_: Display, screen, client
+
+**Device**:
+A frame as the server knows it: a name, a type (EO1, LCD frame, E-ink frame), a shape, and what it may show.
+
+**Show**:
+What one device plays: its own cycle, album switches, timing and features.
 
 **Library**:
 The one folder of albums the server reads, curated for the frame; not the family photo archive that

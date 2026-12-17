@@ -152,6 +152,16 @@ fieldset[hidden] { display: none; }
 .check input { width: 20px; height: 20px; margin: 0; accent-color: var(--accent); }
 .field { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 input[type=time] { padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); min-height: 42px; }
+#c-dev { margin-bottom: 12px; }
+#devForm { margin: 14px 0; padding: 14px 0 4px; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+#devForm h3 { font-size: 1rem; margin-bottom: 10px; }
+#devList { max-width: 34em; }
+#devForm legend { padding: 0; margin-bottom: 6px; }
+#devForm select { max-width: 22em; min-height: 42px; }
+#devices { margin-top: 14px; }
+#devList .sub { margin-top: 6px; }
+#show { max-width: 14em; }
+@media (max-width: 560px) { header { flex-wrap: wrap; } }
 input[type=number] {
   width: 7.5em; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); min-height: 42px;
 }
@@ -192,16 +202,49 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
     <img src="icon.svg" alt="">
     <h1>ChairFrame</h1>
     <span class="ver" id="ver"></span>
-    <select id="show" aria-label="Frames to show">
-      <option value="portrait">Portrait frames</option>
-      <option value="landscape">Landscape frames</option>
-    </select>
+    <select id="show" aria-label="Device"></select>
+    <button class="btn sm" type="button" id="devicesBtn" aria-expanded="false" aria-controls="c-dev">Devices</button>
     <span class="conn" id="conn"><span class="dot"></span><span id="connText">Connecting…</span></span>
     <a class="framelink" id="frameLink" target="_blank" rel="noopener" hidden title="Brightness, sleep and the frame's own settings">Frame page ↗</a>
   </header>
   <div class="banner" id="banner" role="alert" aria-live="assertive"></div>
 
-  <main class="grid">
+  <section class="card" id="c-dev" aria-labelledby="h-dev" hidden>
+    <div class="rhead">
+      <h2 id="h-dev">Devices</h2>
+      <button class="btn sm" type="button" id="devAdd">Add device…</button>
+    </div>
+    <div class="small muted">Each frame has its own albums, timing and features. A new frame that contacts the server appears here by itself.</div>
+    <form id="devForm" hidden novalidate>
+      <h3 id="devFormTitle"></h3>
+      <div class="row">
+        <label for="devName">Name</label>
+        <input id="devName" type="text" maxlength="60" autocomplete="off" placeholder="Kitchen">
+      </div>
+      <div class="row">
+        <label for="devType">Type</label>
+        <select id="devType"></select>
+        <div class="small muted" id="devEink" hidden>It gets still pictures in their usual colours for now. Pictures made for the e-ink panel come later.</div>
+      </div>
+      <div class="row">
+        <label for="devShape">Shape</label>
+        <select id="devShape"><option value="landscape">Landscape</option><option value="portrait">Portrait</option></select>
+        <div class="small muted">A frame plays the pictures and videos of its own shape.</div>
+      </div>
+      <fieldset class="row" id="devFeatures">
+        <legend>Features</legend>
+        <ul class="list" id="devList"></ul>
+      </fieldset>
+      <div class="field">
+        <button class="btn primary" type="submit" id="devSave">Save</button>
+        <button class="btn" type="button" id="devCancel">Cancel</button>
+        <button class="btn" type="button" id="devRemove">Remove</button>
+      </div>
+    </form>
+    <ul class="list" id="devices"></ul>
+  </section>
+
+  <main class="grid" id="main">
     <div class="col">
       <section class="card" id="c-now" aria-labelledby="h-now">
         <h2 id="h-now">Now on the frame</h2>
@@ -253,26 +296,6 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
               <input id="transition" type="number" inputmode="decimal" min="0" max="10" step="0.5" aria-describedby="transHint"> <span>seconds</span>
             </div>
             <div class="small muted" id="transHint">Fade between items. 0 to 10 seconds.</div>
-          </div>
-          <fieldset class="row" id="overlaySet" hidden>
-            <legend>Over the photos</legend>
-            <label class="check"><input id="clock" type="checkbox" aria-describedby="overHint"> Clock and date</label>
-            <label class="check"><input id="weather" type="checkbox" aria-describedby="overHint"> Weather</label>
-            <div class="small muted" id="overHint">In the bottom left corner. Tap a frame's screen to hide or show it there. The weather comes from Home Assistant.</div>
-          </fieldset>
-          <fieldset class="row" id="nightSet" hidden>
-            <legend>At night</legend>
-            <label class="check"><input id="night" type="checkbox" aria-describedby="nightHint"> Turn the screen off</label>
-            <div class="field">
-              <label for="nightFrom">from</label> <input id="nightFrom" type="time">
-              <label for="nightTo">to</label> <input id="nightTo" type="time">
-            </div>
-            <div class="small muted" id="nightHint">Needs the ChairFrame app on the frame.</div>
-          </fieldset>
-          <div class="row" id="dashSet" hidden>
-            <label for="dash">Dashboard</label>
-            <input id="dash" type="url" inputmode="url" maxlength="500" placeholder="http://homeassistant.local:8123/photo-frame" aria-describedby="dashHint">
-            <div class="small muted" id="dashHint">A Home Assistant dashboard: swipe left on the frame to see it. Needs the ChairFrame app. Empty for none.</div>
           </div>
           <div class="field">
             <button class="btn primary" type="submit" id="save" disabled>Save</button>
@@ -395,9 +418,9 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
   const rows = new Map(); // album name -> its row
   let settingsDirty = false, rejAll = false, rejKey = "", albumKey = "", refreshAtZero = true;
   const pending = new Set();
-  const showSel = $("show"); // which frames the page is about: each orientation has its own show
-  if (location.hash === "#landscape") showSel.value = "landscape";
-  const ofShow = (url) => `${url}?orientation=${showSel.value}`;
+  const showSel = $("show"); // the device the page is about
+  let device = decodeURIComponent(location.hash.slice(1)) || "eo1"; // also #landscape, from before there were devices
+  const ofShow = (url) => `${url}?device=${encodeURIComponent(device)}`;
 
   // ---- formatting ----
   const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
@@ -480,7 +503,10 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
       const done = actionsDone;
       let s = null;
       try { s = await api("GET", ofShow("/api/ui/status")); setConn(true); }
-      catch { setConn(false); }
+      catch (e) {
+        if (e.http === 404 && device !== "eo1") { inflight = false; choose("eo1"); return; } // it was removed
+        setConn(false);
+      }
       finally { inflight = false; }
       // an action ran meanwhile: its own reply is newer than this one
       if (s && !acting && done === actionsDone) apply(s);
@@ -514,7 +540,7 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
     catch (e) { console.error(e); banner(`Something went wrong showing the status: ${e.message}`); }
   }
   function render(s) {
-    if (s.orientation && s.orientation !== showSel.value) return; // an answer from before the switch
+    if (s.device && s.device.id !== device) return; // an answer from before the switch
     status = s;
     document.body.classList.toggle("landscape", s.orientation === "landscape");
     if (typeof s.server_time === "number") clockSkew = Date.now() / 1000 - s.server_time; fetchedAt = performance.now(); refreshAtZero = !!(s.now && s.now.remaining_s > 1);
@@ -638,13 +664,9 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
 
   function renderSettings() {
     const st = status.settings || {};
-    $("overlaySet").hidden = $("nightSet").hidden = $("dashSet").hidden = status.orientation !== "landscape"; // not for the EO1
     if (!settingsDirty && !$("settings").contains(document.activeElement)) {
       $("display").value = st.display_seconds != null ? +(st.display_seconds / 60).toFixed(2) : "";
       $("transition").value = st.transition_seconds != null ? st.transition_seconds : "";
-      $("clock").checked = !!st.clock; $("weather").checked = !!st.weather;
-      $("night").checked = !!st.night; $("nightFrom").value = st.night_from || ""; $("nightTo").value = st.night_to || "";
-      $("dash").value = st.dashboard || "";
       validate();
     }
     markPreset();
@@ -658,23 +680,15 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
   function readForm() {
     const d = parseFloat($("display").value), t = parseFloat($("transition").value);
     const ds = Math.round(d * 60);
-    const clock = $("clock").checked, weather = $("weather").checked;
-    const night = $("night").checked, night_from = $("nightFrom").value, night_to = $("nightTo").value;
-    const dashboard = $("dash").value.trim();
-    return { ds, t, clock, weather, night, night_from, night_to, dashboard, aOk: !dashboard || /^https?:\/\/[^\s/]+\S*$/.test(dashboard), nOk: !!night_from && !!night_to && (!night || night_from !== night_to), dOk: Number.isFinite(d) && ds >= 10 && ds <= 86400, tOk: Number.isFinite(t) && t >= 0 && t <= 10 };
+    return { ds, t, dOk: Number.isFinite(d) && ds >= 10 && ds <= 86400, tOk: Number.isFinite(t) && t >= 0 && t <= 10 };
   }
   function validate() {
     const f = readForm();
     $("display").setAttribute("aria-invalid", String(!f.dOk));
     $("transition").setAttribute("aria-invalid", String(!f.tOk));
     const st = (status && status.settings) || {};
-    const changed = f.ds !== st.display_seconds || f.t !== st.transition_seconds
-      || f.clock !== !!st.clock || f.weather !== !!st.weather
-      || f.night !== !!st.night || f.night_from !== st.night_from || f.night_to !== st.night_to || f.dashboard !== (st.dashboard || "");
-    $("dash").setAttribute("aria-invalid", String(!f.aOk));
-    $("nightFrom").setAttribute("aria-invalid", String(!f.nOk));
-    $("nightTo").setAttribute("aria-invalid", String(!f.nOk));
-    $("save").disabled = !(f.dOk && f.tOk && f.nOk && f.aOk && changed);
+    const changed = f.ds !== st.display_seconds || f.t !== st.transition_seconds;
+    $("save").disabled = !(f.dOk && f.tOk && changed);
     if (!changed) settingsDirty = false;
     $("displayHint").textContent = f.dOk
       ? `${spoken(f.ds)} per item. 10 seconds to 24 hours.`
@@ -949,7 +963,7 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
   $("rejAlbum").addEventListener("change", () => { rejAll = false; rejKey = ""; renderRejected(); });
   $("rejMore").addEventListener("click", () => { rejAll = !rejAll; rejKey = ""; renderRejected(); });
 
-  for (const id of ["display", "transition", "clock", "weather", "night", "nightFrom", "nightTo", "dash"]) {
+  for (const id of ["display", "transition"]) {
     $(id).addEventListener("input", () => { settingsDirty = true; $("saved").textContent = ""; validate(); markPreset(); });
   }
   for (const c of document.querySelectorAll(".chip")) {
@@ -960,15 +974,11 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
   $("settings").addEventListener("submit", async (ev) => {
     ev.preventDefault();
     const f = validate();
-    if (!f.dOk || !f.tOk || !f.nOk || !f.aOk) return;
+    if (!f.dOk || !f.tOk) return;
     try {
-      await act("PUT", ofShow("/api/ui/settings"), {
-        display_seconds: f.ds, transition_seconds: f.t, clock: f.clock, weather: f.weather,
-        night: f.night, night_from: f.night_from, night_to: f.night_to, dashboard: f.dashboard,
-      }, $("save"));
+      await act("PUT", ofShow("/api/ui/settings"), { display_seconds: f.ds, transition_seconds: f.t }, $("save"));
       const now = readForm();
-      settingsDirty = now.ds !== f.ds || now.t !== f.t || now.clock !== f.clock || now.weather !== f.weather
-        || now.night !== f.night || now.night_from !== f.night_from || now.night_to !== f.night_to || now.dashboard !== f.dashboard; // typed on while saving: keep that
+      settingsDirty = now.ds !== f.ds || now.t !== f.t; // typed on while saving: keep that
       $("saved").textContent = "Saved";
       setTimeout(() => { $("saved").textContent = ""; }, 4000);
       if (document.activeElement && $("settings").contains(document.activeElement)) document.activeElement.blur();
@@ -980,12 +990,173 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
     if (document.hidden) clearTimeout(timer);
     else poll();
   });
-  showSel.addEventListener("change", () => {
-    history.replaceState(null, "", showSel.value === "landscape" ? "#landscape" : location.pathname);
+
+  // ---- devices ----
+  const FEATURES = [
+    ["videos", "Videos", ""],
+    ["living", "Living photos", "Photos that move gently in 3D. Off: their stills play."],
+    ["special_days", "Special days", "Scenes and albums for birthdays, Christmas and the like."],
+    ["notifications", "Notifications", "Messages and pictures from Home Assistant."],
+    ["clock", "Clock and date", "In the bottom left corner. Tap the frame's screen to hide or show it there."],
+    ["weather", "Weather", "Beside the clock. It comes from Home Assistant."],
+    ["night", "Screen off at night", "Needs the ChairFrame app on the frame."],
+    ["dashboard", "Home Assistant dashboard", "Swipe left on the frame to see it. Needs the ChairFrame app."],
+  ];
+  let dev = null, devAt = 0, devEditing = null; // devEditing: the device in the form, {} for one to add, null: closed
+  const typeTitle = (id) => { const t = dev && dev.types.find((x) => x.id === id); return t ? t.title : id; };
+
+  function choose(id) {
+    device = id;
+    history.replaceState(null, "", "#" + encodeURIComponent(id));
+    showSel.value = id;
     settingsDirty = false;
-    actionsDone++; // a status on its way is about the other show
+    actionsDone++; // a status on its way is about the other device
+    poll();
+  }
+  async function loadDevices() {
+    try { showDevices(await api("GET", "/api/ui/devices")); } catch { /* the status poll shows a lost connection */ }
+  }
+  function showDevices(d) {
+    dev = d; devAt = Date.now();
+    const list = d.devices, fresh = list.filter((x) => x.new).length;
+    if (document.activeElement !== showSel || showSel.options.length !== list.length) {
+      showSel.replaceChildren(...list.map((x) => { const o = el("option", "", x.name); o.value = x.id; return o; }));
+    }
+    if (list.some((x) => x.id === device)) showSel.value = device; else choose("eo1");
+    $("devicesBtn").textContent = fresh ? `Devices (${fresh} new)` : "Devices";
+    const had = document.activeElement && document.activeElement.id;
+    $("devices").replaceChildren(...list.map((x) => {
+      const li = el("li"), body = el("div", "grow"), top = el("div", "meta");
+      top.append(el("span", "name", x.name), el("span", "tag", typeTitle(x.type)));
+      if (x.new) top.append(el("span", "mark wait", "New"));
+      const facts = [x.orientation === "landscape" ? "Landscape" : "Portrait"];
+      if (x.screen) facts.push(x.screen.replace("x", "×"));
+      facts.push(x.seen_at ? `seen ${ago(x.seen_at)}` : "not seen since the server started");
+      body.append(top, el("div", "small muted", facts.join(" · ")));
+      if (x.play) {
+        const a = el("a", "path muted", location.origin + x.play);
+        a.href = x.play; a.target = "_blank"; a.rel = "noopener"; a.title = "Open this on the frame";
+        body.append(a);
+      }
+      const b = el("button", "btn sm", "Edit"); b.type = "button"; b.id = "dev-" + x.id;
+      b.setAttribute("aria-label", `Edit ${x.name}`);
+      b.addEventListener("click", () => openDevice(x));
+      li.append(body, b);
+      return li;
+    }));
+    if (had && had.startsWith("dev-") && $(had)) $(had).focus();
+  }
+  async function openDevice(x) {
+    let st = {};
+    if (x.id) {
+      try { st = (await api("GET", `/api/ui/status?device=${encodeURIComponent(x.id)}`)).settings; }
+      catch (e) { banner(`Couldn't do that: ${e.message}`); return; }
+    }
+    devEditing = x;
+    $("devFormTitle").textContent = x.id ? x.name : "A new device";
+    $("devName").value = x.name || "";
+    $("devType").replaceChildren(...dev.types.filter((t) => t.id !== "eo1" || x.id === "eo1").map((t) => { const o = el("option", "", t.title); o.value = t.id; return o; }));
+    $("devType").value = x.type || "lcd"; $("devType").disabled = x.id === "eo1";
+    $("devEink").hidden = $("devType").value !== "eink";
+    $("devShape").value = x.orientation || "landscape"; $("devShape").disabled = !!x.builtin;
+    $("devRemove").hidden = !x.id || x.builtin;
+    $("devFeatures").hidden = !x.id;
+    $("devSave").textContent = x.id ? "Save" : "Add";
+    $("devList").replaceChildren(...(x.id ? FEATURES.map((f) => featureRow(f, x, st)) : []));
+    $("devForm").hidden = false;
+    $("devName").focus();
+    $("devForm").scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }
+  function featureRow([id, title, hint], x, st) {
+    const why = x.cannot[id], li = el("li", why ? "off" : ""), body = el("div", "grow");
+    const lab = el("label", "name", title); lab.htmlFor = "f-" + id;
+    body.append(lab, el("div", "small muted", why || hint));
+    const sw = el("span", "switch"), cb = el("input");
+    cb.type = "checkbox"; cb.id = "f-" + id; cb.setAttribute("role", "switch");
+    cb.checked = !why && !!st[id]; cb.disabled = !!why;
+    const sub = el("div", "field sub");
+    if (!why && id === "night") {
+      for (const [k, word] of [["night_from", "from"], ["night_to", "to"]]) {
+        const l = el("label", "", word), i = el("input");
+        i.type = "time"; i.id = "f-" + k; i.value = st[k] || ""; l.htmlFor = i.id; sub.append(l, i);
+      }
+    } else if (!why && id === "dashboard") {
+      const i = el("input"); i.type = "url"; i.id = "f-address"; i.maxLength = 500; i.value = st.dashboard || "";
+      i.placeholder = "http://homeassistant.local:8123/photo-frame"; i.setAttribute("aria-label", "Dashboard address");
+      sub.append(i);
+    }
+    const open = () => { sub.hidden = !cb.checked; };
+    cb.addEventListener("change", open); open();
+    body.append(sub); sw.append(cb, el("span")); li.append(body, sw);
+    return li;
+  }
+  function readFeatures(x) { // null: something is wrong, and the page says what
+    const out = {};
+    for (const [id] of FEATURES) if (!x.cannot[id]) out[id] = $("f-" + id).checked;
+    if ("night" in out) {
+      const a = $("f-night_from").value, b = $("f-night_to").value;
+      if (out.night && (!a || !b || a === b)) { banner("Choose two different times for the night."); $("f-night_from").focus(); return null; }
+      if (a && b) { out.night_from = a; out.night_to = b; }
+    }
+    if ("dashboard" in out) {
+      const url = $("f-address").value.trim();
+      if (out.dashboard && !/^https?:\/\/[^\s/]+\S*$/.test(url)) { banner("Enter the dashboard's address, starting with http:// or https://."); $("f-address").focus(); return null; }
+      out.dashboard = out.dashboard ? url : "";
+    }
+    return out;
+  }
+  function closeDevice() { devEditing = null; $("devForm").hidden = true; }
+  async function devAct(method, url, body) {
+    $("devSave").disabled = true;
+    try { const d = await api(method, url, body); setConn(true); if (d.devices) showDevices(d); return d; }
+    catch (e) { if (e.http) banner(`Couldn't do that: ${e.message}`); else setConn(false); return null; }
+    finally { $("devSave").disabled = false; }
+  }
+  $("devForm").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const x = devEditing, name = $("devName").value.trim();
+    if (!name) { banner("Give the device a name."); $("devName").focus(); return; }
+    const body = { name, type: $("devType").value, orientation: $("devShape").value };
+    if (!x.id) {
+      const d = await devAct("POST", "/api/ui/devices", body);
+      if (d) { choose(d.added); openDevice(d.devices.find((y) => y.id === d.added)); } // its features next
+      return;
+    }
+    const features = readFeatures(x);
+    if (!features) return;
+    const url = encodeURIComponent(x.id);
+    if (!(await devAct("PUT", `/api/ui/settings?device=${url}`, features))) return;
+    const d = await devAct("PUT", `/api/ui/devices/${url}`, body);
+    if (!d) return;
+    const now = d.devices.find((y) => y.id === x.id);
+    if (now.type !== x.type || now.orientation !== x.orientation) openDevice(now); // it can do other things now
+    else closeDevice();
     poll();
   });
+  $("devRemove").addEventListener("click", async () => {
+    const b = $("devRemove");
+    if (b.dataset.sure !== "1") { // a second press within a few seconds
+      b.dataset.sure = "1"; b.textContent = "Remove it and its settings?";
+      setTimeout(() => { b.dataset.sure = ""; b.textContent = "Remove"; }, 5000);
+      return;
+    }
+    if (await devAct("DELETE", `/api/ui/devices/${encodeURIComponent(devEditing.id)}`)) closeDevice();
+  });
+  $("devType").addEventListener("change", () => { $("devEink").hidden = $("devType").value !== "eink"; });
+  $("devCancel").addEventListener("click", closeDevice);
+  $("devAdd").addEventListener("click", () => { if (dev) openDevice({}); });
+  $("devicesBtn").addEventListener("click", () => {
+    const open = $("c-dev").hidden;
+    $("c-dev").hidden = !open; $("main").hidden = open;
+    $("devicesBtn").setAttribute("aria-expanded", String(open));
+    $("devicesBtn").classList.toggle("primary", open);
+    if (!open) closeDevice();
+    loadDevices();
+  });
+  setInterval(() => { if (!document.hidden && Date.now() - devAt > 10000) loadDevices(); }, 5000);
+  loadDevices();
+
+  showSel.addEventListener("change", () => choose(showSel.value));
   setInterval(() => { if (!document.hidden) tick(); }, 1000);
   poll();
 })();

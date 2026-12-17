@@ -94,7 +94,7 @@ public class MainActivity extends Activity {
     }
 
     private void openPhotos() {
-        photos.open(prefs.server() + "/play");
+        photos.open(prefs.server() + "/play?" + prefs.me());
     }
 
     // ---- the dashboard ----

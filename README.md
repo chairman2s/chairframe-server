@@ -5,6 +5,8 @@ A self-hosted picture and video server for the photo frames in the house: an Ele
 
 - **Streaming:** the frame streams art over the LAN instead of storing it all on its 488 MB storage.
 - **Albums:** folders of photos and videos become albums.
+- **Devices:** every frame has its own albums, timing and features: the EO1, Android frames, anything with a browser
+  ([`docs/play.md`](docs/play.md)).
 - **Portrait and landscape:** each file plays only on frames of its own shape: portrait on the EO1, landscape on
   other frames, through the player page at `/play` ([`docs/play.md`](docs/play.md)). Square files are rejected.
 - **Special days:** birthdays, 17. mai, Advent, Christmas and more take over the frame for the day, with

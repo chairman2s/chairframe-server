@@ -51,9 +51,10 @@ To undo: `--ez home false`, or the menu, gives the home screen back, and
 - **Hold a finger on the screen** for 1.5 seconds for the menu: reload, server address, start with the
   frame, Wi-Fi, Android settings, Frameo.
 - **Swipe left** for the dashboard. **Bilder** at the top, or a swipe to the right from the left edge, goes back to the
-  photos; they also come back two minutes after the last touch. Set the dashboard's address in the server's web UI, and
+  photos; they also come back two minutes after the last touch. Set the dashboard's address under **Devices** in the
+  server's web UI, and
   log in on the frame the first time, with a user that is not an administrator: anyone at the frame can use it.
-- **Night:** set the hours in the server's web UI, under **Settings** for landscape frames. The app asks the server
+- **Night:** set the hours in the server's web UI, under **Devices**. The app asks the server
   every 30 seconds and remembers the hours, so they also hold while the server is away. They are in the frame's own time.
 - **At night the power button** turns the screen on; it goes off again after five minutes without a touch. On the Exibel
   the touch panel is not set up to wake the frame.

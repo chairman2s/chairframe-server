@@ -39,7 +39,11 @@ html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor
   var loading = null;   // {key, layer, timer} while the next one loads
   var timer = 0, ahead = null;
 
-  function portrait() { return window.innerHeight >= window.innerWidth; }
+  // who this frame is, from this page's address: /play?device=kitchen (docs/play.md)
+  var me = (location.search.match(/[?&]device=[^&]+/) || [""])[0].slice(1);
+  if (me) me = "&" + me + ((location.search.match(/[?&]name=[^&]+/) || [""])[0].replace("?", "&"));
+  var turned = null; // whether this frame's videos are stored turned; null: an older server, so by the window
+  function portrait() { return turned === null ? window.innerHeight >= window.innerWidth : turned; }
   function screenSize() {
     var d = window.devicePixelRatio || 1;
     return Math.round(window.innerWidth * d) + "x" + Math.round(window.innerHeight * d);
@@ -165,7 +169,7 @@ html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor
 
   function poll() {
     var r = new XMLHttpRequest();
-    r.open("GET", "/api/frame/state?client=page&scr=" + screenSize());
+    r.open("GET", "/api/frame/state?client=page&scr=" + screenSize() + me);
     r.timeout = 8000;
     r.onload = function () {
       var s;
@@ -175,6 +179,7 @@ html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor
         location.reload();
         return;
       }
+      if (typeof s.turned === "boolean") turned = s.turned;
       show(s.blank ? null : s.item, s.transition || 0);
       setOverlay(s.overlay);
       if (s.next && s.next.type === "image" && (!ahead || ahead.getAttribute("src") !== s.next.url)) {

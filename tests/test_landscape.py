@@ -9,8 +9,9 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from test_render import ffmpeg, ffprobe, frame_at, is_blue, is_red, marked, needs_ffmpeg
 
-from eo1server.app import create_app, screen_orientation
+from eo1server.app import create_app
 from eo1server.catalog import Catalog, Status
+from eo1server.devices import orientation_of
 from eo1server.media import probe
 from eo1server.models import Orientation
 from eo1server.player import Player
@@ -57,12 +58,12 @@ def title(client, url):
         ("1280x800", "landscape"),
         ("1920x1200", "landscape"),
         ("800x800", "portrait"),
-        (None, "portrait"),
-        ("wide", "portrait"),
+        (None, None),
+        ("wide", None),
     ],
 )
 def test_screen_orientation(scr, want):
-    assert screen_orientation(scr) == want
+    assert orientation_of(scr) == want
 
 
 def test_each_frame_gets_its_own_shape(env):

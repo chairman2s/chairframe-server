@@ -32,7 +32,8 @@ import java.util.Calendar;
 
 /**
  * Turns the screen off at night and on in the morning. It asks the server for the hours (and for the dashboard that
- * MainActivity shows) and keeps them, so they also hold while the server is away. The frame runs on mains power, so the CPU stays awake with the screen off.
+ * MainActivity shows) and keeps them, so they also hold while the server is away. The frame runs on mains power, so the
+ * CPU stays awake with the screen off.
  */
 public class ScreenService extends Service {
     private static final String TAG = "eo1frame";
@@ -163,7 +164,7 @@ public class ScreenService extends Service {
             String server = prefs.server();
             if (!server.isEmpty()) {
                 try {
-                    String answer = get(server + "/api/frame/screen?scr=" + screenSize());
+                    String answer = get(server + "/api/frame/screen?scr=" + screenSize() + "&" + prefs.me());
                     JSONObject all = new JSONObject(answer);
                     String url = all.isNull("dashboard") ? "" : all.getString("dashboard");
                     if (!url.equals(prefs.dashboard())) prefs.setDashboard(url);

@@ -3,9 +3,10 @@
 The frame's own endpoints are in [`frame-contract.md`](frame-contract.md). These are the ones the server's web UI
 (`GET /`, a single page) uses. All JSON. No login: LAN only (see `design.md`).
 
-**Orientation:** `status`, `albums`, `settings`, `now/next` and `now/prev` are about the portrait show (the EO1's).
-Add `?orientation=landscape` for the landscape one. In `status`, `orientation` says which it is, and an album's
-`ready` counts the files that show can play.
+**Which device:** `status`, `albums`, `settings`, `now/next` and `now/prev` take `?device=<id>` (see
+[Devices](#devices); 404: no such device). Without it they are about the EO1, or the first landscape frame with
+`?orientation=landscape`: what Home Assistant uses. In `status`, `device` says which it is (as in the list of devices),
+and an album's `ready` counts the files that device can play.
 
 ## `GET /api/ui/status`
 
@@ -33,7 +34,8 @@ Everything the page shows, in one call. The page polls it every 5 s.
     "waiting": 2
   },
   "settings": {"display_seconds": 900, "transition_seconds": 3.0, "clock": false, "weather": false,
-               "night": false, "night_from": "23:00", "night_to": "07:00", "dashboard": ""},
+               "night": false, "night_from": "23:00", "night_to": "07:00", "dashboard": "",
+               "videos": true, "living": true, "special_days": true, "notifications": true},
   "offline": {"items": 120, "bytes": 98304000, "budget_bytes": 157286400},
   "scan": {"last_at": 1764866000.0, "running": false},
   "frame": {"address": "192.168.1.41", "seen_at": 1764866790.0, "control_url": "http://192.168.1.41:2324/"},
@@ -70,6 +72,41 @@ Body: any of the `settings` in `status`. `display_seconds` 10–86400, `transiti
 over the art on the player page ([`play.md`](play.md)). `night`, `night_from` and `night_to` (`HH:MM`): when the
 Android app has the screen off. `dashboard`: an `http` or `https` address it shows beside the photos, or empty.
 Returns the new `status`. 422 on values out of range.
+
+`videos`, `living`, `special_days` and `notifications`: whether the device shows them. What its type cannot do is stored
+but has no effect. With `notifications` off, what is waiting goes away and `POST /api/notify` answers `"place": null`.
+
+## Devices
+
+`GET /api/ui/devices`:
+
+```json
+{
+  "devices": [
+    {"id": "landscape", "name": "Living room", "type": "lcd", "orientation": "landscape", "new": false, "builtin": true,
+     "screen": "1280x800", "address": "192.168.1.206", "seen_at": 1797530000.0, "play": "/play?device=landscape",
+     "features": {"videos": true, "living": false, "special_days": true, "notifications": false, "clock": true,
+                  "weather": true, "night": true, "dashboard": true},
+     "cannot": {"living": "Living photos are made from portrait pictures only.",
+                "notifications": "Only on the EO1 for now."}}
+  ],
+  "types": [{"id": "eo1", "title": "EO1"}, {"id": "lcd", "title": "LCD frame"}, {"id": "eink", "title": "E-ink frame"}],
+  "server_time": 1797530010.0
+}
+```
+
+- `features`: what is switched on and works on this type. `cannot`: why the others do not.
+- `new`: it came by itself and nobody has changed it yet. `seen_at` and `address` are kept in memory only.
+- `builtin`: `eo1` and `landscape`, which are always there ([`play.md`](play.md#which-device-a-frame-is)).
+
+Changes:
+
+- `POST /api/ui/devices` (201): `{"name", "type"?, "orientation"?}`. Answers the list, with the new id in `added`.
+- `PUT /api/ui/devices/{id}`: any of `name`, `type`, `orientation`. Answers the list.
+- `DELETE /api/ui/devices/{id}`: the device and its settings. Answers the list. 409 for a built-in one. A frame that
+  still asks comes back as a new device.
+
+422: a bad name, type or shape, or too many devices (40). 404: no such device.
 
 ## `POST /api/ui/rescan`
 

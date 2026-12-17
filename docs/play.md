@@ -1,19 +1,26 @@
-# Landscape frames and the player page
+# Devices and the player page
 
-The server plays to two kinds of frame from one library:
+Every frame in the house is a **device** with its own show: albums, display time, shuffle and features. All of them play
+from one library, and each plays the files of its own shape, portrait or landscape.
 
-| Show | Files | Frames |
-|---|---|---|
-| Portrait | Taller than wide | The EO1, through eo1bian |
-| Landscape | Wider than tall | Any frame or tablet with a web browser, at `http://<server>:8090/play` |
+| Type | What it is |
+|---|---|
+| EO1 | The Electric Objects EO1, through eo1bian |
+| LCD frame | An Android frame with the [ChairFrame app](../android/README.md), or anything with a web browser |
+| E-ink frame | Still pictures only. It gets them in their usual colours for now |
 
-Each **show** has its own cycle, album switches, display time and transition. Pick which one the web UI is about at
-the top of the page. Two landscape frames follow the same show.
+Under **Devices** in the web UI: name them, pick the type, and switch features on or off. What a type cannot do is shown
+with the reason. Choose a device at the top of the page for its albums and display time.
 
-## Which show a frame gets
+## Which device a frame is
 
-From the screen size it reports: `GET /api/frame/state?scr=1280x800` is landscape, `scr=1080x1920` (what the EO1
-sends) is portrait. Missing or square: portrait. Nothing needs to be configured.
+- **It says so:** `device=<id>` in its requests. The page passes on what is in its own address, so open
+  `http://<server>:8090/play?device=kitchen` on a frame. The web UI shows this address for each device.
+- **It is new:** a frame with an id the server has not seen is added as a new LCD frame, and shows pictures at once.
+- **It does not say:** then the shape of its screen decides. `scr=1080x1920` (what the EO1 sends), square or missing is
+  the EO1, and `scr=1280x800` is the first landscape frame. These two devices are always there.
+- **The app** makes up an id the first time. The first landscape frame with the app takes over the first landscape
+  device, so updating the app from a version without ids keeps the settings.
 
 ## The player page
 
@@ -31,14 +38,14 @@ version in `page`.
 
 ## Night and dashboard
 
-Under **Settings** for landscape frames: when the screen is off, and a Home Assistant dashboard to swipe to. Only the
-Android app follows them. It asks `GET /api/frame/screen?scr=1280x800`, which answers `{"night": {"from": "23:00",
+Under **Devices**: when the screen is off, and a Home Assistant dashboard to swipe to. Only the
+Android app follows them. It asks `GET /api/frame/screen?scr=1280x800&device=<id>`, which answers `{"night": {"from": "23:00",
 "to": "07:00"}, "dashboard": "http://…"}`. The hours are in the frame's own time. Either is `null` when it is not set.
 
 ## Clock and weather
 
 The page can draw the time, the date (Norwegian) and the weather now over the art, in the bottom left corner. Both are
-off at first: switch them on under **Settings** in the web UI, with **Landscape frames** chosen at the top.
+off at first: switch them on under **Devices** in the web UI.
 
 - **Tap the screen** to hide or show them on that frame. It remembers, also after a restart. Switching both off and on
   again in the web UI brings them back on every frame.
@@ -56,5 +63,5 @@ off at first: switch them on under **Settings** in the web UI, with **Landscape 
 ## Not for landscape yet
 
 - Notifications, and the weather and sky pictures: they are drawn 1080×1920 and go to the portrait show.
-- The scenes for special days. An album attached to a day does play on it.
+- The scenes for special days, which are portrait. An album attached to a day does play on it.
 - Living photos.
