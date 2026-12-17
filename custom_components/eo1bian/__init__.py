@@ -346,7 +346,7 @@ def _follow_the_server(hass: HomeAssistant, entry: Eo1ConfigEntry) -> None:
         if id_ is None or id_ == EO1:
             continue
         if id_ not in coordinator.listed:
-            registry.async_update_device(device.id, remove_config_entry_id=entry.entry_id)
+            registry.async_remove_device(device.id)
         elif (shown := coordinator.data.get(id_)) and shown.view.get("name") not in (None, "", device.name):
             registry.async_update_device(device.id, name=shown.view["name"])
 
