@@ -8,20 +8,24 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .api import Eo1Error
-from .coordinator import Eo1ConfigEntry, ServerCoordinator
-from .entity import Eo1Entity
+from .coordinator import Eo1ConfigEntry
+from .entity import ServerEntity, add_for_frames
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: Eo1ConfigEntry, add: AddConfigEntryEntitiesCallback) -> None:
     c = entry.runtime_data.server_coordinator
-    add([Step(c, entry, "next"), Step(c, entry, "previous")])
+    add_for_frames(
+        entry,
+        add,
+        lambda *_: {"next": lambda d: Step(c, entry, "next", d), "previous": lambda d: Step(c, entry, "previous", d)},
+    )
 
 
-class Step(Eo1Entity[ServerCoordinator], ButtonEntity):
+class Step(ServerEntity, ButtonEntity):
     async def async_press(self) -> None:
         server = self.coordinator.server
         try:
-            await (server.next() if self._attr_translation_key == "next" else server.prev())
+            await (server.next(self._device) if self._attr_translation_key == "next" else server.prev(self._device))
         except Eo1Error as e:
             raise HomeAssistantError(str(e)) from e
         await self.coordinator.async_request_refresh()

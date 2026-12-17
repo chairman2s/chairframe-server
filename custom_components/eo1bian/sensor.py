@@ -10,15 +10,16 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .api import media_url
-from .coordinator import Eo1ConfigEntry, FrameCoordinator, ServerCoordinator
-from .entity import Eo1Entity
+from .coordinator import Eo1ConfigEntry, FrameCoordinator
+from .entity import Eo1Entity, ServerEntity, add_for_frames
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: Eo1ConfigEntry, add: AddConfigEntryEntitiesCallback) -> None:
     data = entry.runtime_data
-    entities: list[SensorEntity] = [NowShowing(data.server_coordinator, entry, "now_showing")]
+    c = data.server_coordinator
+    add_for_frames(entry, add, lambda *_: {"now_showing": lambda d: NowShowing(c, entry, "now_showing", d)})
     if data.frame_coordinator:
-        entities += [
+        entities = [
             FrameValue(data.frame_coordinator, entry, "room_light", "lux", SensorDeviceClass.ILLUMINANCE, LIGHT_LUX),
             FrameValue(
                 data.frame_coordinator,
@@ -30,20 +31,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: Eo1ConfigEntry, add: Add
                 EntityCategory.DIAGNOSTIC,
             ),
         ]
-    add(entities)
+        add(entities)
 
 
-class NowShowing(Eo1Entity[ServerCoordinator], SensorEntity):
+class NowShowing(ServerEntity, SensorEntity):
     """The title of the art on screen; a notification over it is in the attributes."""
 
     @property
     def native_value(self) -> str | None:
-        now = (self.coordinator.data or {}).get("now")
+        now = self._status.get("now")
         return (now.get("title") or "Untitled")[:255] if now else None
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        d = self.coordinator.data or {}
+        d = self._status
         now, nxt = d.get("now") or {}, d.get("next") or {}
         note = (d.get("notification") or {}).get("showing")
         base = self.coordinator.server.base

@@ -1,7 +1,7 @@
 # Home Assistant
 
-The `eo1bian` integration (in `custom_components/eo1bian/`) puts the EO1 in Home Assistant as one device. It
-talks to ChairFrame-Server for what plays, and to the frame's own agent for the screen.
+The `eo1bian` integration (in `custom_components/eo1bian/`) puts every frame in Home Assistant as a device of
+its own. It talks to ChairFrame-Server for what plays, and to the EO1's own agent for its screen.
 
 ## Install
 
@@ -16,7 +16,18 @@ talks to ChairFrame-Server for what plays, and to the frame's own agent for the 
 
 Without HACS: copy `custom_components/eo1bian` into Home Assistant's `config/custom_components/`.
 
+## Devices
+
+- **The EO1** is "EO1 frame", with the entities below.
+- **Every other frame** on the server's **Devices** page is a device with the name it has there. A new frame appears by
+  itself within seconds, a new name follows, and a frame removed there goes away here. A new name does not change the
+  entity ids. The first landscape frame appears once a landscape screen has asked for pictures.
+
+An older server, without devices, gives only the EO1.
+
 ## Entities
+
+Those of the EO1:
 
 | Entity | From | |
 |---|---|---|
@@ -30,6 +41,15 @@ Without HACS: copy `custom_components/eo1bian` into Home Assistant's `config/cus
 | `switch.eo1_frame_album_<name>` | server | One per album; new albums get one by themselves |
 | `number.eo1_frame_display_time` | server | Minutes per item |
 | `notify.eo1_frame_notification` | server | `notify.send_message`: title and message, 60 s |
+
+The other frames have the ones from the server, except the notification, with their own name in the entity id:
+`sensor.<frame>_now_showing`, `image.<frame>_now_showing`, `button.<frame>_next` and `..._previous`,
+`switch.<frame>_album_<name>` and `number.<frame>_display_time`. Frames that can draw over the art also have:
+
+| Entity | |
+|---|---|
+| `switch.<frame>_clock_and_date` | The clock and the date in the corner |
+| `switch.<frame>_weather` | The weather in the corner: what `eo1bian.update_weather` sent last |
 
 The server is polled every 10 s, the frame every 30 s. A frame that is away shows its entities as unavailable;
 the server's keep working.
@@ -92,8 +112,8 @@ forecasts; optionally `location`, `seconds`, `urgent`, `tag` (`weather` by defau
 ```
 
 `eo1bian.show_page`: a web page (`url`), such as a dashboard, on an Android frame instead of its pictures. Needs the
-[ChairFrame app](../android/README.md) 1.3. Optionally `device` (its id under **Devices**; the first landscape frame
-when left out), `seconds` and `tag`. It stays until `eo1bian.clear_page`, its time is up, or someone goes back to the
+[ChairFrame app](../android/README.md) 1.3. Optionally `device` (the frame: pick it in the action editor, or give its id on the
+server; the first landscape frame when left out; the EO1 cannot show pages), `seconds` and `tag`. It stays until `eo1bian.clear_page`, its time is up, or someone goes back to the
 pictures on the frame. Asking again with the same `tag` goes on with the same page, so one that people closed stays
 closed; a page that had `seconds` and is asked for again without them counts as a new one. It does not light a dark
 screen.

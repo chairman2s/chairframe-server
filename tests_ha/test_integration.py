@@ -29,8 +29,29 @@ STATUS = {
 FRAME = {"screenOn": True, "brightness": 180, "wanted": 180, "auto": False, "lux": 41.5, "temp": 79.6}
 
 
-def mock_all(aioclient_mock, frame=FRAME):
+EXIBEL = {"id": "landscape", "name": "Exibel", "type": "lcd", "orientation": "landscape", "screen": "1280x800",
+          "seen_at": 1797530000.0, "cannot": {"living": "…", "notifications": "Only on the EO1 for now."}}  # fmt: skip
+EO1_VIEW = {"id": "eo1", "name": "EO1", "type": "eo1", "cannot": {"clock": "…", "weather": "…", "dashboard": "…"}}
+EXIBEL_STATUS = STATUS | {
+    "now": {"id": "fjord", "title": "Fjord", "album": "Own", "kind": "picture",
+            "preview": "/media/img/ffffffffffffffffffff.jpg", "remaining_s": 30.0},
+    "albums": [{"name": "Christmas", "enabled": False, "ready": 0, "waiting": 0, "rejected": 0},
+               {"name": "Own", "enabled": True, "ready": 2, "waiting": 0, "rejected": 1}],
+    "settings": {"display_seconds": 300, "transition_seconds": 3, "clock": True, "weather": False},
+    "frame": None,
+}  # fmt: skip
+
+
+def mock_server(aioclient_mock, *others, status=EXIBEL_STATUS):
+    for d in others:
+        aioclient_mock.get(f"{SERVER}/api/ui/status?device={d['id']}", json=status)
+    # last: an address without a query also answers for one with a query
     aioclient_mock.get(f"{SERVER}/api/ui/status", json=STATUS)
+    aioclient_mock.get(f"{SERVER}/api/ui/devices", json={"devices": [EO1_VIEW, *others]})
+
+
+def mock_all(aioclient_mock, frame=FRAME):
+    mock_server(aioclient_mock)
     aioclient_mock.get(AGENT, json=frame)
 
 
@@ -131,7 +152,7 @@ async def test_config_flow(hass: HomeAssistant, aioclient_mock):
 
 
 async def test_config_flow_wrong_code(hass: HomeAssistant, aioclient_mock):
-    aioclient_mock.get(f"{SERVER}/api/ui/status", json=STATUS)
+    mock_server(aioclient_mock)
     aioclient_mock.get(AGENT, status=403)
     r = await hass.config_entries.flow.async_init(DOMAIN, context={"source": config_entries.SOURCE_USER})
     r = await hass.config_entries.flow.async_configure(r["flow_id"], {"server": SERVER})
@@ -140,7 +161,7 @@ async def test_config_flow_wrong_code(hass: HomeAssistant, aioclient_mock):
 
 
 async def test_a_frame_that_is_away_does_not_hold_up_the_rest(hass: HomeAssistant, aioclient_mock):
-    aioclient_mock.get(f"{SERVER}/api/ui/status", json=STATUS)
+    mock_server(aioclient_mock)
     aioclient_mock.get(AGENT, exc=TimeoutError())
     e = MockConfigEntry(
         domain=DOMAIN, unique_id=SERVER, data={"server": SERVER, "frame": "192.168.1.41", "frame_token": "t"}

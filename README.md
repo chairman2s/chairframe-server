@@ -70,8 +70,9 @@ uv run ruff check . && uv run ruff format --check .
 
 ## Home Assistant
 
-The integration in `custom_components/eo1bian/` (install through HACS) shows the frame as a device: screen
-on/off and brightness, what is showing, next/previous, album switches, display time and notifications. See
+The integration in `custom_components/eo1bian/` (install through HACS) shows each frame as a device of its own:
+what is showing, next/previous, album switches and display time, with screen and notifications for the EO1, and clock,
+weather and pages for the others. See
 [`docs/home-assistant.md`](docs/home-assistant.md).
 
 ## Code

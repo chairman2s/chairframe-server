@@ -1,4 +1,5 @@
-"""The EO1 frame: ChairFrame-Server (what plays, albums, notifications) and the frame's own agent (screen)."""
+"""The frames ChairFrame-Server plays to, each as a device (what plays, albums, notifications, pages), and the EO1's own
+agent (screen)."""
 
 from __future__ import annotations
 
@@ -7,16 +8,18 @@ import base64
 import aiohttp
 import voluptuous as vol
 from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.util import dt as dt_util
 
 from .api import Eo1Error, Frame, Server
-from .const import CONF_FRAME, CONF_FRAME_TOKEN, CONF_NOTIFY_KEY, CONF_SERVER, DOMAIN
+from .const import CONF_FRAME, CONF_FRAME_TOKEN, CONF_NOTIFY_KEY, CONF_SERVER, DOMAIN, EO1, LANDSCAPE
 from .coordinator import Eo1ConfigEntry, Eo1Data, FrameCoordinator, ServerCoordinator
+from .entity import server_id
 
 PLATFORMS = [
     Platform.BUTTON,
@@ -39,7 +42,6 @@ SERVICE_UPDATE_WEATHER = "update_weather"
 SERVICE_SKY = "show_sky"
 SERVICE_PAGE = "show_page"
 SERVICE_CLEAR_PAGE = "clear_page"
-FIRST_LANDSCAPE = "landscape"  # the device that is always there (docs/play.md)
 MAX_PICTURE_BYTES = 10 * 1024 * 1024
 ATTR_ENTRY = "config_entry_id"
 
@@ -92,7 +94,7 @@ CLEAR_SCHEMA = vol.Schema({vol.Optional(ATTR_ENTRY): cv.string, vol.Optional("ta
 PAGE_SCHEMA = vol.Schema(
     {
         vol.Optional(ATTR_ENTRY): cv.string,
-        vol.Optional("device", default=FIRST_LANDSCAPE): cv.string,
+        vol.Optional("device", default=LANDSCAPE): cv.string,
         vol.Required("url"): vol.All(cv.url, vol.Match(r"^https?://"), vol.Length(max=500)),
         vol.Optional("seconds"): vol.All(vol.Coerce(float), vol.Range(min=5, max=604800)),
         vol.Optional("tag"): vol.All(cv.string, vol.Length(max=100)),
@@ -101,7 +103,7 @@ PAGE_SCHEMA = vol.Schema(
 CLEAR_PAGE_SCHEMA = vol.Schema(
     {
         vol.Optional(ATTR_ENTRY): cv.string,
-        vol.Optional("device", default=FIRST_LANDSCAPE): cv.string,
+        vol.Optional("device", default=LANDSCAPE): cv.string,
         vol.Optional("tag"): cv.string,
     }
 )
@@ -176,15 +178,30 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     hass.services.async_register(DOMAIN, SERVICE_SKY, sky, schema=SKY_SCHEMA)
     hass.services.async_register(DOMAIN, SERVICE_CLEAR, clear, schema=CLEAR_SCHEMA)
 
+    async def _page_frame(call: ServiceCall) -> tuple[Server, str]:
+        """The frame a page is for: a device in Home Assistant, or its id on the server."""
+        chosen = dr.async_get(hass).async_get(call.data["device"])
+        if chosen is None:
+            return await _server(call), call.data["device"]
+        for entry in hass.config_entries.async_loaded_entries(DOMAIN):
+            if (device := server_id(entry, chosen.identifiers)) is not None:
+                if device == EO1:
+                    raise ServiceValidationError("the EO1 cannot show a page: choose another frame")
+                return entry.runtime_data.server, device
+        raise ServiceValidationError(f"{chosen.name_by_user or chosen.name} is not a frame that is set up here")
+
     async def show_page(call: ServiceCall) -> None:
         try:
-            await (await _server(call)).show_page(**{k: v for k, v in call.data.items() if k != ATTR_ENTRY})
+            server, device = await _page_frame(call)
+            fields = {k: v for k, v in call.data.items() if k not in (ATTR_ENTRY, "device")}
+            await server.show_page(device, **fields)
         except Eo1Error as e:
             raise HomeAssistantError(str(e)) from e
 
     async def clear_page(call: ServiceCall) -> None:
         try:
-            await (await _server(call)).clear_page(call.data["device"], call.data.get("tag"))
+            server, device = await _page_frame(call)
+            await server.clear_page(device, call.data.get("tag"))
         except Eo1Error as e:
             raise HomeAssistantError(str(e)) from e
 
@@ -307,7 +324,31 @@ async def async_setup_entry(hass: HomeAssistant, entry: Eo1ConfigEntry) -> bool:
 
     entry.runtime_data = data
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+    @callback
+    def follow() -> None:
+        _follow_the_server(hass, entry)
+
+    follow()
+    entry.async_on_unload(server_coordinator.async_add_listener(follow))
     return True
+
+
+@callback
+def _follow_the_server(hass: HomeAssistant, entry: Eo1ConfigEntry) -> None:
+    """A frame renamed on the server's Devices page gets that name here too; one removed there goes away."""
+    coordinator = entry.runtime_data.server_coordinator
+    if not coordinator.last_update_success or coordinator.listed is None:
+        return
+    registry = dr.async_get(hass)
+    for device in dr.async_entries_for_config_entry(registry, entry.entry_id):
+        id_ = server_id(entry, device.identifiers)
+        if id_ is None or id_ == EO1:
+            continue
+        if id_ not in coordinator.listed:
+            registry.async_update_device(device.id, remove_config_entry_id=entry.entry_id)
+        elif (shown := coordinator.data.get(id_)) and shown.view.get("name") not in (None, "", device.name):
+            registry.async_update_device(device.id, name=shown.view["name"])
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: Eo1ConfigEntry) -> bool:

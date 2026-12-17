@@ -84,6 +84,12 @@
       },
       "album": {
         "name": "Album {album}"
+      },
+      "clock": {
+        "name": "Clock and date"
+      },
+      "weather": {
+        "name": "Weather"
       }
     },
     "notify": {
@@ -258,8 +264,8 @@
           "description": "With the same host as the dashboard the frame is logged in to."
         },
         "device": {
-          "name": "Device",
-          "description": "The frame's id on the server: the last part of its address under Devices. Empty: the first landscape frame."
+          "name": "Frame",
+          "description": "Empty: the first landscape frame."
         },
         "seconds": {
           "name": "Seconds",
@@ -280,8 +286,8 @@
       "description": "The frame goes back to its pictures.",
       "fields": {
         "device": {
-          "name": "Device",
-          "description": "The frame's id on the server: the last part of its address under Devices. Empty: the first landscape frame."
+          "name": "Frame",
+          "description": "Empty: the first landscape frame."
         },
         "tag": {
           "name": "Tag",
