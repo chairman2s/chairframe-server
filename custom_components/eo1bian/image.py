@@ -10,31 +10,41 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
 
 from .api import Eo1Error
+from .const import EO1
 from .coordinator import Eo1ConfigEntry, ServerCoordinator
-from .entity import Eo1Entity
+from .entity import ServerEntity, add_for_frames
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: Eo1ConfigEntry, add: AddConfigEntryEntitiesCallback) -> None:
-    add([NowShowing(hass, entry.runtime_data.server_coordinator, entry, "now_showing_image")])
+    c = entry.runtime_data.server_coordinator
+    key = "now_showing_image"
+    add_for_frames(entry, add, lambda *_: {key: lambda d: NowShowing(hass, c, entry, key, d)})
 
 
-class NowShowing(Eo1Entity[ServerCoordinator], ImageEntity):
+class NowShowing(ServerEntity, ImageEntity):
     _attr_content_type = "image/jpeg"
 
-    def __init__(self, hass: HomeAssistant, coordinator: ServerCoordinator, entry: Eo1ConfigEntry, key: str) -> None:
-        Eo1Entity.__init__(self, coordinator, entry, key)
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        coordinator: ServerCoordinator,
+        entry: Eo1ConfigEntry,
+        key: str,
+        device: str = EO1,
+    ) -> None:
+        ServerEntity.__init__(self, coordinator, entry, key, device)
         ImageEntity.__init__(self, hass)
-        self._shown: str | None = None
+        self._preview: str | None = None
         self._check()
 
     def _now(self) -> dict | None:
-        return (self.coordinator.data or {}).get("now")
+        return self._status.get("now")
 
     def _check(self) -> None:
         now = self._now()
         key = now["preview"] if now else None
-        if key != self._shown:
-            self._shown = key
+        if key != self._preview:
+            self._preview = key
             self._attr_image_last_updated = dt_util.utcnow()
 
     @callback

@@ -4,25 +4,35 @@ from __future__ import annotations
 
 import re
 from typing import Any
+from urllib.parse import quote
 
 import aiohttp
 
-from .const import AGENT_PORT
+from .const import AGENT_PORT, EO1
 
 TIMEOUT = aiohttp.ClientTimeout(total=10)
 
 
 # what the server's pictures look like (src/eo1server/app.py); anything else is not fetched: "base + url" with a
 # url like "@other.host/x" would go to another host
-MEDIA_PATH = re.compile(r"/media/(?:img|note)/[0-9a-f]{20}(?:\.poster)?\.jpg")
+MEDIA_PATH = re.compile(r"/media/(?:img|note|occ/img)/[0-9a-f]{20}(?:\.poster)?\.jpg")
 
 
 def media_url(base: str, path: object) -> str | None:
     return base + path if isinstance(path, str) and MEDIA_PATH.fullmatch(path) else None
 
 
+def _of(device: str) -> str:
+    """Which frame a request is about. The EO1 is what the server takes without it, also an older server."""
+    return "" if device == EO1 else f"?device={quote(device, safe='')}"
+
+
 class Eo1Error(Exception):
     """The server or the frame could not be reached, or said no."""
+
+
+class NotFound(Eo1Error):
+    """The server does not know this device, or is older than devices."""
 
 
 class AuthError(Eo1Error):
@@ -46,27 +56,30 @@ class Server:
                 if r.status == 503 and auth:
                     raise AuthError("notifications are off on the server: set NOTIFY_KEY there")
                 if r.status >= 400:
-                    raise Eo1Error(f"{path}: {r.status} {await r.text()}")
+                    error = NotFound if r.status == 404 else Eo1Error
+                    raise error(f"{path}: {r.status} {await r.text()}")
                 return await r.json()
         except (aiohttp.ClientError, TimeoutError) as e:
             raise Eo1Error(f"cannot reach ChairFrame-Server at {self.base}: {e}") from e
 
-    async def status(self) -> dict[str, Any]:
-        return await self._call("GET", "/api/ui/status")
+    async def devices(self) -> list[dict[str, Any]]:
+        """The frames the server plays to, the EO1 among them."""
+        return (await self._call("GET", "/api/ui/devices"))["devices"]
 
-    async def next(self) -> None:
-        await self._call("POST", "/api/now/next")
+    async def status(self, device: str = EO1) -> dict[str, Any]:
+        return await self._call("GET", "/api/ui/status" + _of(device))
 
-    async def prev(self) -> None:
-        await self._call("POST", "/api/now/prev")
+    async def next(self, device: str = EO1) -> None:
+        await self._call("POST", "/api/now/next" + _of(device))
 
-    async def set_album(self, name: str, enabled: bool) -> None:
-        from urllib.parse import quote
+    async def prev(self, device: str = EO1) -> None:
+        await self._call("POST", "/api/now/prev" + _of(device))
 
-        await self._call("POST", f"/api/ui/albums/{quote(name, safe='')}", {"enabled": enabled})
+    async def set_album(self, name: str, enabled: bool, device: str = EO1) -> None:
+        await self._call("POST", f"/api/ui/albums/{quote(name, safe='')}{_of(device)}", {"enabled": enabled})
 
-    async def set_display_seconds(self, seconds: float) -> None:
-        await self._call("PUT", "/api/ui/settings", {"display_seconds": seconds})
+    async def set_settings(self, settings: dict[str, Any], device: str = EO1) -> None:
+        await self._call("PUT", "/api/ui/settings" + _of(device), settings)
 
     async def notify(self, message: str, **fields: Any) -> dict[str, Any]:
         body = {"message": message, **{k: v for k, v in fields.items() if v is not None}}
@@ -83,19 +96,13 @@ class Server:
         return await self._call("POST", "/api/sky", payload, auth=True)
 
     async def clear(self, tag: str | None = None) -> None:
-        from urllib.parse import quote
-
         await self._call("DELETE", "/api/notify" + (f"/{quote(tag, safe='')}" if tag else ""), auth=True)
 
     async def show_page(self, device: str, url: str, **fields: Any) -> None:
         """A web page on an Android frame instead of its pictures."""
-        from urllib.parse import quote
-
         await self._call("PUT", f"/api/devices/{quote(device, safe='')}/page", {"url": url, **fields}, auth=True)
 
     async def clear_page(self, device: str, tag: str | None = None) -> None:
-        from urllib.parse import quote
-
         query = f"?tag={quote(tag, safe='')}" if tag else ""
         await self._call("DELETE", f"/api/devices/{quote(device, safe='')}/page{query}", auth=True)
 

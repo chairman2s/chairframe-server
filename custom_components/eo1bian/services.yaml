@@ -171,9 +171,11 @@ show_page:
         text:
           type: url
     device:
-      default: landscape
       selector:
-        text:
+        device:
+          filter:
+            integration: eo1bian
+            manufacturer: ChairFrame
     seconds:
       example: 600
       selector:
@@ -193,9 +195,11 @@ show_page:
 clear_page:
   fields:
     device:
-      default: landscape
       selector:
-        text:
+        device:
+          filter:
+            integration: eo1bian
+            manufacturer: ChairFrame
     tag:
       example: printer
       selector:

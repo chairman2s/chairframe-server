@@ -4,9 +4,9 @@
   "codeowners": [],
   "config_flow": true,
   "documentation": "https://github.com/chairman2s/chairframe-server/blob/main/docs/home-assistant.md",
-  "integration_type": "device",
+  "integration_type": "hub",
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/chairman2s/chairframe-server/issues",
   "requirements": [],
-  "version": "0.1.0"
+  "version": "0.2.0"
 }

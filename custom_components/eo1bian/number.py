@@ -9,15 +9,16 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .api import Eo1Error
-from .coordinator import Eo1ConfigEntry, ServerCoordinator
-from .entity import Eo1Entity
+from .coordinator import Eo1ConfigEntry
+from .entity import ServerEntity, add_for_frames
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: Eo1ConfigEntry, add: AddConfigEntryEntitiesCallback) -> None:
-    add([DisplayTime(entry.runtime_data.server_coordinator, entry, "display_time")])
+    c = entry.runtime_data.server_coordinator
+    add_for_frames(entry, add, lambda *_: {"display_time": lambda d: DisplayTime(c, entry, "display_time", d)})
 
 
-class DisplayTime(Eo1Entity[ServerCoordinator], NumberEntity):
+class DisplayTime(ServerEntity, NumberEntity):
     _attr_entity_category = EntityCategory.CONFIG
     _attr_mode = NumberMode.BOX
     _attr_native_unit_of_measurement = UnitOfTime.MINUTES
@@ -27,12 +28,12 @@ class DisplayTime(Eo1Entity[ServerCoordinator], NumberEntity):
 
     @property
     def native_value(self) -> float | None:
-        s = (self.coordinator.data or {}).get("settings") or {}
+        s = self._status.get("settings") or {}
         return round(s["display_seconds"] / 60, 2) if s.get("display_seconds") else None
 
     async def async_set_native_value(self, value: float) -> None:
         try:
-            await self.coordinator.server.set_display_seconds(round(value * 60))
+            await self.coordinator.server.set_settings({"display_seconds": round(value * 60)}, self._device)
         except Eo1Error as e:
             raise HomeAssistantError(str(e)) from e
         await self.coordinator.async_request_refresh()
