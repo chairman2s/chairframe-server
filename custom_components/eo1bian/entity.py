@@ -39,12 +39,24 @@ def server_id(entry: Eo1ConfigEntry, identifiers: Iterable[tuple[str, ...]]) -> 
 
 def device_info(entry: Eo1ConfigEntry, device: str = EO1) -> DeviceInfo:
     data = entry.runtime_data
-    info = DeviceInfo(identifiers={identifier(entry, device)}, configuration_url=data.server.base + "/")
+    ids, url = {identifier(entry, device)}, data.server.base + "/"
     if device == EO1:
-        return info | DeviceInfo(name="EO1 frame", manufacturer="Electric Objects", model="EO1 (eo1bian)")
+        return DeviceInfo(
+            identifiers=ids,
+            configuration_url=url,
+            name="EO1 frame",
+            manufacturer="Electric Objects",
+            model="EO1 (eo1bian)",
+        )
     view = data.server_coordinator.data[device].view
     kind = view.get("type")
-    return info | DeviceInfo(name=view.get("name") or device, manufacturer=MAKER, model=MODELS.get(kind, kind))
+    return DeviceInfo(
+        identifiers=ids,
+        configuration_url=url,
+        name=view.get("name") or device,
+        manufacturer=MAKER,
+        model=MODELS.get(kind, kind),
+    )
 
 
 class Eo1Entity[C: DataUpdateCoordinator](CoordinatorEntity[C]):
