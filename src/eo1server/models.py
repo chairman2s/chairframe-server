@@ -13,6 +13,7 @@ RECIPE_VERSION = 1
 LIVING_VERSION = 1  # the same for living photos (living.py)
 
 UNSORTED = "Unsorted"
+UPLOADED = "~uploads/"  # how the rel of a file that was sent to the server starts (uploads.py)
 
 
 class Kind(StrEnum):
@@ -64,7 +65,8 @@ class MediaInfo:
 
 @dataclass(frozen=True, slots=True)
 class SourceFile:
-    """A file in the library. `rel` is its path relative to the library root, with forward slashes."""
+    """A file in the library. `rel` is its path relative to the library root, with forward slashes. One that was sent
+    to the server has UPLOADED before its path in the uploads folder."""
 
     rel: str
     album: str
@@ -81,6 +83,15 @@ class SourceFile:
     def living_key(self) -> str:
         """Names the living photo made from this version of the file."""
         return hashlib.sha256(f"living {LIVING_VERSION}\0{self.key}".encode()).hexdigest()[:20]
+
+    @property
+    def uploaded(self) -> bool:
+        return self.rel.startswith(UPLOADED)
+
+    @property
+    def path(self) -> str:
+        """For people."""
+        return self.rel.removeprefix(UPLOADED)
 
     @property
     def title(self) -> str:

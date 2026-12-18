@@ -10,7 +10,7 @@ ChairFrame-Server plays pictures and videos on the photo frames in one house, ov
 (FastAPI) in a Docker container on a NAS.
 
 ```
- your exporter ──files──▶ library folder ──scan──▶ renditions ──▶ a show per device ──polled by──▶ the frames
+ your exporter ──files or HTTP──▶ albums ──scan──▶ renditions ──▶ a show per device ──polled by──▶ the frames
  your program ───HTTP───▶ notifications, pictures, web pages, settings ──────────┘
 ```
 
@@ -50,7 +50,7 @@ Two devices always exist: `eo1` and `landscape` (the first landscape frame). Nev
 
 | You want to | Do this |
 |---|---|
-| Add pictures or videos to what plays | [Write files into an album](#1-files-add-pictures-and-videos) |
+| Add pictures or videos to what plays | [Send them over HTTP](#send-them-over-http), or [write files into an album](#1-files-add-pictures-and-videos) |
 | Show a message or a picture on a frame for a while | [`POST /api/notify`](#2-notifications-and-pictures) |
 | Show live or custom content on an **Android frame** | [Host a web page and show it](#3-a-web-page-on-an-android-frame) |
 | Read what is showing, switch albums, change settings | [The control API](#4-read-and-control) |
@@ -66,7 +66,7 @@ Each device type either shows notifications or says why it cannot, in `cannot.no
    `http://192.168.1.13:8090`. `GET /healthz` answers `{"ok":true}`.
 2. **LAN only.** There is no login on `/api/ui/*`, `/api/now/*` and `/media/*`. Never expose the port, through a tunnel or
    a proxy, and never put its content on a public page.
-3. **The key.** `/api/notify`, `/api/weather`, `/api/sky` and `/api/devices/{id}/page` need
+3. **The key.** `/api/albums`, `/api/notify`, `/api/weather`, `/api/sky` and `/api/devices/{id}/page` need
    `Authorization: Bearer <NOTIFY_KEY>`. Read the key from the environment or a secret store. Never log it, commit it or put it
    in a URL. Ask the person for it: the server does not hand it out.
 4. **Do not poll as a frame by accident.** `GET /api/frame/state`, `/screen` and `/playlist` are for frames, and the request
@@ -81,7 +81,22 @@ Each device type either shows notifications or says why it cannot, in `cannot.no
 
 ## 1. Files: add pictures and videos
 
-The simplest way in, and it needs no API. Write into `<library>/<Album name>/`. In this house the library is
+### Send them over HTTP
+
+For a program that cannot reach the library's folder, such as a photo manager on another machine. With the key:
+
+1. `GET /api/albums` to choose an album, or `POST /api/albums` with `{"name": "Trips"}` to make one (no error if it is there).
+2. `GET /api/albums/{album}/photos` for what was sent before, each with `name` and `sha256`. Skip what has not changed.
+3. `PUT /api/albums/{album}/photos/{name}` with the file itself as the body. The same name again replaces it. The answer says
+   which `frames` can play it; 422 says why none ever can (square, too long, unreadable).
+4. `DELETE /api/albums/{album}/photos/{name}` for what is gone. Only what was sent can be deleted, never the library's files.
+
+URL-encode `{album}` and `{name}`. Every field and error is in `docs/uploads.md`. What plays where is below; the rules about the
+folder do not apply.
+
+### Write into the library folder
+
+Needs no API, but access to the disk. Write into `<library>/<Album name>/`. In this house the library is
 `/DATA/Media/media/EO1` on the NAS, `/photos` inside the container (read-only).
 
 **What plays where:** a file plays only on frames of its own shape, after its rotation data is applied. Portrait files play on
@@ -382,6 +397,7 @@ people's walls.
 | Devices and pages | `devices.py` |
 | What plays, settings, the frame's JSON | `player.py`, `cycle.py` |
 | Reading and converting files | `library.py`, `media.py`, `render.py`, `catalog.py` |
+| Photos that were sent | `uploads.py`, `qrcard.py`, `static/add.html` |
 | Notifications: the queue, and how each device type shows one | `notify.py`, `notifiers.py` |
 | Pictures the server draws | `notecard.py`, `weathercard.py`, `skycard.py` |
 | Special days | `occasions.py`, `scenes/` |
@@ -415,6 +431,7 @@ people's walls.
 | File | |
 |---|---|
 | `docs/web-api.md` | The web UI's API, devices, pages and special days, with full examples |
+| `docs/uploads.md` | Sending photos, and the QR code for phones |
 | `docs/notifications.md` | Notifications, weather and sky: every field |
 | `docs/play.md` | Devices and the player page |
 | `docs/frame-contract.md` | What the EO1 expects, and its file formats |

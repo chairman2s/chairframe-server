@@ -9,6 +9,8 @@ A self-hosted picture and video server for the photo frames in the house: an Ele
   ([`docs/play.md`](docs/play.md)).
 - **Portrait and landscape:** each file plays only on frames of its own shape: portrait on the EO1, landscape on
   other frames, through the player page at `/play` ([`docs/play.md`](docs/play.md)). Square files are rejected.
+- **Adding photos:** from a phone, through a QR code on the frame, or from another program over HTTP
+  ([`docs/uploads.md`](docs/uploads.md)).
 - **Special days:** birthdays, 17. mai, Advent, Christmas and more take over the frame for the day, with
   animated scenes the server draws (candles, cake, flags, a tree, fireworks) and albums of your own.
 
@@ -56,13 +58,14 @@ uv run ruff check . && uv run ruff format --check .
 | Variable | Default | |
 |---|---|---|
 | `PHOTOS_DIR` | `/photos` | The library: one folder per album, read-only |
-| `DATA_DIR` | `/data` | Renditions cache, `catalog.json`, `state.json` |
+| `DATA_DIR` | `/data` | Renditions cache, `catalog.json`, `state.json`, and the photos that were sent to the server |
 | `PORT` | `8090` | Keep it fixed: the frame's `eo1.txt` points at it |
 | `RESCAN_SECONDS` | `300` | How often the library is scanned |
 | `MAX_JOBS` | `1` | Renditions made at a time |
 | `NICE` | `10` | Priority of that work, so the NAS stays responsive |
 | `OFFLINE_BUDGET_MB` | `150` | Size of the frame's offline copy |
 | `MAX_VIDEO_SECONDS`, `MAX_VIDEO_MB` | `60`, `35` | Longer or bigger videos are rejected |
+| `MAX_UPLOAD_MB` | `500` | The biggest file that can be sent to the server ([`uploads.md`](docs/uploads.md)) |
 | `DISPLAY_SECONDS`, `TRANSITION_SECONDS` | `900`, `3` | Starting values; then set in the web UI |
 | `NOTIFY_KEY` | none | The key Home Assistant posts notifications with; none: notifications are off ([`notifications.md`](docs/notifications.md)) |
 | `DEPTH_MODEL` | in the image | The depth model (ONNX) for living photos; empty: they are off. The Docker image has it |
@@ -88,6 +91,7 @@ weather and pages for the others. See
 | `offline.py` | Chooses the offline copy |
 | `notify.py`, `notifiers.py`, `notecard.py` | The notification queue; how each type of device shows one; the picture of one over the art |
 | `frame_agent.py` | Asks the frame's own agent to do something (look again now) |
+| `uploads.py`, `qrcard.py` | Photos sent by phones and programs; the picture with the QR code |
 | `overlay.py` | The weather for the player page's corner, beside its clock |
 | `player.py` | Album switches, settings, and the JSON for the frame and the web UI |
 | `app.py` | The HTTP endpoints ([`frame-contract.md`](docs/frame-contract.md), [`web-api.md`](docs/web-api.md)) |

@@ -185,6 +185,19 @@ async def test_an_older_server_does_not_get_one_meant_for_another_frame(hass: Ho
     assert sent(aioclient_mock, "POST") == []
 
 
+async def test_the_qr_code_button(hass: HomeAssistant, aioclient_mock):
+    await start(hass, aioclient_mock, EXIBEL | {"add_photos": True, "cannot": {}}, KITCHEN)
+    aioclient_mock.post(f"{SERVER}/api/ui/devices/landscape/qr", json={"seconds": 300})
+    await hass.services.async_call("button", "press", {"entity_id": "button.exibel_show_qr_code"}, blocking=True)
+    party = {"device": devices(hass)["Exibel"].id, "album": "Party"}
+    await hass.services.async_call(DOMAIN, "show_qr_code", party, blocking=True)
+    assert sent(aioclient_mock, "POST") == [
+        ("/api/ui/devices/landscape/qr", None),
+        ("/api/ui/devices/landscape/qr", {"album": "Party"}),
+    ]
+    assert hass.states.get("button.kitchen_show_qr_code") is None  # it cannot, or the server is older
+
+
 async def test_a_device_that_is_not_a_frame_is_refused(hass: HomeAssistant, aioclient_mock):
     await start(hass, aioclient_mock, EXIBEL)
     other = MockConfigEntry(domain="other")

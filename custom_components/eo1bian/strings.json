@@ -60,6 +60,9 @@
       },
       "previous": {
         "name": "Previous"
+      },
+      "show_qr": {
+        "name": "Show QR code"
       }
     },
     "number": {
@@ -312,6 +315,28 @@
         "tag": {
           "name": "Tag",
           "description": "Only a page with this tag. Empty: whichever shows."
+        },
+        "config_entry_id": {
+          "name": "Server",
+          "description": "Only needed with more than one server."
+        }
+      }
+    },
+    "show_qr_code": {
+      "name": "Show the QR code for adding photos",
+      "description": "Guests scan it on a frame and add photos from their phones, on the same network.",
+      "fields": {
+        "album": {
+          "name": "Album",
+          "description": "Where the photos go, such as Party. Made when it is not there; the code then works for 12 hours. Empty: the guest chooses, within an hour."
+        },
+        "seconds": {
+          "name": "Seconds",
+          "description": "How long the code shows."
+        },
+        "device": {
+          "name": "Frame",
+          "description": "Empty: the EO1. E-ink frames cannot show it."
         },
         "config_entry_id": {
           "name": "Server",

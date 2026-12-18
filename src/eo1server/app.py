@@ -7,9 +7,11 @@ import base64
 import hashlib
 import hmac
 import io
+import ipaddress
 import json
 import logging
 import re
+import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -18,12 +20,13 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from PIL import Image
 from pydantic import AwareDatetime, BaseModel, Field, model_validator
 
-from . import frame_agent, notify, overlay, skycard, weathercard
-from .catalog import Catalog, NotAPhoto
+from . import frame_agent, notify, overlay, qrcard, skycard, uploads, weathercard
+from .catalog import Catalog, NotAPhoto, Status
 from .config import Config
 from .devices import BadDevice, Device, Devices, UnknownDevice
 from .features import DeviceType, why_not
@@ -31,6 +34,7 @@ from .models import Orientation
 from .notifiers import NOTIFIERS
 from .occasions import BadOccasion
 from .player import MAX_DISPLAY, MAX_TRANSITION, MIN_DISPLAY, MIN_TRANSITION, Player, UnknownAlbum
+from .render import LANDSCAPE_PICTURE, H, W
 
 log = logging.getLogger(__name__)
 
@@ -46,6 +50,7 @@ class AlbumSwitch(BaseModel):
 
 
 MAX_PICTURE_BYTES = 10 * 1024 * 1024
+QR_SECONDS = 300  # on the frame; its code works for longer (uploads.py)
 
 
 class NotificationPost(BaseModel):
@@ -137,6 +142,17 @@ class SkyPost(BaseModel):
     tag: str = Field("sky", max_length=100)
 
 
+class AlbumNew(BaseModel):
+    name: str = Field(max_length=200)
+
+
+class QrPost(BaseModel):
+    """docs/uploads.md: the QR code on a frame."""
+
+    album: str | None = Field(None, max_length=200, description="only for this one; made when it is not there")
+    seconds: float = Field(QR_SECONDS, ge=notify.MIN_SECONDS, le=notify.MAX_SECONDS)
+
+
 class LivingSwitch(BaseModel):
     on: bool
 
@@ -226,6 +242,8 @@ def create_app(
             raise HTTPException(404, "no such device") from None
 
     the_chosen = Depends(chosen)
+    sent_here, codes = uploads.Uploads(config, catalog), uploads.Codes(clock or time.time)
+    reached_at: dict[str, str] = {}  # device -> the address it reaches the server at, for the QR code
 
     def status_of(d: Device) -> Response:
         return _json(d.player.status() | {"device": devices.view(d)})
@@ -233,6 +251,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         config.cache_dir.mkdir(parents=True, exist_ok=True)
+        sent_here.clean()
         catalog.load()
         occasions.load()
         devices.load()
@@ -275,7 +294,9 @@ def create_app(
         keeps track of. notes=1: this page is on screen and can show a notification, so a waiting one may start;
         done: the id of one that people closed on it."""
         address = request.client.host if request.client else None
-        frame_show, page = devices.asking(device, scr, name, address).player, client == "page"
+        asking = devices.asking(device, scr, name, address)
+        frame_show, page = asking.player, client == "page"
+        reached_at[asking.id] = request.headers.get("host", "")
         if request.client and not page:  # where the frame is: the web UI links to its own control page
             frame_show.saw_frame(request.client.host)
         notifier = NOTIFIERS.get(frame_show.kind)
@@ -349,7 +370,7 @@ def create_app(
 
     def notify_key(authorization: str = Header("")) -> None:
         if not config.notify_key:
-            raise HTTPException(503, "notifications are off: set NOTIFY_KEY on the server")
+            raise HTTPException(503, "this is off: set NOTIFY_KEY on the server")
         scheme, _, key = authorization.partition(" ")
         if scheme.lower() != "bearer" or not hmac.compare_digest(key.strip().encode(), config.notify_key.encode()):
             raise HTTPException(401, "wrong or missing key", headers={"WWW-Authenticate": "Bearer"})
@@ -442,6 +463,177 @@ def create_app(
             if n and d.player is player:
                 poke_frame()
         return _json({"cleared": cleared})
+
+    # ---- adding photos (docs/uploads.md) ----
+
+    def may_add(authorization: str = Header(""), x_add_code: str = Header("")) -> str | None:
+        """The key, or the code from a QR code. The code can only add: not replace, see what is there, or delete.
+        Answers the one album it is for, or None: any."""
+        if not x_add_code:
+            notify_key(authorization)
+            return None
+        found = codes.get(x_add_code)
+        if found is None:
+            raise HTTPException(401, "this code is too old: scan a new one")
+        return found.album
+
+    the_only_album = Depends(may_add)
+
+    def album_of(album: str) -> str:
+        try:
+            return sent_here.album(album)
+        except uploads.NoSuchAlbum:
+            raise HTTPException(404, f"no album called {album!r}: create it first") from None
+        except uploads.BadUpload as e:
+            raise HTTPException(422, str(e)) from None
+
+    def upload_view(s: uploads.Stored) -> dict[str, Any]:
+        sf, e = s.source, catalog.get(s.source.key)
+        kind, shape = (s.info.kind, s.info.orientation) if s.info else (None, None)
+        if e and e.rendition:
+            kind, shape = e.rendition.kind, e.rendition.orientation
+        frames = []
+        if kind and shape:
+            frames = [
+                {"id": d.id, "name": d.name}
+                for d in devices.all()
+                if (d.screen or not d.builtin or d.player is player) and d.player.would_play(kind, shape, sf.album)
+            ]
+        return {
+            "id": sf.key,
+            "album": sf.album,
+            "name": sf.path.split("/", 1)[1],
+            "title": sf.title,
+            "size": sf.size,
+            "sha256": s.sha256,
+            "status": (e.status if e else Status.WAITING).value,
+            "detail": e.rejection.detail if e and e.rejection else None,
+            "kind": kind.value if kind else None,
+            "orientation": shape.value if shape else None,
+            "preview": f"/media/{e.rendition.poster or e.rendition.file}" if e and e.rendition else None,
+            "frames": frames,
+        }
+
+    async def receive(request: Request, album: str, name: str, *, replace: bool) -> Response:
+        """The body is the file itself."""
+        try:
+            name = uploads.photo_name(name)
+            album = await run_in_threadpool(album_of, album)
+            size = int(request.headers.get("content-length") or 0)
+            await run_in_threadpool(sent_here.room_for, size)
+            most, got, digest = config.limits.max_upload_bytes, 0, hashlib.sha256()
+            with sent_here.receiving(name) as path:
+                with path.open("wb") as f:
+                    async for chunk in request.stream():
+                        got += len(chunk)
+                        if got > most:
+                            raise HTTPException(413, f"too big: the limit is {most // 1024**2} MB")
+                        digest.update(chunk)
+                        await run_in_threadpool(f.write, chunk)
+                if not got:
+                    raise HTTPException(422, "the body is empty: send the file itself")
+                stored = await run_in_threadpool(sent_here.store, album, path, digest.hexdigest(), replace=replace)
+        except uploads.BadUpload as e:
+            raise HTTPException(413 if str(e).startswith("too big") else 422, str(e)) from None
+        except (uploads.NoRoom, OSError) as e:
+            log.error("cannot keep an upload: %s", e or "the disk is nearly full")
+            raise HTTPException(507, "there is no room for it on the server") from None
+        r = _json((await run_in_threadpool(upload_view, stored)) | {"unchanged": stored.unchanged})
+        r.status_code = 200 if stored.unchanged else 201
+        return r
+
+    def albums_view(only: str | None = None) -> Response:
+        owners = occasions.album_owners()
+        names = sent_here.albums() if only is None else [only]
+        return _json({"albums": [{"name": a, "occasion": owners.get(a)} for a in names], "only": only})
+
+    @app.get("/api/albums")
+    def albums_list(only: str | None = the_only_album) -> Response:
+        return albums_view(only)
+
+    @app.get("/api/ui/albums")
+    def ui_albums() -> Response:
+        return albums_view()
+
+    @app.post("/api/albums")
+    def album_create(body: AlbumNew, only: str | None = the_only_album) -> Response:
+        if only is not None:
+            raise HTTPException(403, f"this code is only for the album {only}")
+        try:
+            name, new = sent_here.create(body.name)
+        except uploads.BadUpload as e:
+            raise HTTPException(422, str(e)) from None
+        r = _json({"name": name, "new": new})
+        r.status_code = 201 if new else 200
+        return r
+
+    @app.post("/api/albums/{album}/photos")
+    async def photo_add(request: Request, album: str, name: str, only: str | None = the_only_album) -> Response:
+        if only is not None and album != only:
+            raise HTTPException(403, f"this code is only for the album {only}")
+        return await receive(request, album, name, replace=False)
+
+    @app.get("/api/albums/{album}/photos", dependencies=[Depends(notify_key)])
+    def photos_list(album: str) -> Response:
+        return _json({"photos": [upload_view(s) for s in sent_here.photos(album_of(album))]})
+
+    @app.put("/api/albums/{album}/photos/{name}", dependencies=[Depends(notify_key)])
+    async def photo_put(request: Request, album: str, name: str) -> Response:
+        return await receive(request, album, name, replace=True)
+
+    @app.delete("/api/albums/{album}/photos/{name}", dependencies=[Depends(notify_key)])
+    def photo_delete(album: str, name: str) -> Response:
+        try:
+            name = uploads.photo_name(name)
+        except uploads.BadUpload as e:
+            raise HTTPException(422, str(e)) from None
+        return _json({"deleted": sent_here.delete(album_of(album), name)})
+
+    @app.get("/add", response_class=HTMLResponse)
+    def add_page() -> Response:
+        """The page the QR code opens on a phone. Its code is behind the #, so it is in no log."""
+        return Response(
+            (static / "add.html").read_bytes(),
+            media_type="text/html; charset=utf-8",
+            headers={"Cache-Control": "no-cache", "Referrer-Policy": "no-referrer"},
+        )
+
+    @app.post("/api/ui/add-code")
+    def ui_add_code() -> Response:
+        """For the web UI's own link to that page. Another site cannot read the answer."""
+        return _json({"url": f"/add#{codes.new()}"})
+
+    @app.post("/api/ui/devices/{id_}/qr")
+    def ui_qr(request: Request, id_: str, body: QrPost | None = None) -> Response:
+        """Shows the QR code on this frame. The code itself is only on its screen, not in the answer."""
+        body = body or QrPost()
+        d = notified(id_)
+        host = _for_phones(reached_at.get(d.id, ""), request.headers.get("host", ""))
+        if host is None:
+            raise HTTPException(409, "open this page at the server's address on the network, not localhost")
+        if not d.player.has("notifications"):
+            raise HTTPException(409, "notifications are switched off for this frame")
+        try:
+            album = sent_here.create(body.album)[0] if body.album is not None else None
+        except uploads.BadUpload as e:
+            raise HTTPException(422, str(e)) from None
+        size = LANDSCAPE_PICTURE if d.player.orientation is Orientation.LANDSCAPE else (W, H)
+        picture = qrcard.card(f"http://{host}/add#{codes.new(album)}", size, album)
+        d.player.notes.clear("qr")  # an earlier code: the new one gets its full time
+        queue(d, "", seconds=body.seconds, urgent=True, tag="qr", picture=picture)
+        return _json({"seconds": body.seconds, "album": album})
+
+    @app.get("/api/ui/uploads")
+    def ui_uploads() -> Response:
+        return _json({"photos": [upload_view(s) for s in sent_here.photos()]})
+
+    @app.delete("/api/ui/uploads/{key}")
+    def ui_upload_delete(key: str) -> Response:
+        for s in sent_here.photos():
+            if s.source.key == key:
+                sent_here.delete(*s.source.path.split("/", 1))
+                return ui_uploads()
+        raise HTTPException(404, "no such photo")
 
     # ---- a page on a frame (Home Assistant; docs/web-api.md) ----
 
@@ -625,6 +817,25 @@ def create_app(
         return _json({"started": catalog.request_rescan()})
 
     return app
+
+
+def _for_phones(*hosts: str) -> str | None:
+    """The first of these addresses (from Host headers) that works on a phone; one with an IP address before a name,
+    which a phone may not be able to look up."""
+    good = []
+    for host in hosts:
+        m = re.fullmatch(r"(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)(:\d{1,5})?", host)
+        if not m:
+            continue
+        try:
+            ip = ipaddress.ip_address(m[1].strip("[]"))
+        except ValueError:
+            if m[1] != "localhost":
+                good.append((1, host))
+        else:
+            if not ip.is_loopback:
+                good.append((0, host))
+    return min(good, key=lambda g: g[0])[1] if good else None
 
 
 def _json(data: Any) -> Response:

@@ -40,6 +40,7 @@ SERVICE_PICTURE = "show_picture"
 SERVICE_WEATHER = "show_weather"
 SERVICE_UPDATE_WEATHER = "update_weather"
 SERVICE_SKY = "show_sky"
+SERVICE_QR = "show_qr_code"
 SERVICE_PAGE = "show_page"
 SERVICE_CLEAR_PAGE = "clear_page"
 MAX_PICTURE_BYTES = 10 * 1024 * 1024
@@ -98,6 +99,14 @@ SKY_SCHEMA = vol.Schema(
 CLEAR_SCHEMA = vol.Schema(
     {vol.Optional(ATTR_ENTRY): cv.string, vol.Optional(ATTR_DEVICE): cv.string, vol.Optional("tag"): cv.string}
 )
+QR_SCHEMA = vol.Schema(
+    {
+        vol.Optional(ATTR_ENTRY): cv.string,
+        vol.Optional(ATTR_DEVICE): cv.string,
+        vol.Optional("album"): vol.All(cv.string, vol.Length(min=1, max=60)),
+        vol.Optional("seconds"): vol.All(vol.Coerce(float), vol.Range(min=5, max=3600)),
+    }
+)
 PAGE_SCHEMA = vol.Schema(
     {
         vol.Optional(ATTR_ENTRY): cv.string,
@@ -152,6 +161,15 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             await server.notify(call.data["message"], device, **fields)
         except Eo1Error as e:
             raise HomeAssistantError(str(e)) from e
+
+    async def show_qr(call: ServiceCall) -> None:
+        server, device = _notified(call)
+        try:
+            await server.show_qr(device, **{k: v for k, v in call.data.items() if k in ("album", "seconds")})
+        except Eo1Error as e:
+            raise HomeAssistantError(str(e)) from e
+
+    hass.services.async_register(DOMAIN, SERVICE_QR, show_qr, schema=QR_SCHEMA)
 
     async def clear(call: ServiceCall) -> None:
         if ATTR_DEVICE in call.data:

@@ -233,3 +233,26 @@ clear_page:
       selector:
         config_entry:
           integration: eo1bian
+show_qr_code:
+  fields:
+    album:
+      example: Party
+      selector:
+        text:
+    seconds:
+      default: 300
+      selector:
+        number:
+          min: 5
+          max: 3600
+          unit_of_measurement: s
+          mode: box
+    device:
+      selector:
+        device:
+          filter:
+            integration: eo1bian
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: eo1bian
