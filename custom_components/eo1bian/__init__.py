@@ -44,10 +44,12 @@ SERVICE_PAGE = "show_page"
 SERVICE_CLEAR_PAGE = "clear_page"
 MAX_PICTURE_BYTES = 10 * 1024 * 1024
 ATTR_ENTRY = "config_entry_id"
+ATTR_DEVICE = "device"
 
 NOTIFY_SCHEMA = vol.Schema(
     {
         vol.Optional(ATTR_ENTRY): cv.string,
+        vol.Optional(ATTR_DEVICE): cv.string,
         vol.Required("message"): vol.All(cv.string, vol.Length(min=1, max=1000)),
         vol.Optional("title"): vol.All(cv.string, vol.Length(max=200)),
         vol.Optional("seconds"): vol.All(vol.Coerce(float), vol.Range(min=5, max=3600)),
@@ -58,6 +60,7 @@ NOTIFY_SCHEMA = vol.Schema(
 PICTURE_SCHEMA = vol.Schema(
     {
         vol.Optional(ATTR_ENTRY): cv.string,
+        vol.Optional(ATTR_DEVICE): cv.string,
         vol.Exclusive("entity_id", "source"): cv.entity_domain(["camera", "image"]),
         vol.Exclusive("url", "source"): vol.All(cv.url, vol.Match(r"^https?://")),
         vol.Optional("title"): vol.All(cv.string, vol.Length(max=200)),
@@ -70,6 +73,7 @@ PICTURE_SCHEMA = vol.Schema(
 WEATHER_SCHEMA = vol.Schema(
     {
         vol.Optional(ATTR_ENTRY): cv.string,
+        vol.Optional(ATTR_DEVICE): cv.string,
         vol.Required("entity_id"): cv.entity_domain("weather"),
         vol.Optional("location"): vol.All(cv.string, vol.Length(max=60)),
         vol.Optional("seconds"): vol.All(vol.Coerce(float), vol.Range(min=5, max=3600)),
@@ -83,6 +87,7 @@ UPDATE_WEATHER_SCHEMA = vol.Schema(
 SKY_SCHEMA = vol.Schema(
     {
         vol.Optional(ATTR_ENTRY): cv.string,
+        vol.Optional(ATTR_DEVICE): cv.string,
         vol.Optional("direction"): vol.In(["north", "east", "south", "west"]),
         vol.Optional("location"): vol.All(cv.string, vol.Length(max=60)),
         vol.Optional("seconds"): vol.All(vol.Coerce(float), vol.Range(min=5, max=3600)),
@@ -90,11 +95,13 @@ SKY_SCHEMA = vol.Schema(
         vol.Optional("tag"): vol.All(cv.string, vol.Length(max=100)),
     }
 )
-CLEAR_SCHEMA = vol.Schema({vol.Optional(ATTR_ENTRY): cv.string, vol.Optional("tag"): cv.string})
+CLEAR_SCHEMA = vol.Schema(
+    {vol.Optional(ATTR_ENTRY): cv.string, vol.Optional(ATTR_DEVICE): cv.string, vol.Optional("tag"): cv.string}
+)
 PAGE_SCHEMA = vol.Schema(
     {
         vol.Optional(ATTR_ENTRY): cv.string,
-        vol.Optional("device", default=LANDSCAPE): cv.string,
+        vol.Optional(ATTR_DEVICE, default=LANDSCAPE): cv.string,
         vol.Required("url"): vol.All(cv.url, vol.Match(r"^https?://"), vol.Length(max=500)),
         vol.Optional("seconds"): vol.All(vol.Coerce(float), vol.Range(min=5, max=604800)),
         vol.Optional("tag"): vol.All(cv.string, vol.Length(max=100)),
@@ -103,57 +110,83 @@ PAGE_SCHEMA = vol.Schema(
 CLEAR_PAGE_SCHEMA = vol.Schema(
     {
         vol.Optional(ATTR_ENTRY): cv.string,
-        vol.Optional("device", default=LANDSCAPE): cv.string,
+        vol.Optional(ATTR_DEVICE, default=LANDSCAPE): cv.string,
         vol.Optional("tag"): cv.string,
     }
 )
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    async def _server(call: ServiceCall) -> Server:
+    def _entry(call: ServiceCall) -> Eo1ConfigEntry:
         entries = [e for e in hass.config_entries.async_loaded_entries(DOMAIN)]
         if ATTR_ENTRY in call.data:
             entries = [e for e in entries if e.entry_id == call.data[ATTR_ENTRY]]
         if len(entries) != 1:
             raise ServiceValidationError("choose the frame: config_entry_id")
-        return entries[0].runtime_data.server
+        return entries[0]
+
+    def _frame(call: ServiceCall) -> tuple[Eo1ConfigEntry, str]:
+        """The frame an action is for: a device in Home Assistant, or its id on the server. The EO1 if not said."""
+        wanted = call.data.get(ATTR_DEVICE, EO1)
+        chosen = dr.async_get(hass).async_get(wanted)
+        if chosen is None:
+            return _entry(call), wanted
+        for entry in hass.config_entries.async_loaded_entries(DOMAIN):
+            if (device := server_id(entry, chosen.identifiers)) is not None:
+                return entry, device
+        raise ServiceValidationError(f"{chosen.name_by_user or chosen.name} is not a frame that is set up here")
+
+    def _notified(call: ServiceCall) -> tuple[Server, str]:
+        """The frame to show a notification on. Asks what the server said it can: an older one would take the
+        notification, and show it on the EO1."""
+        entry, device = _frame(call)
+        shown = entry.runtime_data.server_coordinator.data.get(device)
+        if device != EO1 and shown and (why := (shown.view.get("cannot") or {}).get("notifications")):
+            raise ServiceValidationError(f"{shown.view.get('name') or device} cannot show notifications: {why}")
+        return entry.runtime_data.server, device
 
     async def show(call: ServiceCall) -> None:
-        fields = {k: v for k, v in call.data.items() if k not in (ATTR_ENTRY, "message")}
+        server, device = _notified(call)
+        fields = {k: v for k, v in call.data.items() if k not in (ATTR_ENTRY, ATTR_DEVICE, "message")}
         try:
-            await (await _server(call)).notify(call.data["message"], **fields)
+            await server.notify(call.data["message"], device, **fields)
         except Eo1Error as e:
             raise HomeAssistantError(str(e)) from e
 
     async def clear(call: ServiceCall) -> None:
+        if ATTR_DEVICE in call.data:
+            entry, device = _frame(call)
+        else:
+            entry, device = _entry(call), None  # on every frame
         try:
-            await (await _server(call)).clear(call.data.get("tag"))
+            await entry.runtime_data.server.clear(call.data.get("tag"), device)
         except Eo1Error as e:
             raise HomeAssistantError(str(e)) from e
 
     async def picture(call: ServiceCall) -> None:
+        server, device = _notified(call)
         data = await _picture(hass, call)
-        fields = {k: v for k, v in call.data.items() if k not in (ATTR_ENTRY, "entity_id", "url", "message")}
+        other = (ATTR_ENTRY, ATTR_DEVICE, "entity_id", "url", "message")
+        fields = {k: v for k, v in call.data.items() if k not in other}
         try:
-            await (await _server(call)).notify(
-                call.data.get("message", ""), picture=base64.b64encode(data).decode(), **fields
-            )
+            await server.notify(call.data.get("message", ""), device, picture=base64.b64encode(data).decode(), **fields)
         except Eo1Error as e:
             raise HomeAssistantError(str(e)) from e
 
     hass.services.async_register(DOMAIN, SERVICE_NOTIFY, show, schema=NOTIFY_SCHEMA)
 
     async def weather(call: ServiceCall) -> None:
+        server, device = _notified(call)
         payload = await _weather(hass, call)
         try:
-            await (await _server(call)).weather(payload)
+            await server.weather(payload, device)
         except Eo1Error as e:
             raise HomeAssistantError(str(e)) from e
 
     async def update_weather(call: ServiceCall) -> None:
         payload = await _weather(hass, call)
         try:
-            await (await _server(call)).update_weather(payload)
+            await _entry(call).runtime_data.server.update_weather(payload)
         except Eo1Error as e:
             raise HomeAssistantError(str(e)) from e
 
@@ -162,45 +195,40 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     hass.services.async_register(DOMAIN, SERVICE_WEATHER, weather, schema=WEATHER_SCHEMA)
 
     async def sky(call: ServiceCall) -> None:
+        server, device = _notified(call)
         payload = {
             "location": hass.config.location_name or "",
-            **{k: v for k, v in call.data.items() if k != ATTR_ENTRY},
+            **{k: v for k, v in call.data.items() if k not in (ATTR_ENTRY, ATTR_DEVICE)},
             # where the home is goes to the server on the LAN, and no further: the sky is computed there
             "latitude": hass.config.latitude,
             "longitude": hass.config.longitude,
             "now": dt_util.now().isoformat(),
         }
         try:
-            await (await _server(call)).sky(payload)
+            await server.sky(payload, device)
         except Eo1Error as e:
             raise HomeAssistantError(str(e)) from e
 
     hass.services.async_register(DOMAIN, SERVICE_SKY, sky, schema=SKY_SCHEMA)
     hass.services.async_register(DOMAIN, SERVICE_CLEAR, clear, schema=CLEAR_SCHEMA)
 
-    async def _page_frame(call: ServiceCall) -> tuple[Server, str]:
-        """The frame a page is for: a device in Home Assistant, or its id on the server."""
-        chosen = dr.async_get(hass).async_get(call.data["device"])
-        if chosen is None:
-            return await _server(call), call.data["device"]
-        for entry in hass.config_entries.async_loaded_entries(DOMAIN):
-            if (device := server_id(entry, chosen.identifiers)) is not None:
-                if device == EO1:
-                    raise ServiceValidationError("the EO1 cannot show a page: choose another frame")
-                return entry.runtime_data.server, device
-        raise ServiceValidationError(f"{chosen.name_by_user or chosen.name} is not a frame that is set up here")
+    def _page_frame(call: ServiceCall) -> tuple[Server, str]:
+        entry, device = _frame(call)
+        if device == EO1:
+            raise ServiceValidationError("the EO1 cannot show a page: choose another frame")
+        return entry.runtime_data.server, device
 
     async def show_page(call: ServiceCall) -> None:
         try:
-            server, device = await _page_frame(call)
-            fields = {k: v for k, v in call.data.items() if k not in (ATTR_ENTRY, "device")}
+            server, device = _page_frame(call)
+            fields = {k: v for k, v in call.data.items() if k not in (ATTR_ENTRY, ATTR_DEVICE)}
             await server.show_page(device, **fields)
         except Eo1Error as e:
             raise HomeAssistantError(str(e)) from e
 
     async def clear_page(call: ServiceCall) -> None:
         try:
-            server, device = await _page_frame(call)
+            server, device = _page_frame(call)
             await server.clear_page(device, call.data.get("tag"))
         except Eo1Error as e:
             raise HomeAssistantError(str(e)) from e

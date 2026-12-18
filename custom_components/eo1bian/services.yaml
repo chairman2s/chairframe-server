@@ -26,6 +26,11 @@ show_notification:
       example: door
       selector:
         text:
+    device:
+      selector:
+        device:
+          filter:
+            integration: eo1bian
     config_entry_id:
       selector:
         config_entry:
@@ -68,6 +73,11 @@ show_picture:
       example: doorbell
       selector:
         text:
+    device:
+      selector:
+        device:
+          filter:
+            integration: eo1bian
     config_entry_id:
       selector:
         config_entry:
@@ -100,6 +110,11 @@ show_weather:
       default: weather
       selector:
         text:
+    device:
+      selector:
+        device:
+          filter:
+            integration: eo1bian
     config_entry_id:
       selector:
         config_entry:
@@ -148,6 +163,11 @@ show_sky:
       default: sky
       selector:
         text:
+    device:
+      selector:
+        device:
+          filter:
+            integration: eo1bian
     config_entry_id:
       selector:
         config_entry:
@@ -158,6 +178,11 @@ clear_notification:
       example: door
       selector:
         text:
+    device:
+      selector:
+        device:
+          filter:
+            integration: eo1bian
     config_entry_id:
       selector:
         config_entry:

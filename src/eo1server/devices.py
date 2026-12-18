@@ -187,6 +187,10 @@ class Devices:
             except KeyError:
                 raise UnknownDevice(id_) from None
 
+    def all(self) -> list[Device]:
+        with self._lock:
+            return list(self._all.values())
+
     def by_shape(self, orientation: Orientation) -> Device:
         return self.get(LANDSCAPE if orientation is Orientation.LANDSCAPE else EO1)
 

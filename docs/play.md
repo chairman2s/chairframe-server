@@ -59,6 +59,14 @@ off at first: switch them on under **Devices** in the web UI.
   ([`home-assistant.md`](home-assistant.md)); after two hours without news it goes away.
 - The EO1 is not affected: only the player page draws this.
 
+## Notifications
+
+The page shows the ones for its device ([`notifications.md`](notifications.md)): a dark band at the bottom with the text, and
+the clock and weather away meanwhile. A tap closes it. A picture takes the art's place.
+
+In `GET /api/frame/state`, the page sends `notes=1` while it can be seen, so a waiting one may start, and `done=<id>` for one
+that people closed. The answer has `"notification": {"id", "title", "message", "left_ms"}` while one shows.
+
 ## Renditions
 
 - **Pictures:** JPEG that fits 1920×1200, upright, never cropped.
@@ -66,6 +74,6 @@ off at first: switch them on under **Devices** in the web UI.
 
 ## Not for landscape yet
 
-- Notifications, and the weather and sky pictures: they are drawn 1080×1920 and go to the portrait show.
+- The weather and sky pictures are drawn 1080×1920: a landscape frame shows them in the middle, with blurred sides.
 - The scenes for special days, which are portrait. An album attached to a day does play on it.
 - Living photos.

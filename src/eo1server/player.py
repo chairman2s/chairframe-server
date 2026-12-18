@@ -16,12 +16,13 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from . import __version__, notecard, offline
+from . import __version__, offline
 from .catalog import Catalog, Entry, Status, can_live
 from .config import Config
 from .cycle import Cycle, Now
 from .features import FEATURES, DeviceType, why_not
 from .models import Kind, Orientation, Rendition, SourceFile
+from .notifiers import NOTIFIERS, Notifier
 from .notify import Note, Notes
 from .occasions import Occasions
 
@@ -171,6 +172,9 @@ class Player:
                 self.kind, self.orientation = kind, orientation
                 self._albums_version += 1  # something else can play now
                 self._synced = None
+                if not self.has("notifications"):
+                    self.notes.clear()
+                    self._note_step(start=False)
 
     def has(self, feature: str) -> bool:
         """Switched on, and this device can do it."""
@@ -310,24 +314,32 @@ class Player:
         with self._lock:
             self._note_step(start=False)
 
-    def _note_card(self, note: Note) -> str:
-        """The notification's picture over the art now held on screen: its URL. Made once per text."""
+    def _with_note(self, state: dict[str, Any], note: Note) -> dict[str, Any]:
+        """The state while a notification shows, as this type of device shows it. Call with the lock held."""
+        notifier = NOTIFIERS[self.kind]
+        left = max(0, int(((note.ends_at or 0) - self._clock()) * 1000))
         rel = f"note/{note.look}.jpg"
-        path = self.config.cache_dir / rel
-        if not path.is_file():
-            cur = self._now()
-            art = None
-            if cur and (r := cur[1].shown):
-                art = self.config.cache_dir / (r.poster if r.kind is Kind.VIDEO and r.poster else r.file)
-            data = notecard.card(art, note.title, note.message, note.picture)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            for old in path.parent.glob("*.jpg"):  # earlier cards: the frame has long fetched them
-                if self._clock() - old.stat().st_mtime > 600:
-                    old.unlink(missing_ok=True)
-            tmp = path.with_suffix(".tmp")
-            tmp.write_bytes(data)
-            os.replace(tmp, path)
-        return media_url(rel)
+        new = notifier.state(state, note, left, media_url(rel))
+        if (new["item"] or {}).get("url") == media_url(rel):
+            self._make_note_picture(notifier, note, self.config.cache_dir / rel)
+        return new
+
+    def _make_note_picture(self, notifier: Notifier, note: Note, path: Path) -> None:
+        """Once per text and picture."""
+        if path.is_file():
+            return
+        cur = self._now()
+        art = None
+        if cur and (r := cur[1].shown):
+            art = self.config.cache_dir / (r.poster if r.kind is Kind.VIDEO and r.poster else r.file)
+        data = notifier.picture(note, art, self.orientation)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for old in path.parent.glob("*.jpg"):  # earlier ones: the frame has long fetched them
+            if self._clock() - old.stat().st_mtime > 600:
+                old.unlink(missing_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
 
     # ---- settings ----
 
@@ -401,12 +413,14 @@ class Player:
     def frame_last_seen(self) -> tuple[str, float] | None:
         return self._frame
 
-    def frame_state(self, *, watching: bool = False) -> dict[str, Any]:
-        """GET /api/frame/state. watching: a player page that only follows along, so it starts no notification."""
+    def frame_state(self, *, watching: bool = False, done: str | None = None) -> dict[str, Any]:
+        """GET /api/frame/state. watching: whoever asks cannot show a notification now (a page that only follows the
+        EO1, or is behind the dashboard), so none starts. done: the notification people closed on the frame."""
         with self._lock:
+            note = self._note_step(start=False)
+            if done and note is not None and note.look == done:
+                self._dismiss_note()
             note = self._note_step(start=not watching)  # the frame asks: its screen is on
-            if note is not None:
-                return self._note_state(note)
             cur = self._now()
             nxt = self._entry(self.cycle.peek_next() or "") if cur else None
             state: dict[str, Any] = {
@@ -419,23 +433,10 @@ class Player:
                 state["remaining_ms"] = int(cur[0].remaining * 1000)
             if nxt is not None and nxt.status is Status.READY and cur and nxt.key != cur[1].key:
                 state["next"] = self._item(nxt)
-            return state
+            return state if note is None else self._with_note(state, note)
 
     def _item(self, e: Entry) -> dict[str, Any]:
         return _frame_item(e, still=self._still(e))
-
-    def _note_state(self, note: Note) -> dict[str, Any]:
-        cur = self._now()
-        state: dict[str, Any] = {
-            "item": {"id": f"note-{note.look}", "type": "image", "url": self._note_card(note)},
-            "transition": min(self.transition, 1.0),  # a message comes in quickly
-            "poll_ms": self.config.poll_ms,
-            "remaining_ms": max(0, int(((note.ends_at or 0) - self._clock()) * 1000)),
-            "blank": False,
-        }
-        if cur:
-            state["next"] = self._item(cur[1])  # the art comes back after it: fetched ahead
-        return state
 
     def playlist(self) -> dict[str, Any]:
         """GET /api/frame/playlist: the offline copy (pictures only, within the budget; see ADR 0001)."""

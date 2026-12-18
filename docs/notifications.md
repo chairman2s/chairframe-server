@@ -4,6 +4,18 @@ Home Assistant (or anything with the key) posts a **notification**. The frame sh
 screen: a dark band over the bottom third with the title and the message. When its time is up, the art comes
 back with the display time it had left; the cycle does not move.
 
+There is one API for all frames: `?device=<id>` says which one it is for, and each type of device shows it its own way or
+says why it cannot.
+
+| Type | How |
+|---|---|
+| EO1 | The server draws the text into a still of the art, 1080×1920 |
+| LCD frame | The player page ([`play.md`](play.md)) draws the text; the art behind it plays on. A tap closes it |
+| E-ink frame | Not supported: it changes too slowly |
+
+In the code, a type has either a `Notifier` in `notifiers.py` or a reason in `features.py`, never both or neither.
+`GET /api/ui/devices` tells them apart: `cannot.notifications` is the reason.
+
 ## Turning them on
 
 Set `NOTIFY_KEY` on the server to a long random string (for example `openssl rand -hex 24`). Without it, the
@@ -25,7 +37,8 @@ ssh eo1@192.168.1.41 'sudo sed -n "s/^token=//p" /etc/eo1/eo1.conf'
 ## How it behaves
 
 - **Waiting while the screen sleeps.** A sleeping frame does not poll, so a notification waits and starts when
-  the screen comes on, with its full time.
+  the screen comes on, with its full time. On an LCD frame it also waits while the dashboard or a page from Home Assistant
+  covers the pictures.
 - **Queue.** One shows at a time; up to 5 more wait. A sixth is refused (429). Urgent ones go ahead of the
   others in the queue.
 - **Replacing.** A post with the `tag` of one that is waiting or showing replaces it in place. A showing one
@@ -33,18 +46,20 @@ ssh eo1@192.168.1.41 'sudo sed -n "s/^token=//p" /etc/eo1/eo1.conf'
 - **Clearing.** `DELETE` by tag, or all at once. On the frame, next or previous dismisses the one showing (and
   leaves the art where it was).
 - **Not kept.** A server restart forgets them.
-- **Urgent ones wake a dark screen** (needs `FRAME_TOKEN` and `FRAME_ADDRESS`, and the agent patch from
+- **Urgent ones wake a dark screen**, on the EO1 only (needs `FRAME_TOKEN` and `FRAME_ADDRESS`, and the agent patch from
   `frame/build.py`). The server asks the frame's agent to light the screen for as long as the notification (and
   any ahead of it) needs. Then the frame goes dark again if it still should be: switched off by hand, or inside
   a sleep window. A window that ended meanwhile leaves it on, and a hand on the screen in between wins. It is
   not an "off by hand", so the next scheduled morning comes as usual.
 - **Pictures.** A notification can carry a picture (a doorbell snapshot): it is shown instead of the art,
-  fitted like the art (a landscape picture gets a blurred fill above and below), with the band only when there
+  fitted like the art (one of another shape than the frame gets a blurred fill at the sides), with the band only when there
   is a title or a message.
 
 ## API
 
-Every call needs `Authorization: Bearer <NOTIFY_KEY>`.
+Every call needs `Authorization: Bearer <NOTIFY_KEY>`, and takes `?device=<id>` (the ids are in `GET /api/ui/devices`).
+Without it, a post is for the EO1, and a `DELETE` clears on every frame. 404: no such device; 409: its type cannot show
+notifications (`detail` says why).
 
 ### `POST /api/notify`
 
@@ -61,7 +76,8 @@ Every call needs `Authorization: Bearer <NOTIFY_KEY>`.
 | `tag` | made up | Up to 100 characters, to replace or clear it later. |
 | `picture` | none | A JPEG or PNG, base64, up to 10 MB: shown instead of the art. |
 
-Answers `{"tag": "door", "place": 1}`: `place` 0 means it replaced the one showing; 1 is next in line.
+Answers `{"tag": "door", "place": 1}`: `place` 0 means it replaced the one showing; 1 is next in line; `null`: switched off
+for that frame in the web UI.
 
 ### `DELETE /api/notify/{tag}` and `DELETE /api/notify`
 

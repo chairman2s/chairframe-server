@@ -85,10 +85,9 @@ but has no effect. With `notifications` off, what is waiting goes away and `POST
   "devices": [
     {"id": "landscape", "name": "Living room", "type": "lcd", "orientation": "landscape", "new": false, "builtin": true,
      "screen": "1280x800", "address": "192.168.1.206", "seen_at": 1797530000.0, "play": "/play?device=landscape",
-     "features": {"videos": true, "living": false, "special_days": true, "notifications": false, "clock": true,
+     "features": {"videos": true, "living": false, "special_days": true, "notifications": true, "clock": true,
                   "weather": true, "night": true, "dashboard": true},
-     "cannot": {"living": "Living photos are made from portrait pictures only.",
-                "notifications": "Only on the EO1 for now."}}
+     "cannot": {"living": "Living photos are made from portrait pictures only."}}
   ],
   "types": [{"id": "eo1", "title": "EO1"}, {"id": "lcd", "title": "LCD frame"}, {"id": "eink", "title": "E-ink frame"}],
   "server_time": 1797530010.0

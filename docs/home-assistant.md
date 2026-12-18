@@ -42,19 +42,24 @@ Those of the EO1:
 | `number.eo1_frame_display_time` | server | Minutes per item |
 | `notify.eo1_frame_notification` | server | `notify.send_message`: title and message, 60 s |
 
-The other frames have the ones from the server, except the notification, with their own name in the entity id:
+The other frames have the ones from the server, with their own name in the entity id:
 `sensor.<frame>_now_showing`, `image.<frame>_now_showing`, `button.<frame>_next` and `..._previous`,
 `switch.<frame>_album_<name>` and `number.<frame>_display_time`. Frames that can draw over the art also have:
 
 | Entity | |
 |---|---|
 | `switch.<frame>_clock_and_date` | The clock and the date in the corner |
+| `notify.<frame>_notification` | As for the EO1 |
 | `switch.<frame>_weather` | The weather in the corner: what `eo1bian.update_weather` sent last |
 
 The server is polled every 10 s, the frame every 30 s. A frame that is away shows its entities as unavailable;
 the server's keep working.
 
 ## Actions
+
+The actions that show something for a while (`show_notification`, `show_picture`, `show_weather`, `show_sky`) take the frame
+in `device`: pick it in the action editor, or give its id on the server. Left out, it is the EO1. E-ink frames cannot show
+them.
 
 `eo1bian.show_notification`: `message`, and optionally `title`, `seconds` (5 to 3600), `urgent`, `tag`. See
 [notifications.md](notifications.md) for how they behave.
@@ -131,7 +136,7 @@ screen.
         {{ page if trigger.to_state.state == 'printing' else dict(page, seconds=600) }}
 ```
 
-`eo1bian.clear_notification`: `tag`, or nothing for all.
+`eo1bian.clear_notification`: `tag`, or nothing for all; on one frame (`device`), or on every one.
 
 ```yaml
 # The washing machine is done: on the frame for two minutes; gone when the door opens

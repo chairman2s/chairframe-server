@@ -4,6 +4,9 @@ holds the title and the message.
     card(art: Path | None, title: str, message: str, picture: bytes | None = None) -> bytes
         a 1080×1920 JPEG, upright. With a picture (a doorbell snapshot) that is shown instead of the art, fitted
         the same way; the band is drawn only when there is a title or a message.
+
+    fitted(picture: bytes, size: tuple[int, int]) -> bytes
+        Only the picture, as a JPEG of that size: for the player page, which draws the text itself.
 """
 
 from __future__ import annotations
@@ -44,10 +47,11 @@ def _font(size: int, bold: bool) -> ImageFont.FreeTypeFont | ImageFont.ImageFont
     return ImageFont.load_default(size)
 
 
-def _background(art: Path | bytes | None) -> Image.Image:
+def _background(art: Path | bytes | None, size: tuple[int, int] = (W, H)) -> Image.Image:
     """The art (or a notification's picture) as the frame shows it: fitted, with its edges filled by a blurred,
     darker copy of itself."""
-    canvas = Image.new("RGB", (W, H), (0, 0, 0))
+    w, h = size
+    canvas = Image.new("RGB", size, (0, 0, 0))
     if art is None:
         return canvas
     try:
@@ -55,15 +59,15 @@ def _background(art: Path | bytes | None) -> Image.Image:
             im = ImageOps.exif_transpose(im).convert("RGB")
     except (OSError, ValueError, Image.DecompressionBombError):
         return canvas
-    scale = max(W / im.width, H / im.height)
+    scale = max(w / im.width, h / im.height)
     fill = im.resize((max(1, round(im.width * scale)), max(1, round(im.height * scale))), Image.Resampling.BILINEAR)
     fill = fill.crop(
-        ((fill.width - W) // 2, (fill.height - H) // 2, (fill.width - W) // 2 + W, (fill.height - H) // 2 + H)
+        ((fill.width - w) // 2, (fill.height - h) // 2, (fill.width - w) // 2 + w, (fill.height - h) // 2 + h)
     )
     canvas = Image.blend(fill.filter(ImageFilter.GaussianBlur(40)), canvas, 0.45)
-    fit = min(W / im.width, H / im.height)
+    fit = min(w / im.width, h / im.height)
     pic = im.resize((max(1, round(im.width * fit)), max(1, round(im.height * fit))), Image.Resampling.LANCZOS)
-    canvas.paste(pic, ((W - pic.width) // 2, (H - pic.height) // 2))
+    canvas.paste(pic, ((w - pic.width) // 2, (h - pic.height) // 2))
     return canvas
 
 
@@ -101,9 +105,7 @@ def _wrap(draw: ImageDraw.ImageDraw, text: str, font, width: int, max_lines: int
 def card(art: Path | None, title: str, message: str, picture: bytes | None = None) -> bytes:
     im = _background(picture if picture is not None else art)
     if not (title.strip() or message.strip()):
-        out = io.BytesIO()
-        im.save(out, "JPEG", quality=90, subsampling=0)
-        return out.getvalue()
+        return _jpeg(im)
     band = Image.new("L", (W, BAND), 0)
     shade = ImageDraw.Draw(band)
     fade = 90  # the band's top edge fades in, so it sits on the art instead of cutting it
@@ -127,7 +129,14 @@ def card(art: Path | None, title: str, message: str, picture: bytes | None = Non
     for line in m_lines:
         draw.text((MARGIN, y), line, font=mf, fill=(222, 226, 230))
         y += round(MESSAGE_PX * LINE)
+    return _jpeg(im)
 
+
+def fitted(picture: bytes, size: tuple[int, int]) -> bytes:
+    return _jpeg(_background(picture, size))
+
+
+def _jpeg(im: Image.Image) -> bytes:
     out = io.BytesIO()
     im.save(out, "JPEG", quality=90, subsampling=0)
     return out.getvalue()

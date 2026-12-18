@@ -25,10 +25,22 @@ html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor
 #weather img { width: 8vmin; height: 8vmin; vertical-align: middle; margin-right: 1.4vmin;
   -webkit-filter: drop-shadow(0 0 .5vmin rgba(0,0,0,.6)); filter: drop-shadow(0 0 .5vmin rgba(0,0,0,.6)); }
 #weather span { vertical-align: middle; }
+/* a notification: a dark band over the bottom, as on the EO1 */
+#note { position: absolute; left: 0; right: 0; bottom: 0; z-index: 2; box-sizing: border-box; padding: 12vmin 6vmin 6vmin;
+  color: #fff; line-height: 1.25; font-family: Roboto, "Helvetica Neue", Arial, sans-serif; word-wrap: break-word;
+  opacity: 0; visibility: hidden; -webkit-transition: opacity .6s, visibility .6s; transition: opacity .6s, visibility .6s;
+  background: -webkit-linear-gradient(top, rgba(8,10,12,0), rgba(8,10,12,.82) 10vmin);
+  background: linear-gradient(to bottom, rgba(8,10,12,0), rgba(8,10,12,.82) 10vmin); }
+#note.on { opacity: 1; visibility: visible; }
+#noteTitle { font-size: 7vmin; font-weight: bold; max-height: 2.5em; overflow: hidden;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+#noteText { font-size: 5.2vmin; color: #dee2e6; white-space: pre-line; max-height: 7.5em; overflow: hidden;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 6; }
 </style>
 </head>
 <body>
 <div id="overlay"><div id="time"></div><div id="date"></div><div id="weather"><img alt=""><span></span></div></div>
+<div id="note"><div id="noteTitle"></div><div id="noteText"></div></div>
 <script>
 (function () {
   "use strict";
@@ -157,9 +169,36 @@ html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor
     drawOverlay();
   }
 
+  // ---- a notification over the art; a tap closes it ----
+
+  var note = null, noteTimer = 0; // {id, title, message}
+  var done = "";                  // the one closed here, until the server knows
+
+  function setNote(n) {
+    clearTimeout(noteTimer);
+    note = n && n.id !== done ? n : null;
+    if (!n || n.id !== done) done = ""; // the server has it
+    var text = !!note && !!(note.title || note.message);
+    if (text) {
+      byId("noteTitle").textContent = note.title;
+      byId("noteText").textContent = note.message;
+    }
+    byId("note").className = text ? "on" : "";
+    if (note) noteTimer = setTimeout(function () { setNote(null); }, n.left_ms); // also if the server is away
+  }
+
   document.addEventListener("click", function () {
     var t = new Date().getTime();
-    if (!over || t - lastTap < 400) return; // a double tap counts once
+    if (t - lastTap < 400) return; // a double tap counts once
+    if (note) {
+      lastTap = t;
+      done = note.id;
+      note = null;
+      byId("note").className = "";
+      again(0);
+      return;
+    }
+    if (!over) return;
     lastTap = t;
     setHidden(!hidden);
     drawOverlay();
@@ -169,7 +208,9 @@ html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor
 
   function poll() {
     var r = new XMLHttpRequest();
-    r.open("GET", "/api/frame/state?client=page&scr=" + screenSize() + me);
+    // behind the dashboard or with the screen off it is hidden: a notification waits until people can see it
+    r.open("GET", "/api/frame/state?client=page&scr=" + screenSize() + me + (document.hidden ? "" : "&notes=1") +
+      (done ? "&done=" + done : ""));
     r.timeout = 8000;
     r.onload = function () {
       var s;
@@ -182,6 +223,7 @@ html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor
       if (typeof s.turned === "boolean") turned = s.turned;
       show(s.blank ? null : s.item, s.transition || 0);
       setOverlay(s.overlay);
+      setNote(s.notification || null);
       if (s.next && s.next.type === "image" && (!ahead || ahead.getAttribute("src") !== s.next.url)) {
         ahead = new Image();
         ahead.src = s.next.url;
@@ -194,6 +236,7 @@ html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor
     r.send();
   }
 
+  document.addEventListener("visibilitychange", function () { if (!document.hidden) again(0); });
   window.addEventListener("resize", function () { again(300); }); // turned: the other show
   poll();
 })();

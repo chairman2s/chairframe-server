@@ -81,22 +81,25 @@ class Server:
     async def set_settings(self, settings: dict[str, Any], device: str = EO1) -> None:
         await self._call("PUT", "/api/ui/settings" + _of(device), settings)
 
-    async def notify(self, message: str, **fields: Any) -> dict[str, Any]:
+    async def notify(self, message: str, device: str = EO1, **fields: Any) -> dict[str, Any]:
         body = {"message": message, **{k: v for k, v in fields.items() if v is not None}}
-        return await self._call("POST", "/api/notify", body, auth=True)
+        return await self._call("POST", "/api/notify" + _of(device), body, auth=True)
 
-    async def weather(self, payload: dict[str, Any]) -> dict[str, Any]:
-        return await self._call("POST", "/api/weather", payload, auth=True)
+    async def weather(self, payload: dict[str, Any], device: str = EO1) -> dict[str, Any]:
+        return await self._call("POST", "/api/weather" + _of(device), payload, auth=True)
 
     async def update_weather(self, payload: dict[str, Any]) -> None:
         """For the clock and weather on the player page; nothing shows on the EO1."""
         await self._call("PUT", "/api/weather", payload, auth=True)
 
-    async def sky(self, payload: dict[str, Any]) -> dict[str, Any]:
-        return await self._call("POST", "/api/sky", payload, auth=True)
+    async def sky(self, payload: dict[str, Any], device: str = EO1) -> dict[str, Any]:
+        return await self._call("POST", "/api/sky" + _of(device), payload, auth=True)
 
-    async def clear(self, tag: str | None = None) -> None:
-        await self._call("DELETE", "/api/notify" + (f"/{quote(tag, safe='')}" if tag else ""), auth=True)
+    async def clear(self, tag: str | None = None, device: str | None = None) -> None:
+        """Without a device: on every frame."""
+        path = "/api/notify" + (f"/{quote(tag, safe='')}" if tag else "")
+        query = f"?device={quote(device, safe='')}" if device else ""
+        await self._call("DELETE", path + query, auth=True)
 
     async def show_page(self, device: str, url: str, **fields: Any) -> None:
         """A web page on an Android frame instead of its pictures."""

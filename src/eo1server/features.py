@@ -27,11 +27,11 @@ _CANNOT: dict[DeviceType, dict[str, str]] = {
         "night": "The EO1 has its own night hours, on its frame page.",
         "dashboard": "Needs the ChairFrame app, which is for Android.",
     },
-    DeviceType.LCD: {"notifications": "Only on the EO1 for now."},
+    DeviceType.LCD: {},
     DeviceType.EINK: {
         "videos": _STILLS,
         "living": _STILLS,
-        "notifications": "Only on the EO1 for now.",
+        "notifications": _CHANGES_RARELY,
         "clock": _CHANGES_RARELY,
         "weather": _CHANGES_RARELY,
         "night": "It uses no light.",
@@ -40,8 +40,13 @@ _CANNOT: dict[DeviceType, dict[str, str]] = {
 }
 
 
+def unsupported(kind: DeviceType, feature: str) -> str | None:
+    """Why no device of this type can do it; None when some can."""
+    return _CANNOT[kind].get(feature)
+
+
 def why_not(kind: DeviceType, orientation: Orientation, feature: str) -> str | None:
     """Why this type of device cannot do it; None when it can."""
-    if feature == "living" and orientation is Orientation.LANDSCAPE and "living" not in _CANNOT[kind]:
+    if feature == "living" and orientation is Orientation.LANDSCAPE and unsupported(kind, feature) is None:
         return "Living photos are made from portrait pictures only."
-    return _CANNOT[kind].get(feature)
+    return unsupported(kind, feature)

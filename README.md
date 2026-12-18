@@ -71,7 +71,7 @@ uv run ruff check . && uv run ruff format --check .
 ## Home Assistant
 
 The integration in `custom_components/eo1bian/` (install through HACS) shows each frame as a device of its own:
-what is showing, next/previous, album switches and display time, with screen and notifications for the EO1, and clock,
+what is showing, next/previous, album switches and display time, with notifications, the screen for the EO1, and clock,
 weather and pages for the others. See
 [`docs/home-assistant.md`](docs/home-assistant.md).
 
@@ -85,7 +85,7 @@ weather and pages for the others. See
 | `catalog.py` | Every source file's status; the background scan and rendition work |
 | `cycle.py` | The cycle: what is on screen now, next and previous |
 | `offline.py` | Chooses the offline copy |
-| `notify.py`, `notecard.py` | The notification queue; the picture of one over the art |
+| `notify.py`, `notifiers.py`, `notecard.py` | The notification queue; how each type of device shows one; the picture of one over the art |
 | `frame_agent.py` | Asks the frame's own agent to do something (look again now) |
 | `overlay.py` | The weather for the player page's corner, beside its clock |
 | `player.py` | Album switches, settings, and the JSON for the frame and the web UI |
