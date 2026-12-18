@@ -26,6 +26,7 @@ the Android app's id. An installed ZimaOS app needs one change: its image is now
   from eo1bian's code. **Start here.**
 - [`docs/design.md`](docs/design.md): the v1 decisions: library and albums, portrait rule, renditions,
   playback, offline copy, web UI, deployment and switching the frame over.
+- [`docs/agent-guide.md`](docs/agent-guide.md): for a coding agent that builds a program for ChairFrame, or adds to it.
 - [`GLOSSARY.md`](GLOSSARY.md): the project's terms (album, rendition, cycle, display time…).
 - [`android/`](android/README.md): the app for Android photo frames: the player page full screen, and the screen off at
   night.
