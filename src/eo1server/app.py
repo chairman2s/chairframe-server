@@ -26,8 +26,9 @@ from . import frame_agent, notify, overlay, skycard, weathercard
 from .catalog import Catalog, NotAPhoto
 from .config import Config
 from .devices import BadDevice, Device, Devices, UnknownDevice
-from .features import DeviceType
+from .features import DeviceType, why_not
 from .models import Orientation
+from .notifiers import NOTIFIERS
 from .occasions import BadOccasion
 from .player import MAX_DISPLAY, MAX_TRANSITION, MIN_DISPLAY, MIN_TRANSITION, Player, UnknownAlbum
 
@@ -261,18 +262,27 @@ def create_app(
 
     @app.get("/api/frame/state")
     def frame_state(
-        request: Request, scr: str | None = None, client: str = "", device: str | None = None, name: str = ""
+        request: Request,
+        scr: str | None = None,
+        client: str = "",
+        device: str | None = None,
+        name: str = "",
+        notes: bool = False,
+        done: str | None = None,
     ) -> Response:
         """`device` says which frame asks; without it, the shape of its screen (`scr`) picks one. client=page is the
         player page (/play): it must not pass for the EO1, whose address, notifications and control page its show
-        keeps track of."""
+        keeps track of. notes=1: this page is on screen and can show a notification, so a waiting one may start;
+        done: the id of one that people closed on it."""
         address = request.client.host if request.client else None
         frame_show, page = devices.asking(device, scr, name, address).player, client == "page"
         if request.client and not page:  # where the frame is: the web UI links to its own control page
             frame_show.saw_frame(request.client.host)
-        state = frame_show.frame_state(watching=page)
-        # Only for the page: the EO1's player draws no overlay. Left out while a notification shows, which fills the
-        # screen with its own text; null when it is switched off.
+        notifier = NOTIFIERS.get(frame_show.kind)
+        shows_notes = notes and notifier is not None and notifier.by_page
+        state = frame_show.frame_state(watching=page and not shows_notes, done=done if shows_notes else None)
+        # Only for the page: the EO1's player draws no overlay. Left out while a notification shows, whose text goes
+        # in the same place; null when it is switched off.
         if page:
             state["page"] = play_version
             state["turned"] = frame_show.orientation is Orientation.PORTRAIT  # how its videos are stored
@@ -344,6 +354,15 @@ def create_app(
         if scheme.lower() != "bearer" or not hmac.compare_digest(key.strip().encode(), config.notify_key.encode()):
             raise HTTPException(401, "wrong or missing key", headers={"WWW-Authenticate": "Bearer"})
 
+    def notified(device: str | None = None) -> Device:
+        """The device a notification is for: the EO1 when it is not said."""
+        d = chosen(device)
+        if why := why_not(d.player.kind, d.player.orientation, "notifications"):
+            raise HTTPException(409, why)
+        return d
+
+    the_notified = Depends(notified)
+
     def poke_frame() -> None:
         """Tells the frame to ask again now, rather than at its next poll. Needs its access code, which goes only
         to the address set for the frame, and only while the frame polls from there (so it is awake)."""
@@ -358,8 +377,9 @@ def create_app(
             frame_agent.send_later(config.frame_address, config.frame_token, "wake", seconds=str(round(seconds)))
 
     @app.post("/api/notify", dependencies=[Depends(notify_key)])
-    def notify_post(body: NotificationPost) -> Response:
+    def notify_post(body: NotificationPost, d: Device = the_notified) -> Response:
         return queue(
+            d,
             body.message,
             title=body.title,
             seconds=body.seconds,
@@ -369,11 +389,11 @@ def create_app(
         )
 
     @app.post("/api/weather", dependencies=[Depends(notify_key)])
-    def weather_post(body: WeatherPost) -> Response:
+    def weather_post(body: WeatherPost, d: Device = the_notified) -> Response:
         """The weather picture (weathercard.py) from Home Assistant's numbers, shown like a notification."""
         latest_weather.set(body.weather())
         picture = weathercard.card(body.weather())
-        return queue("", seconds=body.seconds, urgent=body.urgent, tag=body.tag, picture=picture)
+        return queue(d, "", seconds=body.seconds, urgent=body.urgent, tag=body.tag, picture=picture)
 
     @app.put("/api/weather", dependencies=[Depends(notify_key)])
     def weather_put(body: WeatherPost) -> Response:
@@ -382,38 +402,45 @@ def create_app(
         return _json({"ok": True})
 
     @app.post("/api/sky", dependencies=[Depends(notify_key)])
-    def sky_post(body: SkyPost) -> Response:
+    def sky_post(body: SkyPost, d: Device = the_notified) -> Response:
         """The sky right now (skycard.py), shown like a notification."""
         view = skycard.View(body.latitude, body.longitude, body.now, body.direction, body.location)
-        return queue("", seconds=body.seconds, urgent=body.urgent, tag=body.tag, picture=skycard.card(view))
+        return queue(d, "", seconds=body.seconds, urgent=body.urgent, tag=body.tag, picture=skycard.card(view))
 
-    def queue(message: str, *, urgent: bool, **fields: Any) -> Response:
-        if not player.has("notifications"):  # switched off in the web UI: no error, so automations carry on
+    def queue(d: Device, message: str, *, urgent: bool, **fields: Any) -> Response:
+        show = d.player
+        if not show.has("notifications"):  # switched off in the web UI: no error, so automations carry on
             return _json({"tag": fields.get("tag", ""), "place": None})
         try:
-            note, place = player.notes.post(message, urgent=urgent, **fields)
+            note, place = show.notes.post(message, urgent=urgent, **fields)
         except notify.QueueFull:
             raise HTTPException(429, f"{notify.MAX_WAITING} notifications are waiting already") from None
-        player.note_changed()
-        if urgent:
+        show.note_changed()
+        if show is not player:
+            pass  # only the EO1 can be told; the others see it at their next poll
+        elif urgent:
             wake_frame(player.notes.seconds_until_done(note.tag) + 10)  # + the moment the frame takes to wake
         else:
             poke_frame()
         return _json({"tag": note.tag, "place": place})
 
     @app.delete("/api/notify", dependencies=[Depends(notify_key)])
-    def notify_clear_all() -> Response:
-        cleared = player.notes.clear()
-        player.note_changed()
-        poke_frame()
-        return _json({"cleared": cleared})
+    def notify_clear_all(device: str | None = None) -> Response:
+        return clear(device, None)
 
     @app.delete("/api/notify/{tag}", dependencies=[Depends(notify_key)])
-    def notify_clear(tag: str) -> Response:
-        cleared = player.notes.clear(tag)
-        player.note_changed()
-        if cleared:
-            poke_frame()
+    def notify_clear(tag: str, device: str | None = None) -> Response:
+        return clear(device, tag)
+
+    def clear(device: str | None, tag: str | None) -> Response:
+        """On one device, or on every one."""
+        cleared = 0
+        for d in devices.all() if device is None else [chosen(device)]:
+            n = d.player.notes.clear(tag)
+            d.player.note_changed()
+            cleared += n
+            if n and d.player is player:
+                poke_frame()
         return _json({"cleared": cleared})
 
     # ---- a page on a frame (Home Assistant; docs/web-api.md) ----

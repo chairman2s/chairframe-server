@@ -101,7 +101,7 @@
   "services": {
     "show_notification": {
       "name": "Show a notification",
-      "description": "Shows a message over the art on the EO1. It waits while the screen sleeps.",
+      "description": "Shows a message over the art on a frame. It waits while the screen sleeps.",
       "fields": {
         "message": {
           "name": "Message",
@@ -117,35 +117,43 @@
         },
         "urgent": {
           "name": "Urgent",
-          "description": "Ahead of the others that wait."
+          "description": "Ahead of the others that wait; also wakes a dark screen, on the EO1."
         },
         "tag": {
           "name": "Tag",
           "description": "To update or clear it later: a new one with the same tag replaces it."
         },
-        "config_entry_id": {
+        "device": {
           "name": "Frame",
-          "description": "Only needed with more than one EO1."
+          "description": "Empty: the EO1. E-ink frames cannot show it."
+        },
+        "config_entry_id": {
+          "name": "Server",
+          "description": "Only needed with more than one server."
         }
       }
     },
     "clear_notification": {
       "name": "Clear a notification",
-      "description": "Takes a notification off the EO1, or all of them.",
+      "description": "Takes a notification off a frame, or all of them.",
       "fields": {
         "tag": {
           "name": "Tag",
           "description": "The one to clear; empty clears all."
         },
-        "config_entry_id": {
+        "device": {
           "name": "Frame",
-          "description": "Only needed with more than one EO1."
+          "description": "Empty: every frame."
+        },
+        "config_entry_id": {
+          "name": "Server",
+          "description": "Only needed with more than one server."
         }
       }
     },
     "show_picture": {
       "name": "Show a picture",
-      "description": "Shows a picture on the EO1 for a while (a camera snapshot, an image entity or a URL), then the art comes back. It waits while the screen sleeps.",
+      "description": "Shows a picture on a frame for a while (a camera snapshot, an image entity or a URL), then the art comes back. It waits while the screen sleeps.",
       "fields": {
         "entity_id": {
           "name": "Camera or image",
@@ -169,21 +177,25 @@
         },
         "urgent": {
           "name": "Urgent",
-          "description": "Ahead of the others that wait; wakes a dark screen."
+          "description": "Ahead of the others that wait; also wakes a dark screen, on the EO1."
         },
         "tag": {
           "name": "Tag",
           "description": "To update or clear it later."
         },
-        "config_entry_id": {
+        "device": {
           "name": "Frame",
-          "description": "Only needed with more than one EO1."
+          "description": "Empty: the EO1. E-ink frames cannot show it."
+        },
+        "config_entry_id": {
+          "name": "Server",
+          "description": "Only needed with more than one server."
         }
       }
     },
     "show_weather": {
       "name": "Show the weather",
-      "description": "A weather picture on the EO1 for a while (now, the next hours and days, in Norwegian), then the art comes back.",
+      "description": "A weather picture on a frame for a while (now, the next hours and days, in Norwegian), then the art comes back.",
       "fields": {
         "entity_id": {
           "name": "Weather",
@@ -199,15 +211,19 @@
         },
         "urgent": {
           "name": "Urgent",
-          "description": "Ahead of the others that wait; wakes a dark screen."
+          "description": "Ahead of the others that wait; also wakes a dark screen, on the EO1."
         },
         "tag": {
           "name": "Tag",
           "description": "A new one with the same tag replaces it (weather by default)."
         },
-        "config_entry_id": {
+        "device": {
           "name": "Frame",
-          "description": "Only needed with more than one EO1."
+          "description": "Empty: the EO1. E-ink frames cannot show it."
+        },
+        "config_entry_id": {
+          "name": "Server",
+          "description": "Only needed with more than one server."
         }
       }
     },
@@ -227,7 +243,7 @@
     },
     "show_sky": {
       "name": "Show the sky",
-      "description": "The stars, planets and Moon above your home right now, on the EO1 for a while (in Norwegian), then the art comes back.",
+      "description": "The stars, planets and Moon above your home right now, on a frame for a while (in Norwegian), then the art comes back.",
       "fields": {
         "direction": {
           "name": "Direction",
@@ -243,15 +259,19 @@
         },
         "urgent": {
           "name": "Urgent",
-          "description": "Ahead of the others that wait; wakes a dark screen."
+          "description": "Ahead of the others that wait; also wakes a dark screen, on the EO1."
         },
         "tag": {
           "name": "Tag",
           "description": "A new one with the same tag replaces it (sky by default)."
         },
-        "config_entry_id": {
+        "device": {
           "name": "Frame",
-          "description": "Only needed with more than one EO1."
+          "description": "Empty: the EO1. E-ink frames cannot show it."
+        },
+        "config_entry_id": {
+          "name": "Server",
+          "description": "Only needed with more than one server."
         }
       }
     },

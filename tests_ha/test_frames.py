@@ -14,7 +14,7 @@ from test_integration import AGENT, EO1_VIEW, EXIBEL, FRAME, SERVER, STATUS, moc
 from custom_components.eo1bian.const import DOMAIN
 
 KITCHEN = {"id": "app-1", "name": "Kitchen", "type": "eink", "orientation": "portrait", "screen": "800x1200",
-           "cannot": {"clock": "…", "weather": "…", "dashboard": "…"}}  # fmt: skip
+           "cannot": {"clock": "…", "weather": "…", "dashboard": "…", "notifications": "too slow"}}  # fmt: skip
 
 
 async def start(hass, aioclient_mock, *others) -> MockConfigEntry:
@@ -133,6 +133,56 @@ async def test_a_page_goes_to_the_chosen_frame_and_never_the_eo1(hass: HomeAssis
         ("/api/devices/app-1/page", page),
     ]
     assert sent(aioclient_mock, "DELETE") == [("/api/devices/landscape/page?tag=printer", None)]
+
+
+async def test_a_notification_goes_to_the_chosen_frame(hass: HomeAssistant, aioclient_mock):
+    can = EXIBEL | {"cannot": {"living": "…"}}
+    await start(hass, aioclient_mock, can, KITCHEN)
+    for path in ("/api/notify", "/api/sky"):
+        aioclient_mock.post(f"{SERVER}{path}?device=landscape", json={"tag": "t", "place": 1})
+        aioclient_mock.post(SERVER + path, json={"tag": "t", "place": 1})
+    aioclient_mock.delete(f"{SERVER}/api/notify/door?device=landscape", json={"cleared": 1})
+    aioclient_mock.delete(f"{SERVER}/api/notify/door", json={"cleared": 1})
+    found = devices(hass)
+
+    async def call(service, **data):
+        await hass.services.async_call(DOMAIN, service, data, blocking=True)
+
+    await call("show_notification", message="Ding", device=found["Exibel"].id)
+    await call("show_notification", message="Ding", device=found["EO1 frame"].id)
+    await call("show_notification", message="Ding")
+    await call("show_sky", device=found["Exibel"].id)
+    await hass.services.async_call(
+        "notify", "send_message", {"entity_id": "notify.exibel_notification", "message": "Hi"}, blocking=True
+    )
+    posts = sent(aioclient_mock, "POST")
+    assert [p for p, _ in posts] == [
+        "/api/notify?device=landscape",
+        "/api/notify",
+        "/api/notify",
+        "/api/sky?device=landscape",
+        "/api/notify?device=landscape",
+    ]
+    assert posts[0][1] == {"message": "Ding"} and "device" not in posts[3][1]
+    await call("clear_notification", tag="door", device=found["Exibel"].id)
+    await call("clear_notification", tag="door")
+    assert [p for p, _ in sent(aioclient_mock, "DELETE")] == [
+        "/api/notify/door?device=landscape",
+        "/api/notify/door",
+    ]
+    assert hass.states.get("notify.kitchen_notification") is None
+    with pytest.raises(ServiceValidationError, match="Kitchen cannot show notifications: too slow"):
+        await call("show_notification", message="Ding", device=found["Kitchen"].id)
+
+
+async def test_an_older_server_does_not_get_one_meant_for_another_frame(hass: HomeAssistant, aioclient_mock):
+    """It would not look at the device, and show it on the EO1."""
+    await start(hass, aioclient_mock, EXIBEL)
+    with pytest.raises(ServiceValidationError, match="Only on the EO1"):
+        await hass.services.async_call(
+            DOMAIN, "show_notification", {"message": "Ding", "device": devices(hass)["Exibel"].id}, blocking=True
+        )
+    assert sent(aioclient_mock, "POST") == []
 
 
 async def test_a_device_that_is_not_a_frame_is_refused(hass: HomeAssistant, aioclient_mock):
