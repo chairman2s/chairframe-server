@@ -56,7 +56,7 @@ header .ver { color: var(--muted); font-size: .8rem; }
 }
 @media (max-width: 779px) {
   .col { display: contents; }
-  #c-now { order: 1; } #c-albums { order: 2; } #c-occ { order: 3; } #c-status { order: 4; } #c-set { order: 5; } #c-living { order: 6; } #c-rej { order: 7; }
+  #c-now { order: 1; } #c-albums { order: 2; } #c-occ { order: 3; } #c-status { order: 4; } #c-set { order: 5; } #c-added { order: 6; } #c-living { order: 7; } #c-rej { order: 8; }
 }
 .card { background: var(--card); border-radius: var(--radius); padding: 16px; box-shadow: var(--shadow); border: 1px solid var(--line); min-width: 0; }
 .muted { color: var(--muted); }
@@ -127,6 +127,8 @@ header .ver { color: var(--muted); font-size: .8rem; }
 .photo .mark.fail { background: var(--bad-soft); color: var(--bad); }
 .photo .cap { display: block; font-size: .75rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 3px; }
 .photo:disabled { opacity: .6; cursor: default; }
+#qrRow { display: grid; gap: 6px; margin-top: 14px; } #qrRow select { max-width: 22em; }
+#added { margin-top: 10px; } .photo .mark.del { background: var(--bad); color: var(--card); }
 #living { margin-top: 10px; } #livingAlbum { margin-top: 8px; }
 summary { cursor: pointer; font-weight: 500; }
 
@@ -302,6 +304,27 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
             <span class="saved" id="saved" role="status" aria-live="polite"></span>
           </div>
         </form>
+      </section>
+
+      <section class="card" id="c-added" aria-labelledby="h-added">
+        <h2 id="h-added">Added photos</h2>
+        <div class="small muted">Photos sent from phones and photo programs. Show the QR code on a frame, and guests on the same wifi can add theirs.</div>
+        <div class="row" id="qrRow">
+          <label for="qrAlbum">Album for the QR code</label>
+          <select id="qrAlbum"></select>
+          <input id="qrNew" type="text" maxlength="60" autocomplete="off" placeholder="Party" aria-label="The new album's name" hidden>
+          <div class="small muted">With an album, guests only choose photos, and the code works for 12 hours. Otherwise they pick the album, within an hour.</div>
+        </div>
+        <div class="btns">
+          <button class="btn sm" type="button" id="addPhotos">Add photos…</button>
+          <button class="btn sm" type="button" id="showQr">Show QR code</button>
+        </div>
+        <div class="small muted" id="qrNote" role="status" aria-live="polite"></div>
+        <details id="added">
+          <summary id="addedSum">See and delete them</summary>
+          <div class="photos" id="addedList"></div>
+          <div class="empty" id="addedEmpty" hidden>Nothing has been added yet.</div>
+        </details>
       </section>
 
       <section class="card" id="c-living" aria-labelledby="h-living" hidden>
@@ -548,7 +571,7 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
     const frameUrl = safeUrl(s.frame && s.frame.control_url);
     $("frameLink").hidden = !frameUrl;
     if (frameUrl) $("frameLink").href = frameUrl;
-    renderNow(); renderAlbums(); renderSettings(); renderStatus(); renderRejected(); renderLiving();
+    renderNow(); renderAlbums(); renderSettings(); renderStatus(); renderRejected(); renderLiving(); renderAdded();
     tick();
   }
 
@@ -818,6 +841,87 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
   }
   $("living").addEventListener("toggle", () => { if ($("living").open) loadPhotos(); });
   $("livingAlbum").addEventListener("change", drawPhotos);
+
+  // ---- photos sent from phones and programs ----
+  const NEW_ALBUM = "\n"; // no album can be called this
+  let qrAlbums = "";
+  async function loadQrAlbums(choose) {
+    let names;
+    try { names = (await api("GET", "/api/ui/albums")).albums.map((a) => a.name); } catch { return; }
+    const sel = $("qrAlbum"), cur = choose || sel.value;
+    if (!choose && (document.activeElement === sel || names.join("\n") === qrAlbums)) return;
+    qrAlbums = names.join("\n");
+    options(sel, [...names.map((n) => [n, n]), [NEW_ALBUM, "New album…"]], "The guest chooses");
+    sel.value = cur === NEW_ALBUM || names.includes(cur) ? cur : "";
+    $("qrNew").hidden = sel.value !== NEW_ALBUM;
+  }
+  $("qrAlbum").addEventListener("change", () => { const n = $("qrAlbum").value === NEW_ALBUM; $("qrNew").hidden = !n; if (n) $("qrNew").focus(); });
+  let addedAt = -1, qrAt = -1, addedBusy = false, added = [], sure = null; // sure: {id, timer} of the one to delete at a second press
+  function renderAdded() {
+    const d = status.device || {}, can = d.add_photos && status.settings.notifications;
+    $("showQr").disabled = !can || !!$("showQr").dataset.busy;
+    $("showQr").textContent = `Show QR code on ${d.name || "the frame"}`;
+    $("showQr").title = d.add_photos ? (can ? "" : "Notifications are switched off for this frame.") : "This type of frame cannot show it.";
+    if ($("added").open && status.library_version !== addedAt) loadAdded();
+    if (status.library_version !== qrAt) { qrAt = status.library_version; loadQrAlbums(); }
+  }
+  async function loadAdded() {
+    if (addedBusy) return;
+    addedBusy = true;
+    const at = status ? status.library_version : -1;
+    try { showAdded((await api("GET", "/api/ui/uploads")).photos); addedAt = at; }
+    catch { /* the status poll shows a lost connection */ }
+    finally { addedBusy = false; }
+  }
+  function showAdded(list) {
+    added = list;
+    const had = document.activeElement ? document.activeElement.id : "";
+    $("addedSum").textContent = `See and delete them (${list.length})`;
+    $("addedEmpty").hidden = list.length > 0;
+    $("addedList").replaceChildren(...list.map((x) => {
+      const btn = el("button", "photo"), pic = el("span", "pic"), mark = el("span", "mark wait", "Waiting…"), u = safeUrl(x.preview);
+      btn.type = "button"; btn.title = `${x.album}: ${x.name}${x.detail ? ` (${x.detail})` : ""}`;
+      btn.setAttribute("aria-label", `Delete ${x.title}`);
+      if (u) { const img = el("img"); img.loading = "lazy"; img.alt = ""; img.src = u; pic.append(img); }
+      if (x.status === "rejected") { mark.className = "mark fail"; mark.textContent = "Rejected"; }
+      mark.hidden = x.status === "ready";
+      if (sure && sure.id === x.id) { mark.className = "mark del"; mark.textContent = "Delete?"; mark.hidden = false; }
+      pic.append(mark); btn.append(pic, el("span", "cap", x.title), el("span", "cap", x.album));
+      btn.id = "added-" + x.id;
+      btn.addEventListener("click", async () => {
+        const second = sure && sure.id === x.id;
+        if (sure) clearTimeout(sure.timer);
+        if (!second) { // a second press within a few seconds
+          sure = { id: x.id, timer: setTimeout(() => { sure = null; showAdded(added); }, 4000) };
+          showAdded(added);
+          return;
+        }
+        sure = null; btn.disabled = true;
+        try { showAdded((await api("DELETE", `/api/ui/uploads/${encodeURIComponent(x.id)}`)).photos); }
+        catch (e) { banner(`Couldn't delete it: ${e.message}`); loadAdded(); }
+      });
+      return btn;
+    }));
+    if (had.startsWith("added-") && $(had)) $(had).focus();
+  }
+  $("added").addEventListener("toggle", () => { if ($("added").open) loadAdded(); });
+  $("addPhotos").addEventListener("click", async () => {
+    const tab = window.open("", "_blank"); // at once, or the browser takes it for a pop-up
+    try {
+      const { url } = await api("POST", "/api/ui/add-code");
+      if (tab) { tab.opener = null; tab.location = new URL(url, location.href).href; } else location.href = url;
+    } catch (e) { if (tab) tab.close(); banner(`Couldn't do that: ${e.message}`); }
+  });
+  $("showQr").addEventListener("click", async () => {
+    const isNew = $("qrAlbum").value === NEW_ALBUM, album = isNew ? $("qrNew").value.trim() : $("qrAlbum").value;
+    if (isNew && !album) { $("qrNote").textContent = "Give the new album a name first."; $("qrNew").focus(); return; }
+    try {
+      const r = await act("POST", `/api/ui/devices/${encodeURIComponent(device)}/qr`, album ? { album } : null, $("showQr"));
+      $("qrNote").textContent = `It shows within a few seconds, for ${Math.round(r.seconds / 60)} minutes${r.album ? `. Photos go to ${r.album}` : ""}.`;
+      if (isNew) { $("qrNew").value = ""; await loadQrAlbums(r.album); }
+    } catch { $("qrNote").textContent = ""; }
+    if (status) renderAdded();
+  });
 
   // ---- special days ----
   const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];

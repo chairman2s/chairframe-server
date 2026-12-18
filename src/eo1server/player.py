@@ -203,6 +203,14 @@ class Player:
     def _shows(self, r: Rendition) -> bool:
         return r.orientation is self.orientation and (r.kind is not Kind.VIDEO or self.has("videos"))
 
+    def would_play(self, kind: Kind, orientation: Orientation, album: str) -> bool:
+        """Whether a file like this can come up here (on its special day, if the album has one)."""
+        return (
+            orientation is self.orientation
+            and (kind is not Kind.VIDEO or self.has("videos"))
+            and (self._enabled(album) or album in self.occasions.claimed_albums())
+        )
+
     def _still(self, e: Entry) -> bool:
         """A living photo plays as the still it was made from."""
         return e.living is not None and not self.has("living")
@@ -508,7 +516,7 @@ class Player:
             if e.status is Status.REJECTED and e.rejection:
                 rejected.append(
                     {
-                        "path": e.source.rel,
+                        "path": e.source.path,
                         "album": e.source.album,
                         "reason": e.rejection.reason.value,
                         "detail": e.rejection.detail,

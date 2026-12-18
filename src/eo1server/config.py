@@ -21,6 +21,7 @@ def _float(name: str, default: float) -> float:
 @dataclass(frozen=True, slots=True)
 class Limits:
     max_video_seconds: float = 60.0  # longer source videos are rejected as too long
+    max_upload_bytes: int = 500 * 1024 * 1024  # one file sent to the server
     max_video_bytes: int = 35 * 1024 * 1024  # bigger video renditions are rejected: the frame's RAM disk is 128 MB
 
 
@@ -47,6 +48,10 @@ class Config:
     def cache_dir(self) -> Path:
         return self.data_dir / "cache"
 
+    @property
+    def uploads_dir(self) -> Path:
+        return self.data_dir / "uploads"
+
     @classmethod
     def from_env(cls) -> Config:
         return cls(
@@ -67,6 +72,7 @@ class Config:
             depth_model=Path(v) if (v := os.environ.get("DEPTH_MODEL", "").strip()) else None,
             limits=Limits(
                 max_video_seconds=_float("MAX_VIDEO_SECONDS", 60.0),
+                max_upload_bytes=_int("MAX_UPLOAD_MB", 500) * 1024 * 1024,
                 max_video_bytes=_int("MAX_VIDEO_MB", 35) * 1024 * 1024,
             ),
         )

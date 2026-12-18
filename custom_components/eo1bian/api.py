@@ -109,6 +109,10 @@ class Server:
         query = f"?tag={quote(tag, safe='')}" if tag else ""
         await self._call("DELETE", f"/api/devices/{quote(device, safe='')}/page{query}", auth=True)
 
+    async def show_qr(self, device: str, **fields: Any) -> None:
+        """The code that lets a phone add photos, on the frame's screen."""
+        await self._call("POST", f"/api/ui/devices/{quote(device, safe='')}/qr", fields or None)
+
     async def image(self, path: str) -> bytes:
         url = media_url(self.base, path)
         if url is None:

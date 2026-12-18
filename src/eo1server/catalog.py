@@ -99,7 +99,7 @@ class Catalog:
         self.config = config
         self._make_living = make_living
         self._living_on: set[str] = set()  # library paths, so the choice outlives a changed file
-        self._probe, self._check, self._render, self._clock = probe, check, render, clock
+        self.probe, self.check, self._render, self._clock = probe, check, render, clock
         self._lock = threading.RLock()
         self._entries: dict[str, Entry] = {}
         self._albums: set[str] = set()
@@ -216,23 +216,27 @@ class Catalog:
             return False
         try:
             started = self._clock()
-            found = library.scan(self.config.photos_dir)
-            if not found and not self.config.photos_dir.is_dir():
-                log.error("the library %s is missing: keeping the catalog as it is", self.config.photos_dir)
-                return True
-            keep = not found.complete or (not found and bool(self._entries))
-            if keep:
+            found, sent = library.scan(self.config.photos_dir), library.scan_uploads(self.config.uploads_dir)
+            missing = not found and not self.config.photos_dir.is_dir()
+            with self._lock:
+                had = any(not e.source.uploaded for e in self._entries.values())
+            keep = missing or not found.complete or (not found and had)
+            if missing:
+                log.error("the library %s is missing: keeping what it had", self.config.photos_dir)
+            elif keep:
                 log.warning(
                     "the library %s %s: adding new files, removing none",
                     self.config.photos_dir,
                     "is empty (an unmounted share?)" if not found else "could not be read completely",
                 )
-            self._apply_scan(found, remove=not keep)
+            self._apply_scan([*found, *sent], keep_library=keep, keep_uploads=not sent.complete)
+            if missing:
+                return True
             self.last_scan_at = self._clock()
             self._clean_cache()
             log.info(
                 "scan: %d files in %d albums (%.1f s)",
-                len(found),
+                len(found) + len(sent),
                 len(self._albums),
                 self.last_scan_at - started,
             )
@@ -240,10 +244,21 @@ class Catalog:
         finally:
             self._scan_lock.release()
 
-    def _apply_scan(self, found: list[SourceFile], *, remove: bool = True) -> None:
+    def _source_path(self, sf: SourceFile) -> Path:
+        return self.config.uploads_dir / sf.path if sf.uploaded else self.config.photos_dir / sf.rel
+
+    def look_again(self) -> None:
+        """The scanner looks at once, or right after the scan it is doing."""
+        self._scan_requested.set()
+
+    def _apply_scan(self, found: list[SourceFile], *, keep_library: bool = False, keep_uploads: bool = False) -> None:
         with self._lock:
             seen = {sf.key: sf for sf in found}
-            gone = [k for k in self._entries if k not in seen] if remove else []
+            gone = [
+                k
+                for k, e in self._entries.items()
+                if k not in seen and not (keep_uploads if e.source.uploaded else keep_library)
+            ]
             for k in gone:
                 del self._entries[k]
             added = 0
@@ -382,7 +397,7 @@ class Catalog:
         error: str | None = None
         try:
             made = self._make_living(
-                self.config.photos_dir / sf.rel,
+                self._source_path(sf),
                 self.config.depth_model,
                 self.config.cache_dir,
                 sf.living_key,
@@ -429,11 +444,11 @@ class Catalog:
             self._work = (sf.rel, self._clock())
         rendition: Rendition | None = None
         rejection: Rejection | None = None
-        src = self.config.photos_dir / sf.rel
+        src = self._source_path(sf)
         limits = self.config.limits
         try:
-            info = self._probe(src)
-            rejection = self._check(info, limits)
+            info = self.probe(src)
+            rejection = self.check(info, limits)
             if rejection is None:
                 rendition = self._render(src, info, self.config.cache_dir, key, self.config.nice)
                 if rendition.kind is Kind.VIDEO and rendition.size > limits.max_video_bytes:
@@ -481,7 +496,7 @@ class Catalog:
 
     def _for_people(self, detail: str) -> str:
         """Tool messages can carry the server's own paths: show paths relative to the library instead."""
-        for root in (self.config.cache_dir, self.config.photos_dir):
+        for root in (self.config.cache_dir, self.config.uploads_dir, self.config.photos_dir):
             detail = detail.replace(str(root) + os.sep, "").replace(str(root), "")
         return detail
 

@@ -23,8 +23,13 @@ _Avoid_: Gallery, photos, collection
 
 **Album**:
 A folder of source files in the library; the unit you switch on or off for play. Loose files at the top
-of the library form an album called **Unsorted**. New albums start switched on.
+of the library form an album called **Unsorted**. It can also have **added photos**. New albums start switched on.
 _Avoid_: Collection, gallery, folder (when meaning the play unit)
+
+**Added photo**:
+A picture or video sent to the server from a phone or a program, rather than put in the library. The server keeps it, and
+it plays like any other source file.
+_Avoid_: Upload (the code's word for it), guest photo
 
 **Source file**:
 An original picture, video or animation (GIF, animated webp) as you put it in an album; never changed by the

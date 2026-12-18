@@ -76,6 +76,8 @@ Returns the new `status`. 422 on values out of range.
 `videos`, `living`, `special_days` and `notifications`: whether the device shows them. What its type cannot do is stored
 but has no effect. With `notifications` off, what is waiting goes away and `POST /api/notify` answers `"place": null`.
 
+Photos sent from phones and programs, and the QR code: [`uploads.md`](uploads.md).
+
 ## Devices
 
 `GET /api/ui/devices`:
@@ -85,6 +87,7 @@ but has no effect. With `notifications` off, what is waiting goes away and `POST
   "devices": [
     {"id": "landscape", "name": "Living room", "type": "lcd", "orientation": "landscape", "new": false, "builtin": true,
      "screen": "1280x800", "address": "192.168.1.206", "seen_at": 1797530000.0, "play": "/play?device=landscape",
+     "add_photos": true,
      "features": {"videos": true, "living": false, "special_days": true, "notifications": true, "clock": true,
                   "weather": true, "night": true, "dashboard": true},
      "cannot": {"living": "Living photos are made from portrait pictures only."}}

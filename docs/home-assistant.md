@@ -38,6 +38,7 @@ Those of the EO1:
 | `sensor.eo1_frame_now_showing` | server | The title on screen; attributes: album, kind, picture URL, seconds left, next title and album, the notification showing |
 | `image.eo1_frame_now_showing` | server | The art on screen, as the server sends it |
 | `button.eo1_frame_next`, `..._previous` | server | Next/previous item (dismisses a notification on screen) |
+| `button.eo1_frame_show_qr_code` | server | The QR code for adding photos from a phone, on the frame for 5 minutes ([uploads.md](uploads.md)) |
 | `switch.eo1_frame_album_<name>` | server | One per album; new albums get one by themselves |
 | `number.eo1_frame_display_time` | server | Minutes per item |
 | `notify.eo1_frame_notification` | server | `notify.send_message`: title and message, 60 s |
@@ -50,6 +51,7 @@ The other frames have the ones from the server, with their own name in the entit
 |---|---|
 | `switch.<frame>_clock_and_date` | The clock and the date in the corner |
 | `notify.<frame>_notification` | As for the EO1 |
+| `button.<frame>_show_qr_code` | The QR code for adding photos from a phone, for 5 minutes ([`uploads.md`](uploads.md)) |
 | `switch.<frame>_weather` | The weather in the corner: what `eo1bian.update_weather` sent last |
 
 The server is polled every 10 s, the frame every 30 s. A frame that is away shows its entities as unavailable;
@@ -135,6 +137,9 @@ screen.
         {% set page = {'url': 'http://192.168.1.40:8123/photo-frame/printer', 'tag': 'printer'} %}
         {{ page if trigger.to_state.state == 'printing' else dict(page, seconds=600) }}
 ```
+
+`eo1bian.show_qr_code`: the QR code for adding photos from a phone, on a frame (`device`; the EO1 when left out). Optionally
+`album` (the photos go there, such as Party) and `seconds` (300). See [`uploads.md`](uploads.md).
 
 `eo1bian.clear_notification`: `tag`, or nothing for all; on one frame (`device`), or on every one.
 

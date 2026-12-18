@@ -12,7 +12,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from .media import is_candidate
-from .models import UNSORTED, SourceFile
+from .models import UNSORTED, UPLOADED, SourceFile
 
 log = logging.getLogger(__name__)
 
@@ -20,7 +20,7 @@ log = logging.getLogger(__name__)
 _SKIP_DIRS = {"@eadir", "#recycle", "#snapshot", "$recycle.bin", "system volume information", "lost+found"}
 
 
-def _skip_dir(name: str) -> bool:
+def skipped_folder(name: str) -> bool:
     return name.startswith(".") or name.lower() in _SKIP_DIRS
 
 
@@ -49,7 +49,7 @@ def _walk(path: str, rel: str, scan: Scan) -> Iterator[tuple[str, os.DirEntry[st
             continue
         try:
             if entry.is_dir(follow_symlinks=False):
-                if not _skip_dir(entry.name):
+                if not skipped_folder(entry.name):
                     yield from _walk(entry.path, child, scan)
             elif entry.is_file(follow_symlinks=False) and is_candidate(entry.name):
                 yield child, entry
@@ -68,4 +68,14 @@ def scan(root: Path) -> Scan:
             continue
         album = rel.split("/", 1)[0] if "/" in rel else UNSORTED
         found.append(SourceFile(rel=rel, album=album, size=st.st_size, mtime_ns=st.st_mtime_ns))
+    return found
+
+
+def scan_uploads(root: Path) -> Scan:
+    """The same for the files that were sent to the server (uploads.py)."""
+    found = Scan()
+    if root.is_dir():
+        files = scan(root)
+        found.extend(SourceFile(UPLOADED + f.rel, f.album, f.size, f.mtime_ns) for f in files)
+        found.complete = files.complete
     return found

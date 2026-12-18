@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<!-- Adding photos from a phone (docs/uploads.md). Opened by the QR code on a frame, or the web UI: /add#<code>. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>ChairFrame</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<style>
+:root { --bg: #f4f2ee; --card: #fff; --text: #1d2125; --muted: #646b73; --line: #d8d5cf; --accent: #2f6f8f; --on: #fff; --bad: #a3322b; --ok: #2f7a4f; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #121417; --card: #1b1f24; --text: #e7e9eb; --muted: #9aa3ad; --line: #39414b; --accent: #7db8d6; --on: #0d1a21; --bad: #f19a92; --ok: #7fcf9d; }
+}
+* { box-sizing: border-box; }
+body { margin: 0 auto; max-width: 560px; background: var(--bg); color: var(--text); font: 17px/1.45 system-ui, -apple-system, Roboto, sans-serif;
+  padding: max(20px, env(safe-area-inset-top)) 16px max(32px, env(safe-area-inset-bottom)); }
+h1 { font-size: 1.5rem; margin: 0 0 20px; }
+[hidden] { display: none !important; }
+label { display: block; font-weight: 600; margin-bottom: 6px; }
+select, input[type=text] { font: inherit; color: inherit; width: 100%; min-height: 48px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); }
+#newRow { margin-top: 12px; }
+#only { font-size: 1.25rem; font-weight: 600; margin: -12px 0 0; color: var(--accent); overflow-wrap: anywhere; }
+.pick { display: flex; align-items: center; justify-content: center; min-height: 64px; margin: 20px 0 8px; border-radius: 14px; background: var(--accent); color: var(--on);
+  font-size: 1.15rem; cursor: pointer; position: relative; }
+.pick input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+.pick:focus-within { outline: 3px solid var(--accent); outline-offset: 3px; }
+.muted { color: var(--muted); font-size: .9rem; }
+#sum { font-weight: 600; margin: 20px 0 0; }
+ul { list-style: none; margin: 12px 0 0; padding: 0; }
+li { display: flex; gap: 12px; align-items: center; padding: 10px 0; border-top: 1px solid var(--line); }
+li .pic { flex: none; width: 52px; height: 52px; border-radius: 8px; object-fit: cover; background: var(--line); }
+li div { min-width: 0; flex: 1; }
+li .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+li .state { font-size: .9rem; color: var(--muted); overflow-wrap: anywhere; }
+li.ok .state { color: var(--ok); } li.bad .state { color: var(--bad); }
+progress { width: 100%; height: 6px; accent-color: var(--accent); }
+#stop { padding: 16px; border-radius: 14px; background: var(--card); border: 1px solid var(--line); }
+</style>
+</head>
+<body>
+<h1 id="title"></h1>
+<p id="stop" role="alert" hidden></p>
+<main id="form" hidden>
+  <p id="only" hidden></p>
+  <label for="album" id="albumLabel"></label>
+  <select id="album"></select>
+  <div id="newRow" hidden>
+    <label for="newName" id="newLabel"></label>
+    <input id="newName" type="text" maxlength="60" autocomplete="off">
+  </div>
+  <div class="pick"><span id="pickText"></span><input id="files" type="file" accept="image/*,video/*" multiple aria-labelledby="pickText"></div>
+  <div class="muted" id="hint"></div>
+  <div id="sum" role="status" aria-live="polite"></div>
+  <ul id="list"></ul>
+</main>
+<script>
+"use strict";
+(() => {
+  const EN = {
+    title: "Add photos", album: "Album", create: "New album…", newName: "The new album's name", pick: "Choose photos", guests: "Guests",
+    hint: "Photos, and videos of up to a minute. Upright ones play on upright frames, wide ones on wide frames. Square ones cannot be shown.",
+    old: "This code is too old. Show a new QR code on the frame and scan it again.", away: "Cannot reach the server. Is the phone on the same wifi as the frame?",
+    wait: "Waiting", sending: "Sending", checking: "Checking…", on: "Added. Plays on: ", none: "Added, but no frame plays it now.", same: "Was there already.",
+    sum: (ok, all) => `${ok} of ${all} added`, needName: "Give the new album a name first.", square: "Square ones cannot be shown.", "too long": "Too long: a video can be a minute at most.", "too big": "The file is too big.",
+  };
+  const NO = {
+    title: "Legg til bilder", album: "Album", create: "Nytt album …", newName: "Navn på det nye albumet", pick: "Velg bilder", guests: "Gjester",
+    hint: "Bilder, og videoer på opptil ett minutt. Stående bilder vises på stående rammer, liggende på liggende. Kvadratiske kan ikke vises.",
+    old: "Denne koden er for gammel. Vis en ny QR-kode på rammen og skann den.", away: "Får ikke kontakt med serveren. Er mobilen på samme wifi som rammen?",
+    wait: "Venter", sending: "Sender", checking: "Sjekker …", on: "Lagt til. Vises på: ", none: "Lagt til, men ingen ramme viser det nå.", same: "Var der fra før.",
+    sum: (ok, all) => `${ok} av ${all} lagt til`, needName: "Gi det nye albumet et navn først.", square: "Kvadratiske kan ikke vises.", "too long": "For lang: en video kan vare i ett minutt.", "too big": "Filen er for stor.",
+  };
+  const norwegian = /^(no|nb|nn)\b/i.test(navigator.language || ""), T = norwegian ? NO : EN;
+  const $ = (id) => document.getElementById(id), code = location.hash.slice(1), NEW = "\n";
+  document.documentElement.lang = norwegian ? "nb" : "en";
+  document.title = $("title").textContent = T.title;
+  $("albumLabel").textContent = T.album; $("newLabel").textContent = T.newName; $("pickText").textContent = T.pick; $("hint").textContent = T.hint;
+
+  function stop(text) { $("stop").textContent = text; $("stop").hidden = false; $("form").hidden = true; }
+
+  // a request with the code; progress(0..1) while it sends
+  function call(method, url, body, progress) {
+    return new Promise((resolve, reject) => {
+      const r = new XMLHttpRequest();
+      r.open(method, url);
+      r.setRequestHeader("X-Add-Code", code);
+      if (typeof body === "string") r.setRequestHeader("Content-Type", "application/json");
+      if (progress) r.upload.onprogress = (e) => { if (e.lengthComputable) progress(e.loaded / e.total); };
+      r.onload = () => {
+        let d = null;
+        try { d = JSON.parse(r.responseText); } catch { /* not JSON */ }
+        if (r.status < 300 && d) { resolve(d); return; }
+        if (r.status === 401) stop(T.old);
+        reject(new Error(d && typeof d.detail === "string" ? d.detail : `${r.status}`));
+      };
+      r.onerror = () => reject(new Error(T.away));
+      r.send(body);
+    });
+  }
+
+  let only = null; // the one album this code is for
+  async function albums(choose) {
+    const d = await call("GET", "/api/albums"), list = d.albums;
+    only = d.only || null;
+    if (only) {
+      $("only").textContent = only; $("only").hidden = false;
+      $("album").hidden = $("albumLabel").hidden = $("newRow").hidden = true;
+      return;
+    }
+    const names = list.map((a) => a.name);
+    const shown = names.includes(T.guests) ? list : [{ name: T.guests }, ...list];
+    $("album").replaceChildren(...[...shown, { name: NEW }].map((a) => {
+      const o = document.createElement("option");
+      o.value = a.name; o.textContent = a.name === NEW ? T.create : a.name;
+      return o;
+    }));
+    let last = choose;
+    try { last = last || localStorage.getItem("album"); } catch { /* no storage */ }
+    $("album").value = last && names.includes(last) ? last : T.guests;
+    chosen();
+  }
+  function chosen() { $("newRow").hidden = $("album").value !== NEW; }
+  $("album").addEventListener("change", () => { chosen(); if ($("album").value === NEW) $("newName").focus(); });
+
+  // the album the photos go to; a new one is made when the first photos come
+  async function target() {
+    if (only) return only;
+    let name = $("album").value;
+    if (name === NEW) name = $("newName").value.trim();
+    if (!name) { $("newName").focus(); throw new Error(T.needName); }
+    const made = await call("POST", "/api/albums", JSON.stringify({ name }));
+    try { localStorage.setItem("album", made.name); } catch { /* no storage */ }
+    if (made.new || $("album").value === NEW) { $("newName").value = ""; await albums(made.name); }
+    return made.name;
+  }
+
+  let queue = Promise.resolve(), all = 0, added = 0;
+  function row(file) {
+    const li = document.createElement("li"), pic = document.createElement(file.type.startsWith("image/") ? "img" : "span"), box = document.createElement("div");
+    const name = document.createElement("div"), state = document.createElement("div"), bar = document.createElement("progress");
+    pic.className = "pic"; name.className = "name"; state.className = "state"; name.textContent = file.name; state.textContent = T.wait; bar.value = 0; bar.hidden = true;
+    if (pic.tagName === "IMG") { pic.alt = ""; pic.src = URL.createObjectURL(file); pic.onload = pic.onerror = () => URL.revokeObjectURL(pic.src); }
+    box.append(name, state, bar); li.append(pic, box); $("list").prepend(li);
+    return { li, state, bar };
+  }
+  async function send(file, album, r) {
+    r.bar.hidden = false; r.state.textContent = T.sending;
+    try {
+      const d = await call("POST", `/api/albums/${encodeURIComponent(album)}/photos?name=${encodeURIComponent(file.name)}`, file,
+        (p) => { r.bar.value = p; if (p === 1) r.state.textContent = T.checking; });
+      const where = d.frames.map((f) => f.name).join(", ");
+      r.li.className = "ok"; added++;
+      r.state.textContent = d.unchanged ? T.same : where ? T.on + where : T.none;
+    } catch (e) { r.li.className = "bad"; r.state.textContent = T[e.message.split(":")[0]] || e.message; }
+    r.bar.hidden = true;
+    $("sum").textContent = T.sum(added, all);
+  }
+  $("files").addEventListener("change", async () => {
+    const files = [...$("files").files];
+    if (!files.length) return;
+    let album;
+    try { album = await target(); } catch (e) { $("sum").textContent = e.message; return; }
+    finally { $("files").value = ""; } // the same ones can be chosen again
+    all += files.length;
+    $("sum").textContent = T.sum(added, all);
+    for (const [f, r] of files.map((f) => [f, row(f)])) queue = queue.then(() => send(f, album, r)); // one at a time
+  });
+  window.addEventListener("hashchange", () => location.reload()); // another code was scanned
+
+  if (!code) stop(T.old);
+  else albums().then(() => { $("form").hidden = false; }).catch((e) => { if ($("stop").hidden) stop(e.message); });
+})();
+</script>
+</body>
+</html>

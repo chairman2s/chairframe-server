@@ -342,6 +342,7 @@ class Devices:
             "seen_at": last[1] if last else None,
             "play": None if p.kind is DeviceType.EO1 else f"/play?device={d.id}",
             "page": {"url": page.url, "tag": page.tag, "until": page.until} if page else None,
+            "add_photos": why_not(p.kind, p.orientation, "notifications") is None,  # can show the QR code
             "features": p.features(),
             "cannot": {f: why for f in FEATURES if (why := why_not(p.kind, p.orientation, f))},
         }
