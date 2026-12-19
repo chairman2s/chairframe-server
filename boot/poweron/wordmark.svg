@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 150" width="760" height="150">
+  <style>
+    .c { font-family: 'Inter','Segoe UI',sans-serif; font-weight: 800; fill:#0F172A; font-size:110px; letter-spacing:-1px; }
+    .f { font-family: 'Inter','Segoe UI',sans-serif; font-weight: 300; fill:#0284C7; font-size:110px; letter-spacing:-1px; }
+  </style>
+  <text x="380" y="112" text-anchor="middle"><tspan class="c">Chair</tspan><tspan class="f">Frame</tspan></text>
+</svg>

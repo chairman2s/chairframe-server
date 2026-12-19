@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 620 830" width="620" height="830">
+  <style>
+    .title-chair { font-family: 'Inter','Segoe UI',sans-serif; font-weight: 800; fill: #0F172A; font-size: 95px; letter-spacing: -1px; }
+    .title-frame { font-family: 'Inter','Segoe UI',sans-serif; font-weight: 300; fill: #0284C7; font-size: 95px; letter-spacing: -1px; }
+    .subtitle    { font-family: 'Inter','Segoe UI',sans-serif; font-weight: 600; fill: #64748B; font-size: 25px; letter-spacing: 11px; }
+  </style>
+  <rect width="100%" height="100%" fill="#FFFFFF" />
+  <g transform="translate(45 0)">
+  <defs>
+    <!-- one spoke of the drive-wheel hub, pointing up from the hub centre -->
+    <path id="blade" d="M -6.5 0 L -6.5 -16 L -11.5 -25.5 C -6 -30.5, 6 -30.5, 11.5 -25.5 L 6.5 -16 L 6.5 0 Z" />
+  </defs>
+  
+
+  <!-- picture frame: four mitred bars with a thin gap at each corner joint -->
+  <g fill="#151B2E">
+    <path d="M 23 22 L 507 22 L 478 51 L 52 51 Z" />
+    <path d="M 19 26 L 48 55 L 48 487 L 19 516 Z" />
+    <path d="M 52 491 L 478 491 L 507 520 L 23 520 Z" />
+    <path d="M 511 26 L 511 516 L 482 487 L 482 55 Z" />
+  </g>
+
+  <!-- viewfinder corner brackets (no bottom-left one: the caster sits there) -->
+  <g fill="none" stroke="#1C9DDA" stroke-width="6.5">
+    <path d="M 124 72 L 68 72 L 68 130" />
+    <path d="M 406 72 L 462 72 L 462 130" />
+    <path d="M 462 414 L 462 470 L 406 470" />
+  </g>
+
+  <!-- headrest on its post -->
+  <path d="M 167 128 L 150 146 L 162 206" fill="none" stroke="#111A2B" stroke-width="7" stroke-linejoin="round" stroke-linecap="round" />
+  <rect x="164" y="103" width="30" height="47" rx="13" fill="#111A2B" transform="rotate(-6 179 126)" />
+  <path d="M 186 112 C 191 120, 191 134, 186 143" fill="none" stroke="#3B5577" stroke-width="3" stroke-linecap="round" />
+
+  <!-- backrest -->
+  <path d="M 171 164 C 163 164, 160 170, 159 180 L 153 250 C 151 275, 153 296, 161 309 C 170 321, 187 326, 204 323 C 221 320, 234 305, 238 285 C 241 268, 236 255, 228 243 L 186 174 C 183 168, 178 164, 171 164 Z" fill="#111A2B" />
+  <path d="M 189 184 L 224 244 C 233 258, 233 290, 219 308" fill="none" stroke="#3B5577" stroke-width="3" stroke-linecap="round" />
+  <path d="M 165 175 L 180 285 L 192 314" fill="none" stroke="#1E9AD6" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M 192 300 L 240 280" fill="none" stroke="#1E9AD6" stroke-width="5" stroke-linecap="round" />
+  <circle cx="177" cy="290" r="4.5" fill="#1E9AD6" />
+
+  <!-- armrest, joystick and its mount -->
+  <rect x="200" y="256" width="112" height="13" rx="6.5" fill="#111A2B" />
+  <path d="M 209 261 L 302 261" stroke="#3B5577" stroke-width="2.5" stroke-linecap="round" />
+  <path d="M 210 255.5 C 198 255.5, 198 269.5, 210 269.5" fill="none" stroke="#1E9AD6" stroke-width="3" stroke-linecap="round" />
+  <rect x="246" y="268" width="50" height="6" fill="#111A2B" />
+  <rect x="293" y="268" width="5" height="12" fill="#111A2B" />
+  <rect x="283" y="277" width="66" height="8" rx="2" fill="#111A2B" />
+  <path d="M 324 262 L 352 262 L 356 281 L 321 281 Z" fill="#111A2B" />
+  <path d="M 339 262 L 339 250" stroke="#111A2B" stroke-width="5" stroke-linecap="round" />
+  <circle cx="339" cy="246" r="5.5" fill="#111A2B" />
+  <path d="M 345 262 C 360 262, 370 252, 380 242 C 384 238, 390 241, 388 247 C 378 262, 365 276, 345 281 Z" fill="#111A2B" />
+
+  <!-- seat cushion and pan -->
+  <path d="M 210 330 C 210 318, 222 314, 240 313 C 270 311, 300 300, 325 303 C 345 305, 350 320, 346 335 C 344 345, 338 350, 325 350 L 218 350 C 210 350, 208 342, 210 330 Z" fill="#111A2B" />
+  <path d="M 224 318 C 260 314, 296 304, 325 307" fill="none" stroke="#3B5577" stroke-width="3" stroke-linecap="round" />
+  <path d="M 216 347 L 334 347" stroke="#1E9AD6" stroke-width="6" stroke-linecap="round" />
+  <rect x="183" y="350" width="166" height="12" rx="4" fill="#111A2B" />
+  <rect x="196" y="361" width="112" height="14" fill="#111A2B" />
+
+  <!-- footrest -->
+  <path d="M 342 352 L 356 354 C 362 355, 365 360, 366 366 L 379 431" fill="none" stroke="#111A2B" stroke-width="8" stroke-linejoin="round" />
+  <path d="M 380 431 L 442 422" stroke="#111A2B" stroke-width="8" stroke-linecap="round" />
+  <path d="M 392 427 L 432 422" stroke="#3B5577" stroke-width="2" stroke-linecap="round" />
+
+  <!-- base / chassis with blue shrouds -->
+  <path d="M 148 392 C 148 382, 156 378, 168 377 L 300 368 L 304 404 L 268 467 L 188 469 C 178 469, 172 461, 170 453 L 158 406 Z" fill="#111A2B" />
+  <path d="M 156 381 L 251 390 L 246 405 L 154 396 Z" fill="#1E9AD6" />
+  <path d="M 158 382.5 L 250 391" stroke="#7CCBEF" stroke-width="1.5" />
+  <path d="M 138 404 L 170 404 L 200 420 L 198 432 L 166 416 L 138 414 Z" fill="#1E9AD6" />
+  <path d="M 213 404 L 256 398 L 256 455 L 222 462 Z" fill="#1E9AD6" />
+  <path d="M 230 402 L 256 398 L 256 455 L 240 459 Z" fill="#1A7FB4" />
+  <path d="M 216 432 L 237 428 L 238 436 L 217 440 Z" fill="#E9A23B" />
+
+  <!-- front caster -->
+  <path d="M 125 398 L 152 398" stroke="#111A2B" stroke-width="7" stroke-linecap="round" />
+  <circle cx="122" cy="457" r="33" fill="#111A2B" />
+  <circle cx="122" cy="457" r="21" fill="#1E9AD6" />
+  <circle cx="122" cy="457" r="7.5" fill="#111A2B" />
+  <path d="M 134 400 L 133 428 L 122 456" fill="none" stroke="#111A2B" stroke-width="8" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M 131 432 L 140 405" stroke="#1E9AD6" stroke-width="3" stroke-linecap="round" />
+
+  <!-- anti-tip wheel -->
+  <path d="M 348 446 L 372 470" stroke="#111A2B" stroke-width="6" stroke-linecap="round" />
+  <circle cx="378" cy="478" r="13" fill="#111A2B" />
+  <circle cx="378" cy="478" r="7" fill="#1E9AD6" />
+
+  <!-- drive wheel: tyre, fender highlight, rim -->
+  <circle cx="306" cy="440" r="57" fill="#111A2B" />
+  <path d="M 262.3 403.4 A 57 57 0 0 1 346.3 399.7" fill="none" stroke="#1E9AD6" stroke-width="4" stroke-linecap="round" />
+  <circle cx="306" cy="440" r="36" fill="none" stroke="#2A93C4" stroke-width="7" />
+  <!-- hub: the only part the boot animation rotates (about data-cx, data-cy) -->
+  <g id="hub" data-cx="306" data-cy="440">
+    <g transform="translate(306 440)" fill="#E9A23B">
+      <use href="#blade" />
+      <use href="#blade" transform="rotate(120)" />
+      <use href="#blade" transform="rotate(240)" />
+      <path d="M 0 -4.2 L 3.6 2.1 L -3.6 2.1 Z" fill="#111A2B" />
+    </g>
+  </g>
+  </g>
+  <g transform="translate(310 730)" text-anchor="middle">
+    <text y="0"><tspan class="title-chair">Chair</tspan><tspan class="title-frame">Frame</tspan></text>
+    <text y="63" class="subtitle">PHOTO FRAME SOFTWARE</text>
+  </g>
+</svg>
