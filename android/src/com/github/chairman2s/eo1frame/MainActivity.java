@@ -308,6 +308,8 @@ public class MainActivity extends Activity {
         actions.add(() -> open(new Intent(Settings.ACTION_WIFI_SETTINGS)));
         names.add("Android settings");
         actions.add(() -> open(new Intent(Settings.ACTION_SETTINGS)));
+        names.add("Restart the frame");
+        actions.add(this::confirmReboot);
         Intent frameo = getPackageManager().getLaunchIntentForPackage(FRAMEO);
         if (frameo != null) {
             names.add("Open Frameo");
@@ -333,6 +335,24 @@ public class MainActivity extends Activity {
         } catch (RuntimeException e) {
             Log.w(TAG, "cannot open " + i, e);
         }
+    }
+
+    private void confirmReboot() {
+        new AlertDialog.Builder(this).setTitle("Restart the frame")
+                .setMessage("Restart now? The frame will be unavailable for about a minute.")
+                .setPositiveButton("Restart", (d, w) -> reboot())
+                .setNegativeButton("Cancel", null)
+                .setOnDismissListener(x -> fullScreen()).show();
+    }
+
+    private void reboot() {
+        new Thread(() -> {
+            try {
+                new ProcessBuilder("/system/xbin/su", "0", "reboot").start().waitFor();
+            } catch (Exception e) {
+                Log.w(TAG, "reboot failed", e);
+            }
+        }).start();
     }
 
     private void askServer() {
