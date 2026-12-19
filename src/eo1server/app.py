@@ -25,7 +25,7 @@ from fastapi.responses import FileResponse, HTMLResponse, Response
 from PIL import Image
 from pydantic import AwareDatetime, BaseModel, Field, model_validator
 
-from . import frame_agent, notify, overlay, qrcard, skycard, uploads, weathercard
+from . import bloomin8, frame_agent, notify, overlay, qrcard, skycard, uploads, weathercard
 from .catalog import Catalog, NotAPhoto, Status
 from .config import Config
 from .devices import BadDevice, Device, Devices, UnknownDevice
@@ -39,6 +39,7 @@ from .render import LANDSCAPE_PICTURE, H, W
 log = logging.getLogger(__name__)
 
 _RENDITION_NAME = re.compile(r"^[0-9a-f]{20}(?:\.poster)?\.(?:jpg|mp4)$")
+_EINK_NAME = re.compile(r"^[0-9a-f]{20}-\d+-\d{3,4}x\d{3,4}_[PL]\.jpg$")
 _TIME = r"^([01][0-9]|2[0-3]):[0-5][0-9]$"
 _WEB_ADDRESS = r"^(https?://[^\s/]+\S*)?$"  # or none
 _IMMUTABLE = {"Cache-Control": "public, max-age=31536000, immutable"}
@@ -205,6 +206,12 @@ class DeviceNew(BaseModel):
     orientation: Orientation = Orientation.LANDSCAPE
 
 
+class Bloomin8Post(BaseModel):
+    """docs/bloomin8.md: connect the frame that is awake at this address."""
+
+    address: str = Field(max_length=40)
+
+
 class DeviceChange(BaseModel):
     name: str | None = None
     type: DeviceType | None = None
@@ -348,6 +355,12 @@ def create_app(
         png = overlay.icon_png(condition, when == "day")
         return Response(png, media_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
 
+    @app.get("/media/eink/{name}")
+    def eink_picture(name: str) -> FileResponse:
+        if not _EINK_NAME.match(name):
+            raise HTTPException(404)
+        return _rendition_file(config.cache_dir / "eink" / name)
+
     @app.get("/media/{folder}/{name}")
     def rendition(folder: str, name: str) -> FileResponse:
         if folder not in ("img", "vid", "note") or not _RENDITION_NAME.match(name):
@@ -365,6 +378,100 @@ def create_app(
             raise HTTPException(404)
         media_type = "video/mp4" if path.name.endswith(".mp4") else "image/jpeg"
         return FileResponse(path, media_type=media_type, headers=_IMMUTABLE)
+
+    # ---- Bloomin8 frames (docs/bloomin8.md); the two paths are the frame's own ----
+
+    now_is = clock or time.time
+
+    @app.get("/eink_pull")
+    def eink_pull(
+        request: Request, pull_id: str = "", battery: str | None = None, x_access_token: str = Header("")
+    ) -> Response:
+        d, now = devices.with_token(x_access_token), now_is()
+        if d is None or d.bloomin8 is None:
+            return _json(bloomin8.answer(401, "unknown token: connect the frame again", now + bloomin8.UNKNOWN_WAKE))
+        link = d.bloomin8
+        if request.client:
+            d.seen = (request.client.host, now)
+        if (level := bloomin8.battery(battery)) is not None:
+            link.battery = level
+        found = eink_offer(d)
+        if found is None:
+            link.wakes_at = now + bloomin8.EMPTY_WAKE
+            body = bloomin8.answer(204, "nothing to show", link.wakes_at)
+        else:
+            name, left = found
+            link.wakes_at = now + max(bloomin8.MIN_WAKE, left + bloomin8.AFTER_CHANGE)
+            if name == link.shown:
+                body = bloomin8.answer(204, "nothing new", link.wakes_at)
+            else:
+                link.offered = (pull_id[:100], name)
+                host = request.headers.get("host", "")
+                body = bloomin8.answer(200, "a picture", link.wakes_at, f"http://{host}/media/eink/{name}")
+        devices.remember()
+        return _json(body)
+
+    def eink_offer(d: Device) -> tuple[str, float] | None:
+        """The picture for the frame now, made for its panel, and how many seconds it stays."""
+        folder, show = config.cache_dir / "eink", d.player
+        w, h = sorted(int(n) for n in d.screen.split("x"))
+        for _ in range(5):  # past files that cannot be made into a picture
+            found = show.for_sleeper(bloomin8.early(show.cycle.display_seconds))
+            if found is None:
+                return None
+            entry, left = found
+            assert entry.rendition is not None
+            name = bloomin8.picture_name(entry.key, (w, h), show.orientation)
+            if (folder / name).is_file():
+                return name, left
+            # The file itself has more pixels than the rendition, which is for a narrower screen.
+            for src in (catalog.original(entry), config.cache_dir / entry.rendition.file):
+                if src is None:
+                    continue
+                try:
+                    bloomin8.make_picture(src, folder / name, (w, h), show.orientation)
+                except Exception as e:  # a one-frame video, gone, damaged
+                    log.info("no e-ink picture from %s: %r", src, e)
+                else:
+                    for old in folder.glob("*.jpg"):  # earlier ones: the frame has long fetched them
+                        if old.name != name and time.time() - old.stat().st_mtime > 2 * 86_400:
+                            old.unlink(missing_ok=True)
+                    return name, left
+            show.next()
+        return None
+
+    @app.get("/eink_signal")
+    def eink_signal(pull_id: str = "", success: str = "", x_access_token: str = Header("")) -> Response:
+        """The frame shows the picture, or could not."""
+        d = devices.with_token(x_access_token)
+        if d and d.bloomin8 and d.bloomin8.offered and d.bloomin8.offered[0] == pull_id[:100]:
+            if success == "1":
+                d.bloomin8.shown = d.bloomin8.offered[1]
+            else:
+                log.warning("%s could not show %s", d.name, d.bloomin8.offered[1])
+            d.bloomin8.offered = None
+            devices.remember()
+        return _json({"status": 200, "message": "ok"})
+
+    @app.post("/api/ui/devices/{id_}/bloomin8")
+    def ui_bloomin8(request: Request, id_: str, body: Bloomin8Post) -> Response:
+        """Connects the frame that is awake at this address to this device."""
+        d = chosen(id_)
+        if d.player.kind is not DeviceType.EINK:
+            raise HTTPException(409, "save it as an E-ink frame first")
+        host = _for_phones(request.headers.get("host", ""))
+        if host is None or not re.match(r"\d+\.\d+\.\d+\.\d+(:|$)", host):
+            raise HTTPException(409, "open this page with the server's IP address: the frame cannot look up names")
+        link = bloomin8.Link()
+        try:
+            link.serial, size, link.battery = bloomin8.connect(body.address, f"http://{host}", link.token, now_is())
+        except bloomin8.CannotConnect as e:
+            raise HTTPException(409, str(e)) from None
+        link.wakes_at = now_is() + bloomin8.FIRST_WAKE
+        if d.bloomin8 is None and d.player.cycle.display_seconds == config.default_display_seconds:
+            d.player.set_settings(display_seconds=bloomin8.DISPLAY_SECONDS)
+        devices.connected(id_, link, size)
+        return _json(devices.describe())
 
     # ---- notifications (Home Assistant; docs/notifications.md) ----
 

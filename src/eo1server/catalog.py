@@ -247,6 +247,10 @@ class Catalog:
     def _source_path(self, sf: SourceFile) -> Path:
         return self.config.uploads_dir / sf.path if sf.uploaded else self.config.photos_dir / sf.rel
 
+    def original(self, e: Entry) -> Path | None:
+        """The file itself, at its full size. None: a special day's scene, which has none."""
+        return self._source_path(e.source) if self.get(e.key) is e else None
+
     def look_again(self) -> None:
         """The scanner looks at once, or right after the scan it is doing."""
         self._scan_requested.set()

@@ -247,6 +247,8 @@ class Player:
         albums = {o.album for o, _ in today if o.album}
         for o, day in today:
             r = self.occasions.scene_for(o, day)
+            if r is not None and r.poster and self.kind is DeviceType.EINK:  # the scene standing still
+                r = Rendition(Kind.PICTURE, r.poster, 0, orientation=r.orientation)
             if r is not None and self._shows(r):
                 # A scene is no source file, but the cycle and the frame only need an id, a title and a rendition.
                 name = r.file.rsplit("/", 1)[-1].split(".", 1)[0]
@@ -407,6 +409,18 @@ class Player:
             if videos is not None or special_days is not None:
                 self._albums_version += 1  # something else can play now
             self._save_quietly()
+
+    # ---- a frame that sleeps between pictures (bloomin8.py) ----
+
+    def for_sleeper(self, early: float) -> tuple[Entry, float] | None:
+        """What such a frame shows now, and for how many seconds. It wakes for the next picture, so when the current one
+        has less than `early` seconds left, the next one starts now."""
+        with self._lock:
+            cur = self._now()
+            if cur and cur[0].remaining < early:
+                self.cycle.next()
+                cur = self._now()
+            return (cur[1], cur[0].remaining) if cur else None
 
     # ---- what the frame reads ----
 

@@ -41,7 +41,7 @@ ChairFrame-Server plays pictures and videos on the photo frames in one house, ov
 |---|---|---|---|
 | `eo1` | portrait, 1080×1920 | its own player, which polls the server | art, notifications, pictures, weather and sky pictures |
 | `lcd` | any | the ChairFrame Android app, or a browser at `/play?device=<id>` | art, notifications, pictures, clock, weather in the corner; with the app also web pages and night hours |
-| `eink` | any | as `lcd` | still pictures only |
+| `eink` | any | a Bloomin8 frame: it sleeps, and asks `/eink_pull` when it wakes (`docs/bloomin8.md`) | still pictures only; changes are seen at its next wake, often hours later |
 
 Two devices always exist: `eo1` and `landscape` (the first landscape frame). Never hard-code what a device can do:
 `GET /api/ui/devices` says it in `features` and `cannot`.
@@ -399,6 +399,7 @@ people's walls.
 | Reading and converting files | `library.py`, `media.py`, `render.py`, `catalog.py` |
 | Photos that were sent | `uploads.py`, `qrcard.py`, `static/add.html` |
 | Notifications: the queue, and how each device type shows one | `notify.py`, `notifiers.py` |
+| Bloomin8 frames, and pictures for e-ink | `bloomin8.py`, the two `/eink_` endpoints in `app.py` |
 | Pictures the server draws | `notecard.py`, `weathercard.py`, `skycard.py` |
 | Special days | `occasions.py`, `scenes/` |
 | The web UI, the player page | `static/index.html`, `static/play.html` (plain ES5, for old browsers) |
@@ -434,6 +435,7 @@ people's walls.
 | `docs/uploads.md` | Sending photos, and the QR code for phones |
 | `docs/notifications.md` | Notifications, weather and sky: every field |
 | `docs/play.md` | Devices and the player page |
+| `docs/bloomin8.md` | Bloomin8 e-ink frames |
 | `docs/frame-contract.md` | What the EO1 expects, and its file formats |
 | `docs/home-assistant.md` | The integration, with example automations |
 | `docs/design.md` | Why things are as they are |

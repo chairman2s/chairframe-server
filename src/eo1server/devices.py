@@ -12,6 +12,7 @@ import logging
 import os
 import random
 import re
+import secrets
 import threading
 import time
 import uuid
@@ -19,6 +20,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from .bloomin8 import Link
 from .catalog import Catalog
 from .config import Config
 from .features import FEATURES, TITLES, DeviceType, why_not
@@ -64,6 +66,7 @@ class Device:
     screen: str = ""  # "1280x800", as it last reported
     page: Page | None = None
     seen: tuple[str, float] | None = None  # (address, when); not saved
+    bloomin8: Link | None = None  # a Bloomin8 frame that was connected (bloomin8.py)
 
     @property
     def builtin(self) -> bool:
@@ -131,6 +134,8 @@ class Devices:
         d.new, d.screen = bool(r.get("new", False)), str(r.get("screen", ""))
         if p := r.get("page"):
             d.page = Page(str(p["id"]), str(p["url"]), str(p["tag"]), None if p["until"] is None else float(p["until"]))
+        if link := r.get("bloomin8"):
+            d.bloomin8 = Link.from_dict(link)
 
     def _save(self) -> None:
         """Call with the lock held."""
@@ -146,6 +151,7 @@ class Devices:
                     "new": d.new,
                     "screen": d.screen,
                     "page": asdict(d.page) if d.page else None,
+                    "bloomin8": d.bloomin8.to_dict() if d.bloomin8 else None,
                 }
                 for d in self._all.values()
             ],
@@ -229,6 +235,31 @@ class Devices:
         self._all[key] = d
         self._save()
         return d
+
+    # ---- Bloomin8 frames (bloomin8.py) ----
+
+    def with_token(self, token: str) -> Device | None:
+        with self._lock:
+            for d in self._all.values():
+                if d.bloomin8 and secrets.compare_digest(d.bloomin8.token.encode(), token.encode()):
+                    return d
+        return None
+
+    def connected(self, id_: str, link: Link, size: tuple[int, int]) -> None:
+        """This device is that frame from now on, and no other device is."""
+        with self._lock:
+            d = self.get(id_)
+            for other in self._all.values():
+                if other is not d and other.bloomin8 and other.bloomin8.serial == link.serial:
+                    other.bloomin8 = None
+            d.bloomin8, d.new = link, False
+            d.screen = f"{size[0]}x{size[1]}"
+            self._save()
+
+    def remember(self) -> None:
+        """After a change in a Link."""
+        with self._lock:
+            self._save()
 
     # ---- what people change ----
 
@@ -340,7 +371,8 @@ class Devices:
             "screen": d.screen or None,
             "address": last[0] if last else None,
             "seen_at": last[1] if last else None,
-            "play": None if p.kind is DeviceType.EO1 else f"/play?device={d.id}",
+            "play": None if p.kind is DeviceType.EO1 or d.bloomin8 else f"/play?device={d.id}",
+            "bloomin8": {"battery": d.bloomin8.battery, "wakes_at": d.bloomin8.wakes_at} if d.bloomin8 else None,
             "page": {"url": page.url, "tag": page.tag, "until": page.until} if page else None,
             "add_photos": why_not(p.kind, p.orientation, "notifications") is None,  # can show the QR code
             "features": p.features(),

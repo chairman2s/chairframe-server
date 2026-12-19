@@ -108,6 +108,10 @@ Changes:
 - `DELETE /api/ui/devices/{id}`: the device and its settings. Answers the list. 409 for a built-in one. A frame that
   still asks comes back as a new device.
 
+- `POST /api/ui/devices/{id}/bloomin8`: `{"address": "192.168.1.50"}` connects the Bloomin8 frame that is awake there
+  ([`bloomin8.md`](bloomin8.md)). Answers the list, where `bloomin8` is then `{"battery", "wakes_at"}` (else `null`). 409,
+  with the reason: not an E-ink device, the frame does not answer, or this page was opened by a name.
+
 422: a bad name, type or shape, or too many devices (40). 404: no such device.
 
 ## A page instead of the pictures

@@ -226,12 +226,21 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
       <div class="row">
         <label for="devType">Type</label>
         <select id="devType"></select>
-        <div class="small muted" id="devEink" hidden>It gets still pictures in their usual colours for now. Pictures made for the e-ink panel come later.</div>
+        <div class="small muted" id="devEink" hidden>For Bloomin8 frames. Add it here first, then connect it.</div>
       </div>
       <div class="row">
         <label for="devShape">Shape</label>
         <select id="devShape"><option value="landscape">Landscape</option><option value="portrait">Portrait</option></select>
         <div class="small muted">A frame plays the pictures and videos of its own shape.</div>
+      </div>
+      <div class="row" id="devB8" hidden>
+        <label for="devIp">Bloomin8 frame</label>
+        <div class="small muted" id="devB8Now"></div>
+        <div class="field">
+          <input id="devIp" type="text" inputmode="decimal" maxlength="15" autocomplete="off" placeholder="192.168.1.50" aria-label="The frame's IP address">
+          <button class="btn" type="button" id="devConnect">Connect</button>
+        </div>
+        <div class="small muted">Wake the frame with its button or the Bloomin8 app, type its IP address (the app shows it), and press Connect. It then gets its pictures from this server instead of Bloomin8's.</div>
       </div>
       <fieldset class="row" id="devFeatures">
         <legend>Features</legend>
@@ -1109,6 +1118,15 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
   let dev = null, devAt = 0, devEditing = null; // devEditing: the device in the form, {} for one to add, null: closed
   const typeTitle = (id) => { const t = dev && dev.types.find((x) => x.id === id); return t ? t.title : id; };
 
+  const wakes = (t) => (t * 1000 < Date.now() - 600000 ? "was due " : "") +
+    new Date(t * 1000).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" });
+  function showBloomin8(x) {
+    $("devB8").hidden = !x.id || x.type !== "eink";
+    const b = x.bloomin8;
+    $("devB8Now").textContent = b ? `Connected. Next picture: ${wakes(b.wakes_at)}. Changes here reach it then.` : "Not connected yet.";
+    $("devConnect").textContent = b ? "Connect again" : "Connect";
+  }
+
   function choose(id) {
     device = id;
     history.replaceState(null, "", "#" + encodeURIComponent(id));
@@ -1136,6 +1154,10 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
       const facts = [x.orientation === "landscape" ? "Landscape" : "Portrait"];
       if (x.screen) facts.push(x.screen.replace("x", "×"));
       facts.push(x.seen_at ? `seen ${ago(x.seen_at)}` : "not seen since the server started");
+      if (x.bloomin8) {
+        if (x.bloomin8.battery != null) facts.push(`battery ${x.bloomin8.battery} %`);
+        if (x.bloomin8.wakes_at) facts.push(`next picture ${wakes(x.bloomin8.wakes_at)}`);
+      }
       body.append(top, el("div", "small muted", facts.join(" · ")));
       if (x.play) {
         const a = el("a", "path muted", location.origin + x.play);
@@ -1168,6 +1190,7 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
     $("devType").replaceChildren(...dev.types.filter((t) => t.id !== "eo1" || x.id === "eo1").map((t) => { const o = el("option", "", t.title); o.value = t.id; return o; }));
     $("devType").value = x.type || "lcd"; $("devType").disabled = x.id === "eo1";
     $("devEink").hidden = $("devType").value !== "eink";
+    showBloomin8(x); $("devIp").value = x.bloomin8 && x.address || "";
     $("devShape").value = x.orientation || "landscape"; $("devShape").disabled = !!x.builtin;
     $("devRemove").hidden = !x.id || x.builtin;
     $("devFeatures").hidden = !x.id;
@@ -1253,6 +1276,18 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
     if (await devAct("DELETE", `/api/ui/devices/${encodeURIComponent(devEditing.id)}`)) closeDevice();
   });
   $("devType").addEventListener("change", () => { $("devEink").hidden = $("devType").value !== "eink"; });
+  $("devIp").addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); $("devConnect").click(); } });
+  $("devConnect").addEventListener("click", async () => {
+    const x = devEditing, address = $("devIp").value.trim(), b = $("devConnect");
+    if (!address) { banner("Type the frame's IP address."); $("devIp").focus(); return; }
+    b.disabled = true; b.textContent = "Connecting…";
+    const d = await devAct("POST", `/api/ui/devices/${encodeURIComponent(x.id)}/bloomin8`, { address });
+    b.disabled = false;
+    if (devEditing !== x) return;
+    if (d) devEditing = d.devices.find((y) => y.id === x.id);
+    showBloomin8(devEditing);
+    if (d) poll();
+  });
   $("devCancel").addEventListener("click", closeDevice);
   $("devAdd").addEventListener("click", () => { if (dev) openDevice({}); });
   $("devicesBtn").addEventListener("click", () => {
