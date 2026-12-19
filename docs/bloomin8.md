@@ -36,7 +36,7 @@ server tries for two minutes to reach it, so the frame only has to wake meanwhil
   address in the [BLOOMIN8 integration](https://github.com/ARPOBOT-BLOOMIN8/eink_canvas_home_assistant_component), so
   that has to be set up too, with the Bluetooth address and not the Wi-Fi one (the app shows it). It looks every 10
   seconds, and holds the signal longer each time the frame sleeps on. An ESPHome Bluetooth proxy near the frame helps if
-  it is out of reach. **No real frame has been woken like this yet:** the log of Home Assistant says what was sent.
+  it is out of reach. The log of Home Assistant says what was sent.
 - **By hand**, with the frame's button or its app.
 
 Each wake uses battery. The time of the next ordinary wake does not change.
@@ -59,7 +59,8 @@ whoever wants it without Home Assistant:
   `/run/dbus`, and a library like `bleak`.
 - The wake signal works like a button: connect, write `01` to characteristic `0xF001`, hold it, write `00`, and write to
   no other characteristic. Without the `00` the frame does not sleep again. The BLOOMIN8 integration 1.7.0 holds it for
-  1 ms, and a 13.3" frame (firmware 1.8.46) slept on; `custom_components/eo1bian/wake.py` holds it longer.
+  1 ms, and a 13.3" frame (firmware 1.8.46) slept on. It slept through 50 ms too, and woke at 200 ms, which is where
+  `custom_components/eo1bian/wake.py` starts.
 - The frame tells its Bluetooth address as `bt_mac` in `/deviceInfo`.
 - In the code it belongs where `ShowNow` in `bloomin8.py` waits for the frame. The rest stays as it is.
 

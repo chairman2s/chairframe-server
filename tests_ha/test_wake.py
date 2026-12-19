@@ -54,7 +54,7 @@ async def test_the_button_asks_the_server_and_wakes_the_frame(hass: HomeAssistan
     await hass.services.async_call("button", "press", {"entity_id": "button.stue_show_now"}, blocking=True)
     assert sent(aioclient_mock, "POST") == [("/api/ui/devices/stue/show", None)] and not presses
     await poll(hass, aioclient_mock, at("waking"))
-    assert presses == [(MAC, 0.05)]
+    assert presses == [(MAC, 0.2)]
 
 
 async def test_it_holds_longer_after_a_while(hass: HomeAssistant, aioclient_mock, presses):
@@ -66,11 +66,11 @@ async def test_it_holds_longer_after_a_while(hass: HomeAssistant, aioclient_mock
         await poll(hass, aioclient_mock, at("waking"))
         now.return_value = 110.0
         await again(hass, 22)
-        assert presses == [(MAC, 0.05)]
+        assert presses == [(MAC, 0.2)]
         for i in range(1, 5):
             now.return_value = 100.0 + 20 * i
             await again(hass, 22 + 11 * i)
-        assert [h for _, h in presses] == [0.05, 0.2, 0.5, 1.0, 1.0]
+        assert [h for _, h in presses] == [0.2, 0.5, 1.0, 1.0, 1.0]
     await poll(hass, aioclient_mock, at("sent"))
     assert len(presses) == 5
 
@@ -85,7 +85,7 @@ async def test_the_right_one_of_several(hass: HomeAssistant, aioclient_mock, pre
     vendor(hass, "192.168.1.99", "SN1")  # its address changed
     await start(hass, aioclient_mock, EINK)
     await poll(hass, aioclient_mock, at("waking"))
-    assert presses == [(MAC, 0.05)]
+    assert presses == [(MAC, 0.2)]
 
 
 async def test_without_an_address_it_says_so_once(hass: HomeAssistant, aioclient_mock, caplog, presses):
@@ -127,7 +127,7 @@ async def test_a_press_that_fails_is_tried_again_as_short(hass: HomeAssistant, a
         await poll(hass, aioclient_mock, at("waking"))
         time.monotonic.return_value = 120.0
         await again(hass, 22)
-    assert [c.args[2] for c in press.await_args_list] == [0.05, 0.05]
+    assert [c.args[2] for c in press.await_args_list] == [0.2, 0.2]
     assert "TimeoutError" in caplog.text
 
 
