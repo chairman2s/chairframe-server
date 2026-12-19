@@ -113,6 +113,10 @@ class Server:
         """The code that lets a phone add photos, on the frame's screen."""
         await self._call("POST", f"/api/ui/devices/{quote(device, safe='')}/qr", fields or None)
 
+    async def show_now(self, device: str) -> None:
+        """A frame that sleeps between pictures gets its picture as soon as it is awake (wake.py)."""
+        await self._call("POST", f"/api/ui/devices/{quote(device, safe='')}/show")
+
     async def image(self, path: str) -> bytes:
         url = media_url(self.base, path)
         if url is None:

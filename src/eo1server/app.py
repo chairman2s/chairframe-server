@@ -274,7 +274,7 @@ def create_app(
             devices.save()
 
     app = FastAPI(title="ChairFrame-Server", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-    app.state.catalog, app.state.player = catalog, player
+    app.state.catalog, app.state.player, app.state.devices = catalog, player, devices
     static = files("eo1server") / "static"
     play_page = (static / "play.html").read_bytes()
     play_version = hashlib.sha256(play_page).hexdigest()[:12]  # when it changes, open pages load the new one
@@ -393,6 +393,7 @@ def create_app(
         link = d.bloomin8
         if request.client:
             d.seen = (request.client.host, now)
+            link.asked_from = request.client.host
         if (level := bloomin8.battery(battery)) is not None:
             link.battery = level
         found = eink_offer(d)
@@ -467,11 +468,37 @@ def create_app(
             link.serial, size, link.battery = bloomin8.connect(body.address, f"http://{host}", link.token, now_is())
         except bloomin8.CannotConnect as e:
             raise HTTPException(409, str(e)) from None
+        link.address = body.address.strip()
         link.wakes_at = now_is() + bloomin8.FIRST_WAKE
         if d.bloomin8 is None and d.player.cycle.display_seconds == config.default_display_seconds:
             d.player.set_settings(display_seconds=bloomin8.DISPLAY_SECONDS)
         devices.connected(id_, link, size)
         return _json(devices.describe())
+
+    show_now = bloomin8.ShowNow()
+
+    @app.post("/api/ui/devices/{id_}/show", status_code=202)
+    def ui_show(id_: str) -> Response:
+        """Show now: sends the frame what its show is at, as soon as it is awake."""
+        d = chosen(id_)
+        if d.bloomin8 is None:
+            raise HTTPException(409, "only a connected Bloomin8 frame needs this")
+        if not (d.bloomin8.address or d.bloomin8.asked_from):  # connected before the server remembered it
+            raise HTTPException(409, "the server does not know the frame's address yet: connect it again")
+
+        def picture() -> Path | None:
+            found = eink_offer(d)
+            return config.cache_dir / "eink" / found[0] if found else None
+
+        def sent(name: str) -> None:
+            if d.bloomin8:
+                d.bloomin8.shown, d.bloomin8.offered = name, None
+                devices.remember()
+
+        show_now.start(d.bloomin8, picture, sent)
+        r = _json(devices.describe())
+        r.status_code = 202
+        return r
 
     # ---- notifications (Home Assistant; docs/notifications.md) ----
 
