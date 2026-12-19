@@ -109,8 +109,12 @@ Changes:
   still asks comes back as a new device.
 
 - `POST /api/ui/devices/{id}/bloomin8`: `{"address": "192.168.1.50"}` connects the Bloomin8 frame that is awake there
-  ([`bloomin8.md`](bloomin8.md)). Answers the list, where `bloomin8` is then `{"battery", "wakes_at"}` (else `null`). 409,
+  ([`bloomin8.md`](bloomin8.md)). Answers the list, where `bloomin8` is then
+  `{"battery", "wakes_at", "shown", "serial", "address", "show"}` (else `null`); `shown` is the `id` of the picture on its panel. 409,
   with the reason: not an E-ink device, the frame does not answer, or this page was opened by a name.
+- `POST /api/ui/devices/{id}/show` (202): Show now. The server sends the frame its picture as soon as it is awake, for at
+  most two minutes. `show` in the list is then `{"id", "state", "detail"}`, with the state `waking`, `sending`, `sent` or
+  `failed` (why: `detail`). 409: not a connected Bloomin8 frame.
 
 422: a bad name, type or shape, or too many devices (40). 404: no such device.
 

@@ -54,6 +54,9 @@ The other frames have the ones from the server, with their own name in the entit
 | `button.<frame>_show_qr_code` | The QR code for adding photos from a phone, for 5 minutes ([`uploads.md`](uploads.md)) |
 | `switch.<frame>_weather` | The weather in the corner: what `eo1bian.update_weather` sent last |
 
+A Bloomin8 frame also has `button.<frame>_show_now`: it wakes the frame over Bluetooth and changes its picture
+([`bloomin8.md`](bloomin8.md#show-now)).
+
 The server is polled every 10 s, the frame every 30 s. A frame that is away shows its entities as unavailable;
 the server's keep working.
 

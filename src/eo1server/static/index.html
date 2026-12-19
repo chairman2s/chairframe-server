@@ -271,7 +271,9 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
             <div class="btns">
               <button class="btn" id="prev" type="button" disabled>‹ Previous</button>
               <button class="btn primary" id="next" type="button" disabled>Next ›</button>
+              <button class="btn" id="showNow" type="button" hidden>Show now</button>
             </div>
+            <div class="small muted" id="showState" role="status" hidden></div>
           </div>
         </div>
         <div class="nextup" id="nextUp" hidden>
@@ -617,6 +619,7 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
       ? `A notification is over the art: ${on.title || on.message || "a picture"}${note.waiting ? ` (${note.waiting} more waiting)` : ""}`
       : note.waiting ? `${plural(note.waiting, "notification")} waiting for the frame` : "";
     for (const b of [$("prev"), $("next")]) b.disabled = !has || !!b.dataset.busy;
+    renderShowNow(status, has);
 
     $("nextUp").hidden = !nx;
     if (nx) {
@@ -1062,6 +1065,11 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
   loadOccasions();
 
   // ---- events ----
+  $("showNow").addEventListener("click", async () => {
+    const b = $("showNow"); b.dataset.busy = "1"; b.disabled = true;
+    await devAct("POST", `/api/ui/devices/${encodeURIComponent(device)}/show`);
+    delete b.dataset.busy; poll();
+  });
   $("next").addEventListener("click", () => act("POST", ofShow("/api/now/next"), null, $("next")).catch(() => {}));
   $("prev").addEventListener("click", () => act("POST", ofShow("/api/now/prev"), null, $("prev")).catch(() => {}));
   $("rescan").addEventListener("click", async () => {
@@ -1120,6 +1128,18 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
 
   const wakes = (t) => (t * 1000 < Date.now() - 600000 ? "was due " : "") +
     new Date(t * 1000).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" });
+  function renderShowNow(s, has) { // an e-ink frame sleeps: what plays here is not on it yet
+    const b = s.device && s.device.bloomin8, show = b && b.show;
+    $("showNow").hidden = $("showState").hidden = !b;
+    if (!b) return;
+    const busy = !!show && (show.state === "waking" || show.state === "sending");
+    $("showNow").disabled = !has || busy || !!$("showNow").dataset.busy;
+    const there = has && b.shown === s.now.id;
+    $("showState").textContent = busy ? (show.state === "waking" ? "Waking the frame. This can take a minute…" : "Sending it…")
+      : there ? (show && show.state === "sent" ? "Sent. The panel needs about half a minute." : "This is on the frame.")
+      : show && show.state === "failed" ? `It is not on the frame: ${show.detail}.`
+      : `The frame gets it when it wakes: ${wakes(b.wakes_at)}.`;
+  }
   function showBloomin8(x) {
     $("devB8").hidden = !x.id || x.type !== "eink";
     const b = x.bloomin8;

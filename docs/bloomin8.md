@@ -3,15 +3,15 @@
 A Bloomin8 frame runs on a battery and sleeps nearly always. It wakes at the time it was told, fetches a picture from the
 server, shows it and sleeps again. Everything stays on the home network; Bloomin8's cloud and its API token are not used.
 
-**No real frame has fetched a picture yet.** Reading its details is checked on a 13.3" one (firmware 1.8.46); the rest follows the maker's
+Fetching a picture and **Show now** are checked on a 13.3" one (firmware 1.8.46). What the server answers follows the
+maker's
 [Schedule Pull API](https://github.com/ARPOBOT-BLOOMIN8/eink_canvas_home_assistant_component/blob/main/docs/Schedule_Pull_API.md).
 
 ## Connecting one
 
 1. Open the web page **with the server's IP address**, like `http://192.168.1.13:8090`. The frame uses the same address.
 2. **Devices → Add device**: a name, the type **E-ink frame**, and how it hangs.
-3. Wake the frame with its button, the Bloomin8 app, or the **Wake (Bluetooth)** button of its Home Assistant integration
-   (1.7.0 or newer). It falls asleep again after about two minutes.
+3. Wake the frame with its button, or the Bloomin8 app. It falls asleep again after about two minutes.
 4. Type its IP address and press **Connect**. The first picture comes after about a minute and a half.
 
 This replaces the server the frame asked before, so pictures sent through Bloomin8's cloud no longer come. Its own app
@@ -22,9 +22,46 @@ To stop, turn off the upstream in the app. Removing the device here only means t
 
 - A picture stays for 6 hours, until you choose another time. The frame never wakes more often than every 10 minutes,
   and every wake uses battery.
-- A change in the web page (another album, next, a new photo) is seen when the frame wakes. The server cannot wake it.
+- A change in the web page (another album, next, a new photo) is seen when the frame wakes, or with **Show now**.
 - It shows still pictures of its own shape. Videos do not play, and special days show their scene standing still.
 - If the server's address changes, connect the frame again.
+
+## Show now
+
+**Show now** on the web page, or `button.<frame>_show_now` in Home Assistant, sends the frame what its show is at. The
+server tries for two minutes to reach it, so the frame only has to wake meanwhile:
+
+- **By itself, with Home Assistant.** The server does not use Bluetooth. The `eo1bian` integration (0.5.0 or newer) sees
+  that the server waits, and sends the frame a wake signal over Home Assistant's Bluetooth. It finds the frame's Bluetooth
+  address in the [BLOOMIN8 integration](https://github.com/ARPOBOT-BLOOMIN8/eink_canvas_home_assistant_component), so
+  that has to be set up too, with the Bluetooth address and not the Wi-Fi one (the app shows it). It looks every 10
+  seconds, and holds the signal longer each time the frame sleeps on. An ESPHome Bluetooth proxy near the frame helps if
+  it is out of reach. **No real frame has been woken like this yet:** the log of Home Assistant says what was sent.
+- **By hand**, with the frame's button or its app.
+
+Each wake uses battery. The time of the next ordinary wake does not change.
+
+```yaml
+# Another picture when the front door opens
+actions:
+  - action: button.press
+    target: {entity_id: button.bloomin8_next}
+  - action: button.press
+    target: {entity_id: button.bloomin8_show_now}
+```
+
+### Could the server wake the frame itself?
+
+Yes, if its machine had Bluetooth in range of the frame; the ZimaCube this was made for has none, so it is not built. For
+whoever wants it without Home Assistant:
+
+- Any Bluetooth LE adapter will do, such as a USB stick. The container needs the host's BlueZ, for instance by mounting
+  `/run/dbus`, and a library like `bleak`.
+- The wake signal works like a button: connect, write `01` to characteristic `0xF001`, hold it, write `00`, and write to
+  no other characteristic. Without the `00` the frame does not sleep again. The BLOOMIN8 integration 1.7.0 holds it for
+  1 ms, and a 13.3" frame (firmware 1.8.46) slept on; `custom_components/eo1bian/wake.py` holds it longer.
+- The frame tells its Bluetooth address as `bt_mac` in `/deviceInfo`.
+- In the code it belongs where `ShowNow` in `bloomin8.py` waits for the frame. The rest stays as it is.
 
 ## The pictures
 

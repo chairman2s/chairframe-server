@@ -63,6 +63,9 @@
       },
       "show_qr": {
         "name": "Show QR code"
+      },
+      "show_now": {
+        "name": "Show now"
       }
     },
     "number": {

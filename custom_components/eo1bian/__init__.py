@@ -16,6 +16,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.util import dt as dt_util
 
+from . import wake
 from .api import Eo1Error, Frame, Server
 from .const import CONF_FRAME, CONF_FRAME_TOKEN, CONF_NOTIFY_KEY, CONF_SERVER, DOMAIN, EO1, LANDSCAPE
 from .coordinator import Eo1ConfigEntry, Eo1Data, FrameCoordinator, ServerCoordinator
@@ -370,6 +371,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: Eo1ConfigEntry) -> bool:
 
     entry.runtime_data = data
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    wake.follow(hass, entry)
 
     @callback
     def follow() -> None:

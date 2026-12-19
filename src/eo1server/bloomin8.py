@@ -1,6 +1,6 @@
 """Bloomin8 e-ink frames (docs/bloomin8.md). The frame sleeps nearly always. It wakes at the time it was told, asks
 `GET /eink_pull` for a picture, shows it, reports to `GET /eink_signal`, and sleeps until the next time it was told.
-Here: what the frame is told, connecting one that is awake, and pictures made for its panel.
+Here: what the frame is told, connecting one that is awake, Show now, and pictures made for its panel.
 
 The maker's description of both sides, which is strict about the JPEG and the answers' headers:
 https://github.com/ARPOBOT-BLOOMIN8/eink_canvas_home_assistant_component/blob/main/docs/Schedule_Pull_API.md
@@ -12,18 +12,25 @@ import http.client
 import io
 import ipaddress
 import json
+import logging
 import os
 import secrets
-from dataclasses import dataclass, field
+import threading
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from PIL import Image, ImageEnhance, ImageFilter
 
 from .media import exif_orientation
 from .models import Orientation
 from .render import _fit_picture, _temp
+
+log = logging.getLogger(__name__)
 
 RECIPE = 1  # bump when picture() changes, so the frame gets its pictures again
 FIRST_WAKE = 90.0  # seconds after connecting: the first picture comes soon, and one sees that it works
@@ -34,10 +41,26 @@ AFTER_CHANGE = 15.0  # wake just after the show changes, not just before
 DISPLAY_SECONDS = 6 * 3600  # how long a picture stays, until someone chooses
 MAX_CROP = 0.15  # crop up to this much to fill the panel; a picture that needs more is shown whole
 TIMEOUT = 6.0
+SHOW_FOR = 120.0  # Show now: how long to wait for the frame to wake
+SHOW_EVERY = 2.0
+UPLOAD_TIMEOUT = 45.0  # it may answer only when the panel is done
 
 
 class CannotConnect(Exception):
     """For people: why."""
+
+
+class Asleep(CannotConnect):
+    """Nothing answers there."""
+
+
+@dataclass(frozen=True, slots=True)
+class Show:
+    """How far Show now has come. `id` is new each time, so Home Assistant knows when to wake the frame again."""
+
+    id: str
+    state: Literal["waking", "sending", "sent", "failed"] = "waking"
+    detail: str | None = None  # for people: why it failed
 
 
 @dataclass(slots=True)
@@ -50,6 +73,9 @@ class Link:
     wakes_at: float | None = None
     offered: tuple[str, str] | None = None  # (pull id, picture) it has not reported on yet
     shown: str = ""  # the picture on its panel
+    address: str = ""  # where it answered
+    asked_from: str = ""  # where it last asked from: its new address, or that of something in between
+    show: Show | None = None  # not saved
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -59,6 +85,8 @@ class Link:
             "wakes_at": self.wakes_at,
             "offered": self.offered,
             "shown": self.shown,
+            "address": self.address,
+            "asked_from": self.asked_from,
         }
 
     @classmethod
@@ -73,7 +101,20 @@ class Link:
             d.get("wakes_at"),
             (str(offered[0]), str(offered[1])) if offered else None,
             str(d.get("shown", "")),
+            str(d.get("address", "")),
+            str(d.get("asked_from", "")),
         )
+
+    def view(self) -> dict[str, Any]:
+        """For the web UI and Home Assistant. Never the token."""
+        return {
+            "battery": self.battery,
+            "wakes_at": self.wakes_at,
+            "shown": self.shown.split("-", 1)[0] or None,  # the id of what is on its panel
+            "serial": self.serial,
+            "address": self.address or None,
+            "show": {"id": self.show.id, "state": self.show.state, "detail": self.show.detail} if self.show else None,
+        }
 
 
 # ---- what the frame is told ----
@@ -131,24 +172,112 @@ def battery(value: Any) -> int | None:
     return n if 0 <= n <= 100 else None
 
 
-def _ask(ip: str, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
-    c = http.client.HTTPConnection(ip, 80, timeout=TIMEOUT)  # follows no redirect and uses no proxy
+def _ask(
+    ip: str,
+    method: str,
+    path: str,
+    body: dict[str, Any] | bytes | None = None,
+    kind: str = "application/json",
+    timeout: float = TIMEOUT,
+) -> dict[str, Any]:
+    c = http.client.HTTPConnection(ip, 80, timeout=timeout)  # follows no redirect and uses no proxy
     try:
-        data = None if body is None else json.dumps(body).encode()
-        c.request(method, path, data, {"Content-Type": "application/json"} if data else {})
+        data = json.dumps(body).encode() if isinstance(body, dict) else body
+        c.request(method, path, data, {"Content-Type": kind} if data else {})
         r = c.getresponse()
         got = r.read(64 * 1024)
     except (OSError, http.client.HTTPException):
-        raise CannotConnect("the frame does not answer: wake it with its button or its app, and try again") from None
+        raise Asleep("the frame does not answer: wake it with its button or its app, and try again") from None
     finally:
         c.close()
     try:
         answer = json.loads(got)
     except ValueError:
         answer = None
+    if r.status == 503:  # it is storing or drawing a picture
+        raise Asleep("the frame is busy: try again in a minute")
     if r.status != 200 or not isinstance(answer, dict):
         raise CannotConnect("something else than a Bloomin8 frame answers there")
     return answer
+
+
+# ---- show now ----
+
+
+class ShowNow:
+    """Sends a frame its picture without waiting for the time it was told. Someone has to wake it meanwhile: its button,
+    its app, or Home Assistant, which has Bluetooth and sees `show` in the list of devices."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._running: set[str] = set()  # serial numbers
+
+    def start(self, link: Link, picture: Callable[[], Path | None], sent: Callable[[str], None]) -> None:
+        """`picture`: what to send, asked for when the frame is awake. `sent`: it has this one now."""
+        with self._lock:
+            if link.serial in self._running:
+                return  # what is on then is what it gets
+            self._running.add(link.serial)
+            link.show = Show(uuid.uuid4().hex[:12])
+        threading.Thread(target=self._run, args=(link, link.show, picture, sent), name="show-now", daemon=True).start()
+
+    def _run(self, link: Link, show: Show, picture: Callable[[], Path | None], sent: Callable[[str], None]) -> None:
+        try:
+            sent(self._deliver(link, show, picture))
+            end = replace(show, state="sent")
+        except CannotConnect as e:
+            end = replace(show, state="failed", detail=str(e))
+        except Exception:
+            log.exception("show now")
+            end = replace(show, state="failed", detail="something went wrong: see the server's log")
+        with self._lock:  # together: whoever sees that it is done can start the next one
+            link.show = end
+            self._running.discard(link.serial)
+
+    def _deliver(self, link: Link, show: Show, picture: Callable[[], Path | None]) -> str:
+        end = time.monotonic() + SHOW_FOR
+        while True:
+            try:
+                link.address = self._find(link)
+                link.show = replace(show, state="sending")
+                path = picture()
+                if path is None:
+                    raise CannotConnect("there is nothing to show")
+                send(link.address, path)
+                return path.name
+            except Asleep:
+                link.show = show
+                if time.monotonic() > end:
+                    raise CannotConnect("the frame did not wake: wake it with its button, and try again") from None
+                time.sleep(SHOW_EVERY)
+
+    @staticmethod
+    def _find(link: Link) -> str:
+        """Where it is awake."""
+        other = False
+        for ip in dict.fromkeys(a for a in (link.address, link.asked_from) if a):
+            try:
+                if _ask(ip, "GET", "/deviceInfo", timeout=3.0).get("sn") == link.serial:
+                    return ip
+                other = True
+            except Asleep:
+                pass
+            except CannotConnect:
+                other = True
+        if other and link.address == link.asked_from:
+            raise CannotConnect("another device has the frame's address now: connect the frame again")
+        raise Asleep("it does not answer")
+
+
+def send(ip: str, path: Path) -> None:
+    """Puts the picture on the panel of a frame that is awake."""
+    name = f"chairframe{path.name[-6:]}"  # with _P.jpg or _L.jpg; one name, so they do not pile up on the frame
+    edge = uuid.uuid4().hex
+    head = f'--{edge}\r\nContent-Disposition: form-data; name="image"; filename="{name}"\r\n'
+    head += "Content-Type: image/jpeg\r\n\r\n"
+    body = head.encode() + path.read_bytes() + f"\r\n--{edge}--\r\n".encode()
+    where = f"/upload?filename={name}&gallery=default&show_now=1"
+    _ask(ip, "POST", where, body, f"multipart/form-data; boundary={edge}", UPLOAD_TIMEOUT)
 
 
 # ---- pictures for its panel ----

@@ -4,6 +4,7 @@ import http.client
 import io
 import json
 import threading
+import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -26,6 +27,7 @@ class Frame:
     def __init__(self, monkeypatch):
         self.info = {"sn": "ABC123", "width": 1200, "height": 1600, "battery": 81}
         self.settings, self.refuses = {}, False
+        self.awake, self.uploads = True, []
         frame = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -40,6 +42,11 @@ class Frame:
             def do_GET(self):
                 self.reply(frame.info if self.path == "/deviceInfo" else {})
 
+            def do_POST(self):
+                assert self.headers["Content-Type"].startswith("multipart/form-data; boundary=")
+                frame.uploads.append((self.path, self.rfile.read(int(self.headers["Content-Length"]))))
+                self.reply({"status": 100, "path": "/gallerys/default/"})
+
             def do_PUT(self):
                 assert self.path == "/upstream/pull_settings"
                 frame.settings = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -53,7 +60,7 @@ class Frame:
         real, port = http.client.HTTPConnection, self.http.server_port
 
         def to_frame(ip, _port, timeout):
-            return real("127.0.0.1", port if ip == "192.168.1.50" else 1, timeout=timeout)
+            return real("127.0.0.1", port if ip == "192.168.1.50" and frame.awake else 1, timeout=timeout)
 
         monkeypatch.setattr(bloomin8.http.client, "HTTPConnection", to_frame)
 
@@ -112,7 +119,15 @@ def test_connecting(env):
     id_ = add(client)
     assert devices(client)[id_]["bloomin8"] is None
     d = {x["id"]: x for x in connect(client, id_).json()["devices"]}[id_]
-    assert d["bloomin8"] == {"battery": 81, "wakes_at": clock() + 90} and d["screen"] == "1200x1600" and not d["play"]
+    assert d["bloomin8"] == {
+        "battery": 81,
+        "wakes_at": clock() + 90,
+        "shown": None,
+        "serial": "ABC123",
+        "address": "192.168.1.50",
+        "show": None,
+    }
+    assert d["screen"] == "1200x1600" and not d["play"]
     s = frame.settings
     assert s["upstream_on"] is True and s["upstream_url"] == SERVER and len(s["token"]) > 20
     assert datetime.fromisoformat(s["cron_time"]).timestamp() == clock() + 90
@@ -305,3 +320,92 @@ def test_connecting_it_to_another_device_moves_it(env):
     d = devices(client)
     assert d[a]["bloomin8"] is None and d[b]["bloomin8"]
     assert client.get("/eink_pull", headers={"X-Access-Token": old}).json()["status"] == 401
+
+
+def show_now(client, id_):
+    return client.post(f"/api/ui/devices/{id_}/show")
+
+
+def state_of(client, id_):
+    return devices(client)[id_]["bloomin8"]["show"]
+
+
+def wait_for(client, id_, *states):
+    end = time.monotonic() + 10
+    while time.monotonic() < end:
+        if (s := state_of(client, id_)) and s["state"] in states:
+            return s
+        time.sleep(0.01)
+    raise AssertionError(state_of(client, id_))
+
+
+@pytest.fixture
+def quick(monkeypatch):
+    monkeypatch.setattr(bloomin8, "SHOW_EVERY", 0.02)
+
+
+def test_show_now_waits_until_it_wakes(env, quick):
+    client, app, config, _, frame = env
+    photo(config, "A/one.jpg")
+    photo(config, "A/two.jpg")
+    app.state.fill()
+    id_ = add(client)
+    connect(client, id_)
+    frame.awake = False
+    r = show_now(client, id_)
+    assert r.status_code == 202
+    first = state_of(client, id_)
+    assert first["state"] == "waking"
+    show_now(client, id_)
+    assert state_of(client, id_)["id"] == first["id"]  # one at a time
+    client.post(f"/api/now/next?device={id_}")  # still asleep: it gets what is on when it wakes
+    on = client.get(f"/api/ui/status?device={id_}").json()["now"]["id"]
+    frame.awake = True
+    assert wait_for(client, id_, "sent", "failed") == {"id": first["id"], "state": "sent", "detail": None}
+    [(path, body)] = frame.uploads
+    assert path == "/upload?filename=chairframe_P.jpg&gallery=default&show_now=1"
+    jpeg = body[body.index(b"\r\n\r\n") + 4 : body.rindex(b"\r\n--")]
+    assert Image.open(io.BytesIO(jpeg)).size == (1200, 1600)
+    b = devices(client)[id_]["bloomin8"]
+    assert b["shown"] == on and b["serial"] == "ABC123" and b["address"] == "192.168.1.50"
+    assert pull(client, frame)["status"] == 204  # it has it already
+    show_now(client, id_)  # again, also when it is there: its app may have shown something else
+    assert wait_for(client, id_, "sent")["id"] != first["id"] and len(frame.uploads) == 2
+
+
+def test_show_now_gives_up(env, quick, monkeypatch):
+    client, app, config, _, frame = env
+    photo(config, "A/one.jpg")
+    app.state.fill()
+    id_ = add(client)
+    assert show_now(client, id_).status_code == 409 and show_now(client, "eo1").status_code == 409
+    connect(client, id_)
+    monkeypatch.setattr(bloomin8, "SHOW_FOR", 0.1)
+    frame.awake = False
+    show_now(client, id_)
+    assert "did not wake" in wait_for(client, id_, "failed")["detail"]
+    frame.awake, frame.info = True, frame.info | {"sn": "OTHER"}
+    show_now(client, id_)
+    assert "did not wake" in wait_for(client, id_, "failed")["detail"]  # it may have a new address
+    app.state.devices.get(id_).bloomin8.asked_from = "192.168.1.50"
+    show_now(client, id_)
+    assert "another device" in wait_for(client, id_, "failed")["detail"] and not frame.uploads
+
+
+def test_show_now_finds_its_new_address(env, quick):
+    client, app, config, *_ = env
+    photo(config, "A/one.jpg")
+    app.state.fill()
+    id_ = add(client)
+    connect(client, id_)
+    link = app.state.devices.get(id_).bloomin8
+    link.address, link.asked_from = "192.168.1.60", "192.168.1.50"  # the router gave it another one
+    show_now(client, id_)
+    assert wait_for(client, id_, "sent") and link.address == "192.168.1.50"
+
+
+def test_the_token_is_never_shown(env):
+    client, *_, frame = env
+    id_ = add(client)
+    connect(client, id_)
+    assert frame.settings["token"] not in client.get(f"/api/ui/status?device={id_}").text

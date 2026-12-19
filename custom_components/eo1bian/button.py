@@ -1,5 +1,5 @@
-"""Next and previous: on to the next item in the cycle, or back (a notification on screen is dismissed). And the QR code
-for adding photos from a phone."""
+"""Next and previous: on to the next item in the cycle, or back (a notification on screen is dismissed). The QR code
+for adding photos from a phone. And Show now, for a frame that sleeps between pictures."""
 
 from __future__ import annotations
 
@@ -22,6 +22,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: Eo1ConfigEntry, add: Add
         make: dict[str, Make] = {k: partial(Step, c, entry, k) for k in ("next", "previous")}
         if shown.view.get("add_photos"):  # not an older server, nor a frame that cannot show it
             make["show_qr"] = partial(ShowQr, c, entry, "show_qr")
+        if shown.view.get("bloomin8"):
+            make["show_now"] = partial(ShowNow, c, entry, "show_now")
         return make
 
     add_for_frames(entry, add, wanted)
@@ -47,3 +49,16 @@ class ShowQr(ServerEntity, ButtonEntity):
             await self.coordinator.server.show_qr(self._device)
         except Eo1Error as e:
             raise HomeAssistantError(str(e)) from e
+
+
+class ShowNow(ServerEntity, ButtonEntity):
+    @property
+    def available(self) -> bool:
+        return super().available and bool(self._shown.view.get("bloomin8"))
+
+    async def async_press(self) -> None:
+        try:
+            await self.coordinator.server.show_now(self._device)
+        except Eo1Error as e:
+            raise HomeAssistantError(str(e)) from e
+        await self.coordinator.async_request_refresh()  # it sees that the frame must wake (wake.py)
