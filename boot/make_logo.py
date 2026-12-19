@@ -1,62 +1,68 @@
 #!/usr/bin/env python3
 """Build the ChairFrame boot animation (bootanimation.zip) from the logo SVG.
 
-Renders chairframe-logo.svg, composes a portrait splash on white with a
-loading sweep, quantizes the frames, and writes a STORED zip padded to
-exactly ORIG bytes.
+part0 fades the logo in once; part1 loops with the drive wheel's hub
+spinning. The spin is done in the vector: every frame re-renders the SVG
+with only the hub group (id="hub") rotated about its centre, so everything else
+(chassis, tyre, footrest) is pixel-identical from frame to frame.
 
-Why the exact byte size: the frame's /system ext4 filesystem is full by
-design (no allocatable free blocks), so the file can only be replaced in
-place with one of the *same size and block count*. See README.md for how
-the zip is flashed.
+The zip is STORED and padded to exactly ORIG bytes, because the frame's
+/system ext4 is full by design and the file can only be replaced in place
+by one of the same size. See README.md.
 
 Requires: rsvg-convert (librsvg) and Pillow.  Run:  python3 make_logo.py
 """
-import os, io, sys, zipfile, hashlib, subprocess
-from PIL import Image, ImageChops, ImageDraw
+import io, math, os, re, sys, zipfile, hashlib, subprocess
+from concurrent.futures import ThreadPoolExecutor
+from PIL import Image, ImageChops
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SVG  = os.path.join(HERE, "chairframe-logo.svg")
 OUT  = os.path.join(HERE, "bootanimation.zip")
 
-W, H, FPS = 540, 1112, 20          # authored small; the panel scales it up
-ORIG = 446633                      # must equal the stock bootanimation.zip size
-N0, N1 = 5, 10                     # fade-in frames, loading-sweep frames
-BLUE = (0x2E, 0x9B, 0xE0)
+W, H, FPS = 1280, 800, 20      # exactly the screen (landscape, no rotation) -> no black bars
+ORIG = 446633                  # must equal the stock bootanimation.zip size
+N0, N1 = 4, 20                 # fade-in frames, spin frames (one full turn)
+RENDER = 2048                  # SVG render width before crop/scale
 
-# 1. render the vector logo to a crisp raster, trim its white margin
-png = subprocess.run(["rsvg-convert", "-w", "2048", "-h", "2048", "-b", "white", SVG],
-                     check=True, stdout=subprocess.PIPE).stdout
-logo = Image.open(io.BytesIO(png)).convert("RGB")
-bbox = ImageChops.difference(logo, Image.new("RGB", logo.size, (255, 255, 255))) \
+# The drive-wheel hub is the SVG group id="hub"; its rotation centre is in data-cx/data-cy.
+svg_src = open(SVG, encoding="utf-8").read()
+_hub = re.search(r'<g id="hub" data-cx="([0-9.]+)" data-cy="([0-9.]+)">', svg_src)
+HUB_TAG, HUB = _hub.group(0), (float(_hub.group(1)), float(_hub.group(2)))
+
+def svg_with_hub(angle):
+    return svg_src.replace(HUB_TAG, HUB_TAG[:-1] + f' transform="rotate({angle:.4f} {HUB[0]} {HUB[1]})">')
+
+def render(angle):
+    png = subprocess.run(["rsvg-convert", "-w", str(RENDER), "-b", "white"],
+                         input=svg_with_hub(angle).encode(), check=True,
+                         stdout=subprocess.PIPE).stdout
+    return Image.open(io.BytesIO(png)).convert("RGB")
+
+# One crop box and one scale for every frame, taken from the still logo.
+still = render(0)
+bbox = ImageChops.difference(still, Image.new("RGB", still.size, (255, 255, 255))) \
         .convert("L").point(lambda p: 255 if p > 12 else 0).getbbox()
-if bbox:
-    logo = logo.crop(bbox)
+TW = 420                       # logo width on screen, px
+TH = int((bbox[3] - bbox[1]) * TW / (bbox[2] - bbox[0]))
+POS = ((W - TW) // 2, (H - TH) // 2)
 
-def base_canvas():
+def compose(logo_render):
     c = Image.new("RGB", (W, H), (255, 255, 255))
-    tw = int(W * 0.86)
-    th = int(logo.height * tw / logo.width)
-    c.paste(logo.resize((tw, th), Image.LANCZOS), ((W - tw) // 2, int(H * 0.46) - th // 2))
-    return c, int(H * 0.46) - th // 2 + th
-
-def progress_bar(c, baseline, frac):
-    d = ImageDraw.Draw(c)
-    bw, bh, by = int(W * 0.5), 8, baseline + 120
-    bx = (W - bw) // 2
-    d.rounded_rectangle([bx, by, bx + bw, by + bh], radius=4, fill=(0xE3, 0xE8, 0xEF))
-    if frac > 0:
-        d.rounded_rectangle([bx, by, bx + int(bw * frac), by + bh], radius=4, fill=BLUE)
+    c.paste(logo_render.crop(bbox).resize((TW, TH), Image.LANCZOS), POS)
     return c
 
-# 2. compose frames: part0 fades the logo in, part1 loops the loading bar
-base, baseline = base_canvas()
+base = compose(still)
 frames = []
 for i in range(N0):
     frames.append(("part0", f"{i:03d}.png",
                    Image.blend(Image.new("RGB", (W, H), (255, 255, 255)), base, i / (N0 - 1))))
-for i in range(N1):
-    img = base.copy(); progress_bar(img, baseline, (i + 1) / N1)
+
+# clockwise (positive in SVG) = rolling forward; a full 360 so the gradient loops cleanly
+angles = [i * 360.0 / N1 for i in range(N1)]
+with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as ex:
+    spun = list(ex.map(lambda a: compose(render(a)), angles))
+for i, img in enumerate(spun):
     frames.append(("part1", f"{i:03d}.png", img))
 
 def build(entries, pad=0):
@@ -79,7 +85,6 @@ def quantize(colors):
         out.append((part, name, buf.getvalue()))
     return out
 
-# 3. largest palette that fits, then pad to EXACTLY ORIG bytes
 for colors in (128, 96, 64, 48, 32, 24):
     entries = quantize(colors)
     if len(build(entries)) <= ORIG - 128:
@@ -88,10 +93,11 @@ else:
     sys.exit("cannot fit under budget")
 
 deficit = ORIG - len(build(entries))
-overhead = 30 + len("zz_pad.bin") + 46 + len("zz_pad.bin")   # local + central hdr
+overhead = 30 + len("zz_pad.bin") + 46 + len("zz_pad.bin")   # local + central header
 final = build(entries, pad=deficit - overhead)
 assert len(final) == ORIG, f"size {len(final)} != {ORIG}"
 
 with open(OUT, "wb") as fh:
     fh.write(final)
-print(f"wrote {OUT}  size={len(final)}  sha256={hashlib.sha256(final).hexdigest()}  colors={colors}")
+print(f"wrote {OUT}  size={len(final)}  sha256={hashlib.sha256(final).hexdigest()}  "
+      f"colors={colors}  frames={len(frames)}")
