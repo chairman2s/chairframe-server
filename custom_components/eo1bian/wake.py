@@ -21,7 +21,7 @@ _LOGGER = logging.getLogger(__name__)
 
 BLOOMIN8 = "bloomin8_eink_canvas"
 WAKE_LINE = "0000f001-0000-1000-8000-00805f9b34fb"  # 1 holds it, 0 lets go. Write to no other one.
-HOLD_S = (0.05, 0.2, 0.5, 1.0)  # longer each time the frame sleeps on
+HOLD_S = (0.2, 0.5, 1.0)  # longer each time the frame sleeps on. The one above slept through 0.05 and woke at 0.2.
 AGAIN_S = 15  # after the last try ended: a frame that wakes needs some seconds to be on the network
 CONNECT_S = 20
 
