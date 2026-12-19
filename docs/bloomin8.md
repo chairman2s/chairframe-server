@@ -1,0 +1,50 @@
+# Bloomin8 e-ink frames
+
+A Bloomin8 frame runs on a battery and sleeps nearly always. It wakes at the time it was told, fetches a picture from the
+server, shows it and sleeps again. Everything stays on the home network; Bloomin8's cloud and its API token are not used.
+
+**No real frame has fetched a picture yet.** Reading its details is checked on a 13.3" one (firmware 1.8.46); the rest follows the maker's
+[Schedule Pull API](https://github.com/ARPOBOT-BLOOMIN8/eink_canvas_home_assistant_component/blob/main/docs/Schedule_Pull_API.md).
+
+## Connecting one
+
+1. Open the web page **with the server's IP address**, like `http://192.168.1.13:8090`. The frame uses the same address.
+2. **Devices → Add device**: a name, the type **E-ink frame**, and how it hangs.
+3. Wake the frame with its button, the Bloomin8 app, or the **Wake (Bluetooth)** button of its Home Assistant integration
+   (1.7.0 or newer). It falls asleep again after about two minutes.
+4. Type its IP address and press **Connect**. The first picture comes after about a minute and a half.
+
+This replaces the server the frame asked before, so pictures sent through Bloomin8's cloud no longer come. Its own app
+and the Home Assistant integration still work; a picture sent with them stays until the frame wakes next time.
+To stop, turn off the upstream in the app. Removing the device here only means that it gets no pictures.
+
+## What to expect
+
+- A picture stays for 6 hours, until you choose another time. The frame never wakes more often than every 10 minutes,
+  and every wake uses battery.
+- A change in the web page (another album, next, a new photo) is seen when the frame wakes. The server cannot wake it.
+- It shows still pictures of its own shape. Videos do not play, and special days show their scene standing still.
+- If the server's address changes, connect the frame again.
+
+## The pictures
+
+They are made from the original file when the frame asks:
+
+- Exactly the panel's size (1200×1600 or 480×800), which the frame tells when it is connected.
+- Cropped to fill the panel if that cuts at most 15 % (a 2:3 photo). A photo that needs more, like a phone's 9:16, is shown
+  whole over its own blurred edges.
+- A little brighter and stronger in colour, since the panel has no light and looks darker than a screen. The numbers come from
+  [eink-optimize](https://github.com/fwmone/eink-optimize), tuned by eye on this frame: `_brighter` in `bloomin8.py`. After
+  changing them, raise `RECIPE`.
+- Ordinary full colour. The frame makes the dots for its six inks itself.
+- Baseline JPEG, always stored upright. A landscape picture is turned 90° clockwise and its name ends in `_L.jpg`, and the
+  frame turns it back; a portrait one ends in `_P.jpg`.
+
+## What the frame asks
+
+Both with the header `X-Access-Token`, a token the server makes when it connects the frame.
+
+- `GET /eink_pull?device_id=&pull_id=&cron_time=&battery=`: answers HTTP 200 always, with `status` 200 and
+  `data.image_url`, or `status` 204 when the frame already shows the right picture. `data.next_cron_time` (UTC) is when to
+  wake. It is always there: without it the frame would stop for good.
+- `GET /eink_signal?pull_id=&success=1`: the frame shows the picture. Until it says so, it is offered the same one again.

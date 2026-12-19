@@ -6,8 +6,8 @@ is on screen and for how long.
 ## Language
 
 **Frame**:
-A screen that shows pictures: the EO1 running eo1bian, or an Android frame running the ChairFrame app. It shows
-whatever the server says is current.
+A screen that shows pictures: the EO1 running eo1bian, an Android frame running the ChairFrame app, or a Bloomin8
+e-ink frame. It shows whatever the server says is current; an e-ink frame sleeps in between, and asks when it wakes.
 _Avoid_: Display, screen, client
 
 **Device**:

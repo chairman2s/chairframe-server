@@ -6,7 +6,7 @@ A self-hosted picture and video server for the photo frames in the house: an Ele
 - **Streaming:** the frame streams art over the LAN instead of storing it all on its 488 MB storage.
 - **Albums:** folders of photos and videos become albums.
 - **Devices:** every frame has its own albums, timing and features: the EO1, Android frames, anything with a browser
-  ([`docs/play.md`](docs/play.md)).
+  ([`docs/play.md`](docs/play.md)), and Bloomin8 e-ink frames ([`docs/bloomin8.md`](docs/bloomin8.md)).
 - **Portrait and landscape:** each file plays only on frames of its own shape: portrait on the EO1, landscape on
   other frames, through the player page at `/play` ([`docs/play.md`](docs/play.md)). Square files are rejected.
 - **Adding photos:** from a phone, through a QR code on the frame, or from another program over HTTP
@@ -92,6 +92,7 @@ weather and pages for the others. See
 | `notify.py`, `notifiers.py`, `notecard.py` | The notification queue; how each type of device shows one; the picture of one over the art |
 | `frame_agent.py` | Asks the frame's own agent to do something (look again now) |
 | `uploads.py`, `qrcard.py` | Photos sent by phones and programs; the picture with the QR code |
+| `bloomin8.py` | Bloomin8 e-ink frames: when they wake, connecting one, and pictures for their panel |
 | `overlay.py` | The weather for the player page's corner, beside its clock |
 | `player.py` | Album switches, settings, and the JSON for the frame and the web UI |
 | `app.py` | The HTTP endpoints ([`frame-contract.md`](docs/frame-contract.md), [`web-api.md`](docs/web-api.md)) |
