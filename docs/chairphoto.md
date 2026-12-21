@@ -5,6 +5,10 @@ ChairPhoto is the house's desktop photo organizer. It will publish photos to Cha
 ChairPhoto uploads one JPEG per shape. This page lists what it needs from the server. S1–S4 are wanted for the first
 version, and S5 is for later.
 
+**Status:** S1–S4 are built: [`uploads.md`](uploads.md#for-one-shape-of-frame-and-a-title-of-its-own) and
+[`web-api.md`](web-api.md#get-apiuiinfo) describe them as they are. One difference from S3 below: `title` in an upload's
+answer stays what the frames call the file, never `null`, as before; the title it was sent with is `own_title`.
+
 Every request is optional for ChairPhoto. It asks `GET /api/ui/info` (S4) what the server can do, and on a server
 without a feature it falls back as described under each one. Nothing here changes how phone uploads, the QR code or the
 library folder work.

@@ -61,26 +61,43 @@ curl -H "Authorization: Bearer $KEY" -T sea.jpg http://192.168.1.13:8090/api/alb
 Answers 201, or 200 with `"unchanged": true` when exactly this file is there already:
 
 ```json
-{"id": "3f1c…", "album": "Trips", "name": "sea.jpg", "title": "sea", "size": 812345, "sha256": "9b74…",
- "status": "waiting", "detail": null, "kind": "picture", "orientation": "portrait", "preview": null,
+{"id": "3f1c…", "album": "Trips", "name": "sea.jpg", "title": "sea", "own_title": null, "shape": null, "size": 812345,
+ "sha256": "9b74…", "status": "waiting", "detail": null, "kind": "picture", "orientation": "portrait", "preview": null,
  "frames": [{"id": "eo1", "name": "EO1"}], "unchanged": false}
 ```
 
 - `status`: `waiting` while the server converts it, then `ready`, or `rejected` with the reason in `detail`.
 - `frames`: the ones that can play it: of its shape, and with the album switched on. Empty is not an error.
 - `sha256` is of the file as it was sent. Compare it to send only what is new or changed.
+- `title`: what the frames call it. `own_title` and `shape`: what it was sent with, or `null` (below).
+
+### For one shape of frame, and a title of its own
+
+`PUT` and `POST` take two optional query parameters:
+
+- `shape=9x16`: the file is for frames of this shape (two whole numbers from 1 to 100 that are not equal). It plays only
+  on a screen whose width ÷ height is within 2% of it: 9x16 on the EO1 (1080×1920), 3x4 on a 1200×1600 e-ink frame,
+  16x10 on a 1280×800 screen. A file without a shape plays on every frame of its orientation. A shape no frame has is
+  kept and plays nowhere until one turns up; `frames` is then empty. So one photo can be sent once per shape, each cut
+  for its frames, and no frame shows a cut meant for another.
+- `title=Sunset`: what the frames call it, at most 200 characters, instead of the name.
+
+A `PUT` says everything about the file: without `shape` or `title`, it has none, even when the file is the same as
+before. A `POST` of a file that is there already keeps what it had, unless it sends a shape or a title. Which sizes the
+frames have: `width` and `height` in `GET /api/ui/devices`. Whether a server can do this: `GET /api/ui/info`
+([`web-api.md`](web-api.md#get-apiuiinfo)) lists `shape` and `title`.
 
 | Error | |
 |---|---|
 | 401 | Wrong or missing key |
 | 404 | No such album: create it first, so a typing mistake does not make one |
 | 413 | Bigger than `MAX_UPLOAD_MB` (500) |
-| 422 | A bad name, or a file that cannot play: `square`, `too long` (videos over a minute), unreadable, an unknown ending |
+| 422 | A bad name, shape or title, or a file that cannot play: `square`, `too long` (videos over a minute), unreadable, an unknown ending |
 | 503 | The server has no `NOTIFY_KEY` |
 | 507 | The server's disk is nearly full: it keeps 1 GB free |
 
 Names: up to 60 characters for an album and 180 for a photo, not starting with `.` or `~`, and without `/ \ : * ? " < > |`. The
-photo's name without its ending is its title on the frame.
+photo's name without its ending is its title on the frame, unless it was sent with a `title`.
 
 Which files play on which frame, and what they are converted to: [`play.md`](play.md) and [`agent-guide.md`](agent-guide.md).
 

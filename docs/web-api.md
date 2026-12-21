@@ -86,7 +86,7 @@ Photos sent from phones and programs, and the QR code: [`uploads.md`](uploads.md
 {
   "devices": [
     {"id": "landscape", "name": "Living room", "type": "lcd", "orientation": "landscape", "new": false, "builtin": true,
-     "screen": "1280x800", "address": "192.168.1.206", "seen_at": 1797530000.0, "play": "/play?device=landscape",
+     "screen": "1280x800", "width": 1280, "height": 800, "display": "colour", "address": "192.168.1.206", "seen_at": 1797530000.0, "play": "/play?device=landscape",
      "add_photos": true,
      "features": {"videos": true, "living": false, "special_days": true, "notifications": true, "clock": true,
                   "weather": true, "night": true, "dashboard": true},
@@ -98,6 +98,8 @@ Photos sent from phones and programs, and the QR code: [`uploads.md`](uploads.md
 ```
 
 - `features`: what is switched on and works on this type. `cannot`: why the others do not.
+- `width`, `height`: the screen as the frame last reported it (`screen`), else the type's usual size (the EO1's
+  1080×1920, which it never reports). `null` when neither is known. `display`: `eink` or `colour`.
 - `new`: it came by itself and nobody has changed it yet. `seen_at` and `address` are kept in memory only.
 - `builtin`: `eo1` and `landscape`, which are always there ([`play.md`](play.md#which-device-a-frame-is)).
 
@@ -117,6 +119,18 @@ Changes:
   `failed` (why: `detail`). 409: not a connected Bloomin8 frame.
 
 422: a bad name, type or shape, or too many devices (40). 404: no such device.
+
+## `GET /api/ui/info`
+
+What this server is and can do, for a program that also works with older ones:
+
+```json
+{"name": "ChairFrame-Server", "version": "0.1.0", "features": ["sizes", "shape", "title"]}
+```
+
+`features` are fixed names, added when something new ships and never renamed: `sizes` (every device has `width`,
+`height` and `display`), `shape` and `title` (an upload can say which frames it is for and what it is called,
+[`uploads.md`](uploads.md#for-one-shape-of-frame-and-a-title-of-its-own)). 404: an older server, which has none of them.
 
 ## A page instead of the pictures
 

@@ -20,8 +20,8 @@ from . import __version__, offline
 from .catalog import Catalog, Entry, Status, can_live
 from .config import Config
 from .cycle import Cycle, Now
-from .features import FEATURES, DeviceType, why_not
-from .models import Kind, Orientation, Rendition, SourceFile
+from .features import FEATURES, USUAL_SIZE, DeviceType, why_not
+from .models import Kind, Orientation, Rendition, Shape, SourceFile
 from .notifiers import NOTIFIERS, Notifier
 from .notify import Note, Notes
 from .occasions import Occasions
@@ -84,6 +84,7 @@ class Player:
         self._frame: tuple[str, float] | None = None  # (address, when) of the last frame poll; not saved
         self.notes = Notes(clock)  # not saved either: a restart forgets them
         self._note_shown: Note | None = None  # the notification the cycle is held for
+        self._screen: tuple[int, int] | None = None  # as the frame last reported it (devices.py)
 
     # ---- state.json ----
 
@@ -176,6 +177,18 @@ class Player:
                     self.notes.clear()
                     self._note_step(start=False)
 
+    @property
+    def size(self) -> tuple[int, int] | None:
+        """The screen's width and height: as reported, else the type's usual size. None: not known."""
+        return self._screen or USUAL_SIZE.get(self.kind)
+
+    def set_screen(self, size: tuple[int, int] | None) -> None:
+        with self._lock:
+            if size != self._screen:
+                self._screen = size
+                self._albums_version += 1  # files of another shape may play now
+                self._synced = None
+
     def has(self, feature: str) -> bool:
         """Switched on, and this device can do it."""
         on = {
@@ -198,15 +211,21 @@ class Player:
     def _plays(self, e: Entry) -> bool:
         """Ready, the shape of this show's screen, and something the device can show."""
         r = e.rendition
-        return e.status is Status.READY and r is not None and self._shows(r)
+        return e.status is Status.READY and r is not None and self._shows(r) and self._fits(e.source)
+
+    def _fits(self, sf: SourceFile) -> bool:
+        """A file sent for one shape of frame plays only on screens of that shape."""
+        shape = self.catalog.label(sf.rel).shape if sf.uploaded else None
+        return shape is None or shape.fits(self.size)
 
     def _shows(self, r: Rendition) -> bool:
         return r.orientation is self.orientation and (r.kind is not Kind.VIDEO or self.has("videos"))
 
-    def would_play(self, kind: Kind, orientation: Orientation, album: str) -> bool:
+    def would_play(self, kind: Kind, orientation: Orientation, album: str, shape: Shape | None = None) -> bool:
         """Whether a file like this can come up here (on its special day, if the album has one)."""
         return (
             orientation is self.orientation
+            and (shape is None or shape.fits(self.size))
             and (kind is not Kind.VIDEO or self.has("videos"))
             and (self._enabled(album) or album in self.occasions.claimed_albums())
         )
@@ -458,7 +477,10 @@ class Player:
             return state if note is None else self._with_note(state, note)
 
     def _item(self, e: Entry) -> dict[str, Any]:
-        return _frame_item(e, still=self._still(e))
+        return _frame_item(e, self.catalog.title(e.source), still=self._still(e))
+
+    def _ui(self, e: Entry, now: Now | None = None) -> dict[str, Any]:
+        return _ui_item(e, self.catalog.title(e.source), now, still=self._still(e))
 
     def playlist(self) -> dict[str, Any]:
         """GET /api/frame/playlist: the offline copy (pictures only, within the budget; see ADR 0001)."""
@@ -468,7 +490,7 @@ class Player:
             transition = self.transition
         items = []
         for e in chosen:
-            item = _frame_item(e, still=True)
+            item = _frame_item(e, self.catalog.title(e.source), still=True)
             item.update(duration=duration, size=e.rendition.size if e.rendition else 0)
             items.append(item)
         return {"items": items, "source": {"name": "chairframe-server", "shuffle": True}, "transition": transition}
@@ -497,7 +519,7 @@ class Player:
             items.append(
                 {
                     "id": e.key,
-                    "title": e.source.title,
+                    "title": self.catalog.title(e.source),
                     "album": e.source.album,
                     "preview": media_url(e.rendition.file),
                     "on": on,
@@ -540,8 +562,8 @@ class Player:
         work, waiting = self.catalog.work()
         return {
             "orientation": self.orientation.value,
-            "now": _ui_item(cur[1], cur[0], still=self._still(cur[1])) if cur else None,
-            "next": _ui_item(nxt, still=self._still(nxt)) if nxt is not None and nxt.status is Status.READY else None,
+            "now": self._ui(cur[1], cur[0]) if cur else None,
+            "next": self._ui(nxt) if nxt is not None and nxt.status is Status.READY else None,
             "albums": [
                 {"name": name, "enabled": albums_on.get(name, True), "occasion": owners.get(name), **c}
                 for name, c in sorted(counts.items())
@@ -578,12 +600,12 @@ class Player:
         }
 
 
-def _frame_item(e: Entry, *, still: bool = False) -> dict[str, Any]:
+def _frame_item(e: Entry, title: str, *, still: bool = False) -> dict[str, Any]:
     r = e.rendition if still else e.shown
     assert r is not None
     # a living photo has its own id, so a frame showing the still notices
     key = e.source.living_key if r is e.living else e.key
-    item: dict[str, Any] = {"id": key, "title": e.source.title}
+    item: dict[str, Any] = {"id": key, "title": title}
     if r.kind is Kind.VIDEO:
         item["type"] = "video"
         item["native"] = {"url": media_url(r.file)}
@@ -595,12 +617,12 @@ def _frame_item(e: Entry, *, still: bool = False) -> dict[str, Any]:
     return item
 
 
-def _ui_item(e: Entry, now: Now | None = None, *, still: bool = False) -> dict[str, Any]:
+def _ui_item(e: Entry, title: str, now: Now | None = None, *, still: bool = False) -> dict[str, Any]:
     r = e.rendition if still else e.shown
     assert r is not None
     d: dict[str, Any] = {
         "id": e.key,
-        "title": e.source.title,
+        "title": title,
         "album": e.source.album,
         "kind": r.kind.value,
         "living": e.living is not None and not still,

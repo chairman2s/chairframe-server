@@ -64,6 +64,48 @@ class MediaInfo:
 
 
 @dataclass(frozen=True, slots=True)
+class Shape:
+    """The shape of frame an uploaded file is for, such as 9:16. It plays only on screens of nearly that shape."""
+
+    width: int
+    height: int
+
+    TOLERANCE = 0.02  # how far a screen's width ÷ height may be from the shape's
+
+    @classmethod
+    def parse(cls, text: str) -> Shape:
+        """From "9x16": two whole numbers from 1 to 100, not equal. ValueError otherwise."""
+        w, sep, h = text.strip().lower().partition("x")
+        if not (sep and w.isdecimal() and h.isdecimal()) or len(w) > 3 or len(h) > 3:
+            raise ValueError(text)
+        shape = cls(int(w), int(h))
+        if not (1 <= shape.width <= 100 and 1 <= shape.height <= 100) or shape.width == shape.height:
+            raise ValueError(text)
+        return shape
+
+    def fits(self, size: tuple[int, int] | None) -> bool:
+        """Whether a screen of this size (width, height) is this shape. An unknown size is none."""
+        if not size or size[0] <= 0 or size[1] <= 0:
+            return False
+        want = self.width / self.height
+        return abs(size[0] / size[1] - want) <= want * self.TOLERANCE
+
+    def __str__(self) -> str:
+        return f"{self.width}x{self.height}"
+
+
+@dataclass(frozen=True, slots=True)
+class Label:
+    """What a program said about a file it sent, besides the file itself (docs/uploads.md)."""
+
+    shape: Shape | None = None
+    title: str | None = None
+
+
+NO_LABEL = Label()
+
+
+@dataclass(frozen=True, slots=True)
 class SourceFile:
     """A file in the library. `rel` is its path relative to the library root, with forward slashes. One that was sent
     to the server has UPLOADED before its path in the uploads folder."""

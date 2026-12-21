@@ -88,8 +88,14 @@ time.
 _Avoid_: Skip, back
 
 **Title**:
-The name shown on the frame for a source file, taken from its filename with underscores as spaces.
+The name shown on the frame for a source file, taken from its filename with underscores as spaces. An added photo can
+be sent with a title of its own instead.
 _Avoid_: Caption, label, name
+
+**Frame shape**:
+The proportions an added photo was cut for, such as 9:16. It plays only on frames whose screen has nearly those
+proportions; one without a frame shape plays on every frame of its orientation.
+_Avoid_: Aspect ratio, format, crop
 
 **Offline copy**:
 The pictures the frame keeps in its own storage to play when it cannot reach the server.

@@ -24,7 +24,7 @@ from pathlib import Path
 from . import library, living, media
 from . import render as render_mod
 from .config import Config
-from .models import Kind, MediaInfo, Orientation, Rejection, RejectReason, Rendition, SourceFile
+from .models import NO_LABEL, Kind, Label, MediaInfo, Orientation, Rejection, RejectReason, Rendition, SourceFile
 
 log = logging.getLogger(__name__)
 
@@ -102,6 +102,7 @@ class Catalog:
         self.probe, self.check, self._render, self._clock = probe, check, render, clock
         self._lock = threading.RLock()
         self._entries: dict[str, Entry] = {}
+        self._labels: dict[str, Label] = {}  # rel -> what the program that sent it said (uploads.py)
         self._albums: set[str] = set()
         self._queue: queue.PriorityQueue[tuple[int, int, str]] = queue.PriorityQueue()
         self._seq = 0
@@ -127,6 +128,21 @@ class Catalog:
     def entries(self) -> list[Entry]:
         with self._lock:
             return list(self._entries.values())
+
+    def label(self, rel: str) -> Label:
+        return self._labels.get(rel, NO_LABEL)
+
+    def title(self, sf: SourceFile) -> str:
+        """What people see a file called: the title it was sent with, else its name."""
+        return self.label(sf.rel).title or sf.title
+
+    def set_labels(self, labels: dict[str, Label]) -> None:
+        """Every uploaded file's label at once, keyed by rel."""
+        labels = {k: v for k, v in labels.items() if v != NO_LABEL}
+        with self._lock:
+            if labels != self._labels:
+                self._labels = labels
+                self.version += 1
 
     def albums(self) -> list[str]:
         with self._lock:

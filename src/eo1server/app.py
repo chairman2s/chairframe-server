@@ -15,6 +15,7 @@ import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime
+from functools import partial
 from importlib.resources import files
 from pathlib import Path
 from typing import Any, Literal
@@ -25,12 +26,12 @@ from fastapi.responses import FileResponse, HTMLResponse, Response
 from PIL import Image
 from pydantic import AwareDatetime, BaseModel, Field, model_validator
 
-from . import bloomin8, frame_agent, notify, overlay, qrcard, skycard, uploads, weathercard
+from . import __version__, bloomin8, frame_agent, notify, overlay, qrcard, skycard, uploads, weathercard
 from .catalog import Catalog, NotAPhoto, Status
 from .config import Config
 from .devices import BadDevice, Device, Devices, UnknownDevice
-from .features import DeviceType, why_not
-from .models import Orientation
+from .features import SERVER_FEATURES, DeviceType, why_not
+from .models import NO_LABEL, Label, Orientation
 from .notifiers import NOTIFIERS
 from .occasions import BadOccasion
 from .player import MAX_DISPLAY, MAX_TRANSITION, MIN_DISPLAY, MIN_TRANSITION, Player, UnknownAlbum
@@ -628,7 +629,7 @@ def create_app(
             raise HTTPException(422, str(e)) from None
 
     def upload_view(s: uploads.Stored) -> dict[str, Any]:
-        sf, e = s.source, catalog.get(s.source.key)
+        sf, e, label = s.source, catalog.get(s.source.key), s.label
         kind, shape = (s.info.kind, s.info.orientation) if s.info else (None, None)
         if e and e.rendition:
             kind, shape = e.rendition.kind, e.rendition.orientation
@@ -637,13 +638,16 @@ def create_app(
             frames = [
                 {"id": d.id, "name": d.name}
                 for d in devices.all()
-                if (d.screen or not d.builtin or d.player is player) and d.player.would_play(kind, shape, sf.album)
+                if (d.screen or not d.builtin or d.player is player)
+                and d.player.would_play(kind, shape, sf.album, label.shape)
             ]
         return {
             "id": sf.key,
             "album": sf.album,
             "name": sf.path.split("/", 1)[1],
-            "title": sf.title,
+            "title": label.title or sf.title,
+            "own_title": label.title,
+            "shape": str(label.shape) if label.shape else None,
             "size": sf.size,
             "sha256": s.sha256,
             "status": (e.status if e else Status.WAITING).value,
@@ -654,8 +658,8 @@ def create_app(
             "frames": frames,
         }
 
-    async def receive(request: Request, album: str, name: str, *, replace: bool) -> Response:
-        """The body is the file itself."""
+    async def receive(request: Request, album: str, name: str, *, replace: bool, label: Label | None) -> Response:
+        """The body is the file itself. label None: keep the one the same file has already."""
         try:
             name = uploads.photo_name(name)
             album = await run_in_threadpool(album_of, album)
@@ -672,7 +676,9 @@ def create_app(
                         await run_in_threadpool(f.write, chunk)
                 if not got:
                     raise HTTPException(422, "the body is empty: send the file itself")
-                stored = await run_in_threadpool(sent_here.store, album, path, digest.hexdigest(), replace=replace)
+                stored = await run_in_threadpool(
+                    partial(sent_here.store, album, path, digest.hexdigest(), replace=replace, label=label)
+                )
         except uploads.BadUpload as e:
             raise HTTPException(413 if str(e).startswith("too big") else 422, str(e)) from None
         except (uploads.NoRoom, OSError) as e:
@@ -707,19 +713,37 @@ def create_app(
         r.status_code = 201 if new else 200
         return r
 
+    def label_of(shape: str | None, title: str | None) -> Label:
+        try:
+            return uploads.label(shape, title)
+        except uploads.BadUpload as e:
+            raise HTTPException(422, str(e)) from None
+
     @app.post("/api/albums/{album}/photos")
-    async def photo_add(request: Request, album: str, name: str, only: str | None = the_only_album) -> Response:
+    async def photo_add(
+        request: Request,
+        album: str,
+        name: str,
+        shape: str | None = None,
+        title: str | None = None,
+        only: str | None = the_only_album,
+    ) -> Response:
         if only is not None and album != only:
             raise HTTPException(403, f"this code is only for the album {only}")
-        return await receive(request, album, name, replace=False)
+        label = label_of(shape, title)
+        # The same file again: what it was sent with before stays, unless this says something.
+        return await receive(request, album, name, replace=False, label=None if label == NO_LABEL else label)
 
     @app.get("/api/albums/{album}/photos", dependencies=[Depends(notify_key)])
     def photos_list(album: str) -> Response:
         return _json({"photos": [upload_view(s) for s in sent_here.photos(album_of(album))]})
 
     @app.put("/api/albums/{album}/photos/{name}", dependencies=[Depends(notify_key)])
-    async def photo_put(request: Request, album: str, name: str) -> Response:
-        return await receive(request, album, name, replace=True)
+    async def photo_put(
+        request: Request, album: str, name: str, shape: str | None = None, title: str | None = None
+    ) -> Response:
+        """Each PUT says everything about the file: without a shape or a title, it has none."""
+        return await receive(request, album, name, replace=True, label=label_of(shape, title))
 
     @app.delete("/api/albums/{album}/photos/{name}", dependencies=[Depends(notify_key)])
     def photo_delete(album: str, name: str) -> Response:
@@ -825,6 +849,11 @@ def create_app(
         return status_of(d)
 
     # ---- devices (devices.py) ----
+
+    @app.get("/api/ui/info")
+    def ui_info() -> Response:
+        """What this server is and can do, for programs that work with older ones too (docs/web-api.md)."""
+        return _json({"name": "ChairFrame-Server", "version": __version__, "features": list(SERVER_FEATURES)})
 
     @app.get("/api/ui/devices")
     def ui_devices() -> Response:
