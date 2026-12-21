@@ -1,7 +1,8 @@
 """The weather picture: now, the next hours and the next days, on colours that follow the weather and the time
 of day, with drawn icons. Norwegian (bokmål). Home Assistant sends the numbers (docs/notifications.md).
 
-    card(w: Weather) -> bytes      a 1080×1920 JPEG, upright
+    card(w: Weather, size=(1080, 1920)) -> bytes      a JPEG of that size, upright. Wider than tall (a landscape
+        frame, 1920×1200): now on the left, the next hours and days on the right; otherwise all in one column.
 
 Times are used as they come (local time with its offset, from Home Assistant): the server needs no time zones.
 """
@@ -222,12 +223,13 @@ def _sky(w: Weather) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
     return _SKY.get(w.condition, _SKY["cloudy"])
 
 
-def _gradient(top, bottom) -> Image.Image:
-    col = Image.new("RGB", (1, H))
-    for y in range(H):
-        t = y / (H - 1)
+def _gradient(top, bottom, size: tuple[int, int] = (W, H)) -> Image.Image:
+    w, h = size
+    col = Image.new("RGB", (1, h))
+    for y in range(h):
+        t = y / (h - 1)
         col.putpixel((0, y), tuple(round(a + (b - a) * t) for a, b in zip(top, bottom, strict=True)))
-    return col.resize((W, H))
+    return col.resize((w, h))
 
 
 def _panel(im: Image.Image, box, alpha: int = 34, radius: int = 36) -> None:
@@ -237,73 +239,100 @@ def _panel(im: Image.Image, box, alpha: int = 34, radius: int = 36) -> None:
     im.alpha_composite(layer)
 
 
-def card(w: Weather) -> bytes:
-    im = _gradient(*_sky(w)).convert("RGBA")
-    d = ImageDraw.Draw(im)
-    x0, x1 = MARGIN, W - MARGIN
-
-    # where and when
-    y = 110
+def _where(d: ImageDraw.ImageDraw, w: Weather, x0: int, y: int) -> None:
+    """Where and when."""
     if w.location:
         d.text((x0, y), w.location, font=_font(40, False), fill=MUTED)
         y += 58
     d.text((x0, y), f"{DAYS[w.now.weekday()]} {w.now.day}. {MONTHS[w.now.month - 1]}", font=_font(56, True),
            fill=WHITE)  # fmt: skip
 
-    # now
+
+def _now(im: Image.Image, d: ImageDraw.ImageDraw, w: Weather, x0: int, top: int) -> None:
+    """The weather now: a big icon, the temperature, what it is, and the day's high and low and the wind."""
     big = icon(w.condition, 380, w.daytime)
-    im.alpha_composite(big, (x0 - 20, 300))
+    im.alpha_composite(big, (x0 - 20, top))
     tx = x0 + 400
-    d.text((tx, 330), _deg(w.temperature), font=_font(200, True), fill=WHITE)
-    d.text((tx + 6, 570), CONDITIONS.get(w.condition, w.condition), font=_font(52, False), fill=WHITE)
+    d.text((tx, top + 30), _deg(w.temperature), font=_font(200, True), fill=WHITE)
+    d.text((tx + 6, top + 270), CONDITIONS.get(w.condition, w.condition), font=_font(52, False), fill=WHITE)
     details = []
     if w.high is not None or w.low is not None:
         details.append(f"H {_deg(w.high)}   L {_deg(w.low)}")
     if w.wind_speed is not None:
         details.append(f"Vind {round(w.wind_speed)} {w.wind_unit}")
     for i, line in enumerate(details):
-        d.text((tx + 6, 645 + i * 54), line, font=_font(42, False), fill=MUTED)
+        d.text((tx + 6, top + 345 + i * 54), line, font=_font(42, False), fill=MUTED)
 
-    # the next hours
+
+def _hours(im: Image.Image, d: ImageDraw.ImageDraw, w: Weather, x0: int, x1: int, top: int) -> None:
+    """The next hours, in a row of columns."""
     hours = w.hours[:8]
-    if hours:
-        top, bottom = 840, 1190
-        _panel(im, (x0 - 20, top, x1 + 20, bottom))
-        col = (x1 - x0) / len(hours)
-        for i, h in enumerate(hours):
-            cx = x0 + col * (i + 0.5)
-            d.text((cx, top + 40), f"{h.time.hour:02d}", font=_font(36, False), fill=MUTED, anchor="ma")
-            day = w.daytime if h.daytime is None else h.daytime
-            im.alpha_composite(icon(h.condition, 92, day), (round(cx - 46), top + 96))
-            d.text((cx, top + 210), _deg(h.temperature), font=_font(44, True), fill=WHITE, anchor="ma")
-            if mm := _mm(h.precipitation):
-                d.text((cx, top + 272), mm.replace(" mm", ""), font=_font(32, False), fill=DROP, anchor="ma")
+    if not hours:
+        return
+    bottom = top + 350
+    _panel(im, (x0 - 20, top, x1 + 20, bottom))
+    col = (x1 - x0) / len(hours)
+    for i, h in enumerate(hours):
+        cx = x0 + col * (i + 0.5)
+        d.text((cx, top + 40), f"{h.time.hour:02d}", font=_font(36, False), fill=MUTED, anchor="ma")
+        day = w.daytime if h.daytime is None else h.daytime
+        im.alpha_composite(icon(h.condition, 92, day), (round(cx - 46), top + 96))
+        d.text((cx, top + 210), _deg(h.temperature), font=_font(44, True), fill=WHITE, anchor="ma")
+        if mm := _mm(h.precipitation):
+            d.text((cx, top + 272), mm.replace(" mm", ""), font=_font(32, False), fill=DROP, anchor="ma")
 
-    # the next days: name, icon, rain, low – bar – high
+
+def _days(im: Image.Image, d: ImageDraw.ImageDraw, w: Weather, x0: int, x1: int, top: int) -> None:
+    """The next days: name, icon, rain, low – bar – high."""
     days = w.days[:5]
-    if days:
-        top = 1250
-        row = 118
-        _panel(im, (x0 - 20, top, x1 + 20, top + row * len(days) + 40))
-        lows = [dd.low if dd.low is not None else dd.high for dd in days]
-        lo, hi = min(lows), max(dd.high for dd in days)
-        span = max(1.0, hi - lo)
-        bar0, bar1 = x0 + 560, x1 - 110
-        for i, dd in enumerate(days):
-            cy = top + 20 + row * i + row // 2
-            name = "I dag" if dd.time.date() == w.now.date() else DAYS[dd.time.weekday()].capitalize()
-            d.text((x0 + 10, cy), name, font=_font(44, True), fill=WHITE, anchor="lm")
-            im.alpha_composite(icon(dd.condition, 84), (x0 + 240, cy - 42))
-            if mm := _mm(dd.precipitation):
-                d.text((x0 + 340, cy), mm, font=_font(32, False), fill=DROP, anchor="lm")
-            low = lows[i]
-            d.text((bar0 - 24, cy), _deg(low), font=_font(40, False), fill=MUTED, anchor="rm")
-            d.text((bar1 + 24, cy), _deg(dd.high), font=_font(40, True), fill=WHITE, anchor="lm")
-            _panel(im, (bar0, cy - 6, bar1, cy + 6), alpha=60, radius=6)
-            a = bar0 + (bar1 - bar0) * (low - lo) / span
-            b = bar0 + (bar1 - bar0) * (dd.high - lo) / span
-            d.rounded_rectangle((a, cy - 6, max(a + 12, b), cy + 6), radius=6, fill=WHITE)
+    if not days:
+        return
+    row = 118
+    _panel(im, (x0 - 20, top, x1 + 20, top + row * len(days) + 40))
+    lows = [dd.low if dd.low is not None else dd.high for dd in days]
+    lo, hi = min(lows), max(dd.high for dd in days)
+    span = max(1.0, hi - lo)
+    bar0, bar1 = x0 + 560, x1 - 110
+    for i, dd in enumerate(days):
+        cy = top + 20 + row * i + row // 2
+        name = "I dag" if dd.time.date() == w.now.date() else DAYS[dd.time.weekday()].capitalize()
+        d.text((x0 + 10, cy), name, font=_font(44, True), fill=WHITE, anchor="lm")
+        im.alpha_composite(icon(dd.condition, 84), (x0 + 240, cy - 42))
+        if mm := _mm(dd.precipitation):
+            d.text((x0 + 340, cy), mm, font=_font(32, False), fill=DROP, anchor="lm")
+        low = lows[i]
+        d.text((bar0 - 24, cy), _deg(low), font=_font(40, False), fill=MUTED, anchor="rm")
+        d.text((bar1 + 24, cy), _deg(dd.high), font=_font(40, True), fill=WHITE, anchor="lm")
+        _panel(im, (bar0, cy - 6, bar1, cy + 6), alpha=60, radius=6)
+        a = bar0 + (bar1 - bar0) * (low - lo) / span
+        b = bar0 + (bar1 - bar0) * (dd.high - lo) / span
+        d.rounded_rectangle((a, cy - 6, max(a + 12, b), cy + 6), radius=6, fill=WHITE)
 
+
+def card(w: Weather, size: tuple[int, int] = (W, H)) -> bytes:
+    im = _gradient(*_sky(w), size).convert("RGBA")
+    d = ImageDraw.Draw(im)
+    width, height = size
+    if width > height:
+        x0, x1 = MARGIN, width - MARGIN
+        _where(d, w, x0, 90)
+        if not (w.hours or w.days):  # nothing beside it: in the middle
+            _now(im, d, w, (width - 860) // 2, (height - 440) // 2)
+            return _jpeg(im)
+        _now(im, d, w, x0, max(300, (height - 440) // 2))  # the block is about 440 high, 860 wide
+        hx = round(width * 0.47)
+        _hours(im, d, w, hx, x1, 90)
+        _days(im, d, w, hx, x1, 500)
+    else:
+        x0, x1 = MARGIN, width - MARGIN
+        _where(d, w, x0, 110)
+        _now(im, d, w, x0, 300)
+        _hours(im, d, w, x0, x1, 840)
+        _days(im, d, w, x0, x1, 1250)
+    return _jpeg(im)
+
+
+def _jpeg(im: Image.Image) -> bytes:
     out = io.BytesIO()
     im.convert("RGB").save(out, "JPEG", quality=90, subsampling=0)
     return out.getvalue()

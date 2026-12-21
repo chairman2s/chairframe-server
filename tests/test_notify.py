@@ -1,5 +1,6 @@
 """Notifications: the queue, the cycle holding still while one shows, and the HTTP side."""
 
+import io
 import random
 
 import pytest
@@ -267,6 +268,21 @@ def test_the_weather_picture(env, tmp_path):
     assert client.post("/api/weather", json=WEATHER).status_code == 401
 
 
+def test_the_cards_are_drawn_in_the_frame_s_shape(env, monkeypatch):
+    from eo1server import skycard, weathercard
+
+    client, _ = env
+    sizes = []
+    real_weather, real_sky = weathercard.card, skycard.card
+    monkeypatch.setattr(weathercard, "card", lambda w, size: sizes.append(size) or real_weather(w, size))
+    monkeypatch.setattr(skycard, "card", lambda v, size: sizes.append(size) or real_sky(v, size))
+    sky = {"latitude": 59.9, "longitude": 10.7, "now": "2026-12-11T23:00:00+01:00"}
+    for device in ("eo1", "landscape"):
+        assert client.post(f"/api/weather?device={device}", json=WEATHER, headers=KEY).status_code == 200
+        assert client.post(f"/api/sky?device={device}", json=sky, headers=KEY).status_code == 200
+    assert sizes == [(1080, 1920), (1080, 1920), (1920, 1200), (1920, 1200)]
+
+
 def test_weather_with_little_data_and_odd_conditions():
     from datetime import datetime
 
@@ -274,7 +290,9 @@ def test_weather_with_little_data_and_odd_conditions():
 
     now = datetime(2026, 12, 9, 22, 0)
     for c in [*weathercard.CONDITIONS, "something-new"]:
-        assert weathercard.card(weathercard.Weather(c, 0.4, now, daytime=False))
+        for size in ((1080, 1920), (1920, 1200)):
+            with Image.open(io.BytesIO(weathercard.card(weathercard.Weather(c, 0.4, now, daytime=False), size))) as im:
+                assert im.size == size
 
 
 def test_the_sky_picture(env):

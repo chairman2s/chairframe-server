@@ -46,9 +46,26 @@ def test_pixels_and_projection_agree():
 @pytest.mark.parametrize(("lat", "lon"), [(59.9, 10.7), (-33.9, 151.2), (90.0, 0.0), (-90.0, 0.0)])
 def test_every_direction_day_and_night(direction, lat, lon):
     for when in (NIGHT, datetime(2026, 6, 21, 12, 0, tzinfo=UTC)):
-        data = skycard.card(skycard.View(lat, lon, when, direction, "Hjemme"))
-        with Image.open(io.BytesIO(data)) as im:
-            assert im.size == (1080, 1920)
+        for size in ((1080, 1920), (1920, 1200)):
+            data = skycard.card(skycard.View(lat, lon, when, direction, "Hjemme"), size)
+            with Image.open(io.BytesIO(data)) as im:
+                assert im.size == size
+
+
+def test_the_wide_window_keeps_the_view():
+    """Landscape: the projection and the pixels agree, south is in the middle, and the Moon high in the winter
+    sky is on the picture, not cut by its top edge."""
+    v = skycard.View(59.9, 10.7, datetime(2026, 12, 21, 23, 0, tzinfo=CET))
+    w = skycard._Window(v, (1920, 1200))
+    alt, vec = w.altitudes()
+    assert w.project(vec[700, 300].astype(float))[:2] == pytest.approx((300, 700), abs=0.1)
+    middle = vec[600, 960]
+    assert math.degrees(math.atan2(-middle[1], middle[0])) % 360 == pytest.approx(180, abs=0.1)  # south
+    assert 60 < alt[0, 960] < 64  # the top reaches about 62° up
+    assert alt[930, 960] > 0 > alt[990, 960]  # the horizon about 0.8 of the way down, in the middle
+    moon, moon_alt, _ = w.body(astro.Body.Moon)
+    x, y, _ = w.project(moon)
+    assert moon_alt > 45 and 100 < y < 600 and 0 < x < 1920
 
 
 def test_moon_phases():
