@@ -547,7 +547,7 @@ def create_app(
     def weather_post(body: WeatherPost, d: Device = the_notified) -> Response:
         """The weather picture (weathercard.py) from Home Assistant's numbers, shown like a notification."""
         latest_weather.set(body.weather())
-        picture = weathercard.card(body.weather())
+        picture = weathercard.card(body.weather(), card_size(d))
         return queue(d, "", seconds=body.seconds, urgent=body.urgent, tag=body.tag, picture=picture)
 
     @app.put("/api/weather", dependencies=[Depends(notify_key)])
@@ -560,7 +560,13 @@ def create_app(
     def sky_post(body: SkyPost, d: Device = the_notified) -> Response:
         """The sky right now (skycard.py), shown like a notification."""
         view = skycard.View(body.latitude, body.longitude, body.now, body.direction, body.location)
-        return queue(d, "", seconds=body.seconds, urgent=body.urgent, tag=body.tag, picture=skycard.card(view))
+        return queue(
+            d, "", seconds=body.seconds, urgent=body.urgent, tag=body.tag, picture=skycard.card(view, card_size(d))
+        )
+
+    def card_size(d: Device) -> tuple[int, int]:
+        """The size of a picture the server draws for this device: its screen's shape."""
+        return LANDSCAPE_PICTURE if d.player.orientation is Orientation.LANDSCAPE else (W, H)
 
     def queue(d: Device, message: str, *, urgent: bool, **fields: Any) -> Response:
         show = d.player
@@ -751,8 +757,7 @@ def create_app(
             album = sent_here.create(body.album)[0] if body.album is not None else None
         except uploads.BadUpload as e:
             raise HTTPException(422, str(e)) from None
-        size = LANDSCAPE_PICTURE if d.player.orientation is Orientation.LANDSCAPE else (W, H)
-        picture = qrcard.card(f"http://{host}/add#{codes.new(album)}", size, album)
+        picture = qrcard.card(f"http://{host}/add#{codes.new(album)}", card_size(d), album)
         d.player.notes.clear("qr")  # an earlier code: the new one gets its full time
         queue(d, "", seconds=body.seconds, urgent=True, tag="qr", picture=picture)
         return _json({"seconds": body.seconds, "album": album})

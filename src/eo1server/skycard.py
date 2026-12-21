@@ -1,7 +1,8 @@
 """The sky above you right now, as through a tall window: stars, constellations, the Moon and the planets in their
 real places, over a dark landscape. Computed here (astronomy-engine); nothing is fetched. Norwegian (bokmål).
 
-    card(v: View) -> bytes      a 1080×1920 JPEG, upright
+    card(v: View, size=(1080, 1920)) -> bytes      a JPEG of that size, upright. Wider than tall (a landscape frame,
+        1920×1200): a wide window, lower in the sky, with more of the horizon.
 
 The projection is stereographic: it keeps the constellations' shapes. `now` is local time with its offset.
 """
@@ -25,8 +26,33 @@ from .render import H, W
 from .weathercard import DAYS, MONTHS
 
 DIRECTIONS = {"north": (0, "nord"), "east": (90, "øst"), "south": (180, "sør"), "west": (270, "vest")}
-LOOK_UP = 42.0  # degrees above the horizon, at the middle of the picture
-CX, CY, R = W / 2, 840.0, 880.0
+
+
+@dataclass(frozen=True)
+class Shape:
+    """The window: its size, where the middle of the view is on it, the scale (2R pixels is one unit of the
+    stereographic plane) and how high the middle of the view is above the horizon (degrees)."""
+
+    w: int
+    h: int
+    cx: float
+    cy: float
+    r: float
+    look_up: float
+    captions: int  # the captions' top
+
+
+TALL = Shape(W, H, W / 2, 840.0, 880.0, 42.0, 1640)
+
+
+def shape(size: tuple[int, int]) -> Shape:
+    w, h = size
+    if w <= h:
+        return TALL if size == (W, H) else Shape(w, h, w / 2, h * 0.4375, h * 0.4583, 42.0, round(h * 0.854))
+    k = h / 1200  # 1920×1200, and others scaled from it: about 115° across, up to about 62°, the horizon at
+    # about 0.8 h in the middle (it bends up towards the sides), the captions on the ground below it
+    return Shape(w, h, w / 2, 430 * k, max(w * 0.45, 864 * k), 34.0, round(h - 250 * k))
+
 
 NAMES = {
     "And": "Andromeda", "Aql": "Ørnen", "Aqr": "Vannmannen", "Ari": "Væren", "Aur": "Kusken",
@@ -75,14 +101,15 @@ def _vectors(ra, dec) -> np.ndarray:
 class _Window:
     """Where things are on the picture. Horizontal vectors: x north, y west, z up (astronomy-engine's)."""
 
-    def __init__(self, v: View) -> None:
+    def __init__(self, v: View, size: tuple[int, int] = (W, H)) -> None:
+        self.s = s = shape(size)
         t = v.now.astimezone(UTC)
         self.time = astro.Time.Make(t.year, t.month, t.day, t.hour, t.minute, t.second)
         self.observer = astro.Observer(v.latitude, v.longitude, 0)
         m = astro.Rotation_EQJ_HOR(self.time, self.observer).rot
         self.rot = np.array(m).T  # astronomy-engine stores it [source][target]
         az = math.radians(DIRECTIONS[v.direction][0])
-        alt = math.radians(LOOK_UP)
+        alt = math.radians(s.look_up)
         ahead = np.array([math.cos(az), -math.sin(az), 0.0])
         up = np.array([0.0, 0.0, 1.0])
         self.mid = math.cos(alt) * ahead + math.sin(alt) * up
@@ -92,13 +119,15 @@ class _Window:
     def project(self, hor: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """(x, y, whether it is in front of the window at all)."""
         depth = hor @ self.mid
-        k = 2 * R / np.maximum(0.05, 1 + depth)
-        return CX + k * (hor @ self.right), CY - k * (hor @ self.top), depth > -0.3
+        s = self.s
+        k = 2 * s.r / np.maximum(0.05, 1 + depth)
+        return s.cx + k * (hor @ self.right), s.cy - k * (hor @ self.top), depth > -0.3
 
     def altitudes(self) -> tuple[np.ndarray, np.ndarray]:
         """The altitude (degrees) and the unit vector of every pixel."""
-        x = (np.arange(W, dtype=np.float32)[None, :] - CX) / (2 * R)
-        y = (CY - np.arange(H, dtype=np.float32)[:, None]) / (2 * R)
+        s = self.s
+        x = (np.arange(s.w, dtype=np.float32)[None, :] - s.cx) / (2 * s.r)
+        y = (s.cy - np.arange(s.h, dtype=np.float32)[:, None]) / (2 * s.r)
         q = x * x + y * y
         a, b, c = 2 * x / (1 + q), 2 * y / (1 + q), (1 - q) / (1 + q)
         vec = (
@@ -134,8 +163,9 @@ def _star_colour(bv: float) -> np.ndarray:
 
 def _glow(px: np.ndarray, x: float, y: float, colour, strength: float, sigma: float) -> None:
     rad = math.ceil(sigma * 3.5)
-    x0, x1 = max(0, int(x) - rad), min(W, int(x) + rad + 2)
-    y0, y1 = max(0, int(y) - rad), min(H, int(y) + rad + 2)
+    h, w = px.shape[:2]
+    x0, x1 = max(0, int(x) - rad), min(w, int(x) + rad + 2)
+    y0, y1 = max(0, int(y) - rad), min(h, int(y) + rad + 2)
     if x0 >= x1 or y0 >= y1:
         return
     gx = np.exp(-((np.arange(x0, x1) - x) ** 2) / (2 * sigma**2))
@@ -153,8 +183,9 @@ def _moon(px: np.ndarray, w: _Window, moon: np.ndarray, sun: np.ndarray, radius:
     elong = math.acos(max(-1.0, min(1.0, float(sun @ moon))))
     light = np.array([math.sin(elong) * ux / n, math.sin(elong) * uy / n, -math.cos(elong)])
     _glow(px, float(x), float(y), (200, 214, 255), 0.16 * (1 - math.cos(elong)), radius * 2.2)
-    x0, x1 = max(0, int(x) - radius - 2), min(W, int(x) + radius + 3)
-    y0, y1 = max(0, int(y) - radius - 2), min(H, int(y) + radius + 3)
+    h, w_ = px.shape[:2]
+    x0, x1 = max(0, int(x) - radius - 2), min(w_, int(x) + radius + 3)
+    y0, y1 = max(0, int(y) - radius - 2), min(h, int(y) + radius + 3)
     if x0 >= x1 or y0 >= y1:
         return
     dx = (np.arange(x0, x1)[None, :] - x) / radius
@@ -188,8 +219,9 @@ def _towards(azimuth: float) -> str:
     return ["nord", "nordøst", "øst", "sørøst", "sør", "sørvest", "vest", "nordvest"][round(azimuth / 45) % 8]
 
 
-def card(v: View) -> bytes:
-    w = _Window(v)
+def card(v: View, size: tuple[int, int] = (W, H)) -> bytes:
+    w = _Window(v, size)
+    width, height = size
     sun, sun_alt, _ = w.body(astro.Body.Sun)
     moon, moon_alt, moon_az = w.body(astro.Body.Moon)
     planets = [(name, colour, *w.body(b), astro.Illumination(b, w.time).mag) for b, name, colour in PLANETS]
@@ -206,7 +238,7 @@ def card(v: View) -> bytes:
     see = float(np.interp(sun_alt, (-14, -4, 4), (1.0, 0.5, 0.12)))  # how well the stars show
     data = _data()
     if see > 0.15:
-        lines = Image.new("L", (W, H), 0)
+        lines = Image.new("L", (width, height), 0)
         d = ImageDraw.Draw(lines)
         for ln in data["lines"]:
             x, y, ok = w.project(_vectors(*np.array(ln).T) @ w.rot.T)
@@ -219,7 +251,7 @@ def card(v: View) -> bytes:
     stars = np.array(data["stars"])
     hor = _vectors(stars[:, 0], stars[:, 1]) @ w.rot.T
     x, y, ok = w.project(hor)
-    for i in np.nonzero(ok & (hor[:, 2] > -0.02) & (x > -20) & (x < W + 20) & (y > -20) & (y < H + 20))[0]:
+    for i in np.nonzero(ok & (hor[:, 2] > -0.02) & (x > -20) & (x < width + 20) & (y > -20) & (y < height + 20))[0]:
         mag = stars[i, 2]
         faint = min(1.0, 0.3 + 0.7 * hor[i, 2] / 0.25)  # dimmer through the thick air near the horizon
         bright = see * faint * min(1.0, 10 ** (-0.2 * (mag - 2.8)))
@@ -250,7 +282,7 @@ def card(v: View) -> bytes:
     def label(x: float, y: float, text: str, size: int, fill, bold: bool = False) -> None:
         font = _font(size, bold)
         half = d.textlength(text, font=font) / 2
-        x = max(half + 24, min(W - half - 24, x))
+        x = max(half + 24, min(width - half - 24, x))
         box = (x - half - 10, y - size, x + half + 10, y + size)
         if any(box[0] < b[2] and b[0] < box[2] and box[1] < b[3] and b[1] < box[3] for b in taken):
             return
@@ -258,7 +290,7 @@ def card(v: View) -> bytes:
         d.text((x, y), text, font=font, fill=fill, anchor="mm")
 
     def in_view(x: float, y: float, altitude: float) -> bool:
-        return altitude > 5 and -10 < x < W + 10 and 20 < y < H
+        return altitude > 5 and -10 < x < width + 10 and 20 < y < height
 
     for name, colour, pv, p_alt, _, mag in planets:
         X, Y, front = w.project(pv)
@@ -279,18 +311,18 @@ def card(v: View) -> bytes:
     az = np.arctan2(-vec[..., 1], vec[..., 0])
     land = np.clip((_hills(az) - alt) * 14, 0, 1)  # about a pixel of soft edge
     shade = np.array([6, 9, 14], np.float32) + np.clip((sun_alt + 10) / 40, 0, 1) * np.array([18, 30, 26])
-    ground = Image.new("RGB", (W, H), tuple(int(c) for c in shade))
+    ground = Image.new("RGB", (width, height), tuple(int(c) for c in shade))
     im.paste(ground, (0, 0), Image.fromarray((land * 255).astype(np.uint8)))
 
-    _captions(im, v, sun_alt, moon_alt, moon_az, planets, astro.MoonPhase(w.time))
+    _captions(im, v, w.s.captions, sun_alt, moon_alt, moon_az, planets, astro.MoonPhase(w.time))
     out = io.BytesIO()
     im.save(out, "JPEG", quality=92, subsampling=0)
     return out.getvalue()
 
 
-def _captions(im: Image.Image, v: View, sun_alt, moon_alt, moon_az, planets, phase: float) -> None:
+def _captions(im: Image.Image, v: View, y: int, sun_alt, moon_alt, moon_az, planets, phase: float) -> None:
     d = ImageDraw.Draw(im)
-    x, y = 70, 1640
+    x = 70
     d.text((x, y), f"Himmelen mot {DIRECTIONS[v.direction][1]}", font=_font(52, True), fill=WHITE)
     when = f"{DAYS[v.now.weekday()]} {v.now.day}. {MONTHS[v.now.month - 1]} kl. {v.now:%H:%M}"
     d.text((x, y + 70), f"{v.location} · {when}" if v.location else when, font=_font(34, False), fill=MUTED)
