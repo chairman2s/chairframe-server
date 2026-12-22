@@ -90,7 +90,7 @@ class View:
 
 @cache
 def _data() -> dict:
-    return json.loads((files("eo1server") / "skydata" / "sky.json").read_text(encoding="utf-8"))
+    return json.loads((files("chairframe") / "skydata" / "sky.json").read_text(encoding="utf-8"))
 
 
 def _vectors(ra, dec) -> np.ndarray:

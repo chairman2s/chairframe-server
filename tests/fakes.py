@@ -8,9 +8,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from eo1server.config import Config, Limits
-from eo1server.media import UnreadableError
-from eo1server.models import Kind, MediaInfo, Rejection, RejectReason, Rendition
+from chairframe.config import Config, Limits
+from chairframe.media import UnreadableError
+from chairframe.models import Kind, MediaInfo, Rejection, RejectReason, Rendition
 
 
 def fake_probe(path: Path) -> MediaInfo:

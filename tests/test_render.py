@@ -11,9 +11,9 @@ from pathlib import Path
 import pytest
 from PIL import Image, ImageCms, JpegImagePlugin
 
-from eo1server.media import probe
-from eo1server.models import Kind, MediaInfo
-from eo1server.render import RenderError, render
+from chairframe.media import probe
+from chairframe.models import Kind, MediaInfo
+from chairframe.render import RenderError, render
 
 needs_ffmpeg = pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="no ffmpeg")
 

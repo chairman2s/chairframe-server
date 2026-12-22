@@ -8,12 +8,12 @@ from fakes import Clock, FakeRender, add, fake_check, fake_probe, make_config
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from eo1server import notecard
-from eo1server.app import create_app
-from eo1server.catalog import Catalog
-from eo1server.cycle import Cycle
-from eo1server.notify import MAX_WAITING, Notes, QueueFull
-from eo1server.player import Player
+from chairframe import notecard
+from chairframe.app import create_app
+from chairframe.catalog import Catalog
+from chairframe.cycle import Cycle
+from chairframe.notify import MAX_WAITING, Notes, QueueFull
+from chairframe.player import Player
 
 KEY = {"Authorization": "Bearer s3cret"}
 
@@ -187,7 +187,7 @@ def test_seconds_until_done_counts_what_is_ahead():
 
 
 def test_an_urgent_notification_wakes_the_frame(tmp_path, monkeypatch):
-    from eo1server import frame_agent
+    from chairframe import frame_agent
 
     sent = []
     monkeypatch.setattr(frame_agent, "send_later", lambda *a, **kw: sent.append((a, kw)))
@@ -269,7 +269,7 @@ def test_the_weather_picture(env, tmp_path):
 
 
 def test_the_cards_are_drawn_in_the_frame_s_shape(env, monkeypatch):
-    from eo1server import skycard, weathercard
+    from chairframe import skycard, weathercard
 
     client, _ = env
     sizes = []
@@ -286,7 +286,7 @@ def test_the_cards_are_drawn_in_the_frame_s_shape(env, monkeypatch):
 def test_weather_with_little_data_and_odd_conditions():
     from datetime import datetime
 
-    from eo1server import weathercard
+    from chairframe import weathercard
 
     now = datetime(2026, 12, 9, 22, 0)
     for c in [*weathercard.CONDITIONS, "something-new"]:

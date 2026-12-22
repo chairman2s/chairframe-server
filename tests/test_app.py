@@ -4,9 +4,9 @@ import pytest
 from fakes import Clock, FakeRender, add, fake_check, fake_probe, make_config
 from fastapi.testclient import TestClient
 
-from eo1server.app import create_app
-from eo1server.catalog import Catalog
-from eo1server.player import Player
+from chairframe.app import create_app
+from chairframe.catalog import Catalog
+from chairframe.player import Player
 
 
 @pytest.fixture

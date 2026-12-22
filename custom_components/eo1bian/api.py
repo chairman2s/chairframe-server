@@ -13,7 +13,7 @@ from .const import AGENT_PORT, EO1
 TIMEOUT = aiohttp.ClientTimeout(total=10)
 
 
-# what the server's pictures look like (src/eo1server/app.py); anything else is not fetched: "base + url" with a
+# what the server's pictures look like (src/chairframe/app.py); anything else is not fetched: "base + url" with a
 # url like "@other.host/x" would go to another host
 MEDIA_PATH = re.compile(r"/media/(?:img|note|occ/img)/[0-9a-f]{20}(?:\.poster)?\.jpg")
 

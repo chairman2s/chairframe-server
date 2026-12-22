@@ -2,7 +2,7 @@ import os
 
 from fakes import add, make_config
 
-from eo1server.library import scan
+from chairframe.library import scan
 
 
 def test_folders_are_albums_and_loose_files_are_unsorted(tmp_path):
@@ -44,14 +44,14 @@ def test_missing_library_is_empty(tmp_path):
 
 
 def test_title_from_filename():
-    from eo1server.models import SourceFile
+    from chairframe.models import SourceFile
 
     assert SourceFile("A/Snow_at_night.jpg", "A", 1, 1).title == "Snow at night"
     assert SourceFile("A/b.c.mp4", "A", 1, 1).title == "b.c"
 
 
 def test_key_changes_with_the_file():
-    from eo1server.models import SourceFile
+    from chairframe.models import SourceFile
 
     a = SourceFile("A/x.jpg", "A", 10, 1)
     assert a.key == SourceFile("A/x.jpg", "A", 10, 1).key

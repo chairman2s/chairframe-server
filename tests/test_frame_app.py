@@ -6,10 +6,10 @@ import pytest
 from fakes import make_config
 from fastapi.testclient import TestClient
 
-from eo1server.app import create_app
-from eo1server.catalog import Catalog
-from eo1server.models import Orientation
-from eo1server.player import Player
+from chairframe.app import create_app
+from chairframe.catalog import Catalog
+from chairframe.models import Orientation
+from chairframe.player import Player
 
 WIDE, TALL = "/api/frame/screen?scr=1280x800", "/api/frame/screen?scr=1080x1920"
 SETTINGS = "/api/ui/settings?orientation=landscape"

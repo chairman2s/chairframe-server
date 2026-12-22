@@ -276,7 +276,7 @@ def create_app(
 
     app = FastAPI(title="ChairFrame-Server", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.catalog, app.state.player, app.state.devices = catalog, player, devices
-    static = files("eo1server") / "static"
+    static = files("chairframe") / "static"
     play_page = (static / "play.html").read_bytes()
     play_version = hashlib.sha256(play_page).hexdigest()[:12]  # when it changes, open pages load the new one
     play_page = play_page.replace(b"{{VERSION}}", play_version.encode())

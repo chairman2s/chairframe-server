@@ -7,7 +7,7 @@ from itertools import pairwise
 
 import pytest
 
-from eo1server.cycle import Cycle, Now
+from chairframe.cycle import Cycle, Now
 
 D = 10.0  # display time used by most tests
 
