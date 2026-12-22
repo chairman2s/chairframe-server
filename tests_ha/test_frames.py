@@ -11,7 +11,7 @@ from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 from test_integration import AGENT, EO1_VIEW, EXIBEL, FRAME, SERVER, STATUS, mock_server
 
-from custom_components.eo1bian.const import DOMAIN
+from custom_components.chairframe.const import DOMAIN
 
 KITCHEN = {"id": "app-1", "name": "Kitchen", "type": "eink", "orientation": "portrait", "screen": "800x1200",
            "cannot": {"clock": "…", "weather": "…", "dashboard": "…", "notifications": "too slow"}}  # fmt: skip
@@ -251,6 +251,6 @@ async def test_an_older_server_has_only_the_eo1(hass: HomeAssistant, aioclient_m
 
 
 def test_a_scene_for_a_special_day_is_one_of_the_servers_pictures():
-    from custom_components.eo1bian.api import media_url
+    from custom_components.chairframe.api import media_url
 
     assert media_url(SERVER, "/media/occ/img/8eaff1e4fc93348a155d.poster.jpg")

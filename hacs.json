@@ -1,5 +1,5 @@
 {
-  "name": "EO1 frame (ChairFrame-Server)",
+  "name": "ChairFrame",
   "render_readme": false,
   "homeassistant": "2025.1.0"
 }

@@ -1,6 +1,6 @@
 """Constants for the EO1 frame integration."""
 
-DOMAIN = "eo1bian"
+DOMAIN = "chairframe"
 
 EO1 = "eo1"  # the EO1's id on the server
 LANDSCAPE = "landscape"  # the first landscape frame's: always in the list (docs/play.md)

@@ -58,7 +58,7 @@ class Eo1ConfigFlow(ConfigFlow, domain=DOMAIN):
                 errors = await _check_frame(self.hass, host, token)
             if not errors:
                 self._data.update({CONF_FRAME: host, CONF_FRAME_TOKEN: token})
-                return self.async_create_entry(title="EO1 frame", data=self._data)
+                return self.async_create_entry(title="ChairFrame", data=self._data)
         return self.async_show_form(
             step_id="frame",
             description_placeholders={"seen": self._frame_seen or "nowhere yet"},

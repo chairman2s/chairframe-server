@@ -122,7 +122,7 @@ Or from a shell: `curl -H "Authorization: Bearer $KEY" -d '{"message":"hi"}' -H 
 ## The weather picture
 
 `POST /api/weather` (the same key) takes the numbers and draws the picture (`weathercard.py`), then queues it
-like a notification with a picture. Home Assistant's `eo1bian.show_weather` fills it in from a weather entity.
+like a notification with a picture. Home Assistant's `chairframe.show_weather` fills it in from a weather entity.
 It is drawn in the frame's shape: tall on a portrait frame, and on a landscape frame (1920×1200) with the weather
 now on the left and the next hours and days on the right.
 
@@ -143,7 +143,7 @@ nothing is queued. `POST` updates that too.
 
 `POST /api/sky` (the same key) draws the sky as seen from a place right now (`skycard.py`) and queues it like the
 weather. Nothing is fetched: the stars are in the package, the rest is computed. Home Assistant's
-`eo1bian.show_sky` fills in the home's position and the time. On a landscape frame it is a wider window, lower in
+`chairframe.show_sky` fills in the home's position and the time. On a landscape frame it is a wider window, lower in
 the sky, with more of the horizon.
 
 | Field | Default | |

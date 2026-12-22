@@ -43,7 +43,7 @@ Android app follows them. It asks `GET /api/frame/screen?scr=1280x800&device=<id
 `{"night": {"from": "23:00", "to": "07:00"}, "dashboard": "http://…", "page": null}`. The hours are in the frame's own
 time. Each is `null` when it is not set.
 
-Home Assistant can also put a page on the frame by itself, such as a 3D printer while it prints: `eo1bian.show_page` in
+Home Assistant can also put a page on the frame by itself, such as a 3D printer while it prints: `chairframe.show_page` in
 [`home-assistant.md`](home-assistant.md). The frame then gets it in `page`, as `{"id", "url"}`.
 
 ## Clock and weather
@@ -55,7 +55,7 @@ off at first: switch them on under **Devices** in the web UI.
   again in the web UI brings them back on every frame.
 - The time is the frame's own, so its time zone must be right. The page moves the text a little every few minutes, so
   it does not burn into the screen.
-- The weather is what Home Assistant sent last. Let it call `eo1bian.update_weather` every 15 to 30 minutes
+- The weather is what Home Assistant sent last. Let it call `chairframe.update_weather` every 15 to 30 minutes
   ([`home-assistant.md`](home-assistant.md)); after two hours without news it goes away.
 - The EO1 is not affected: only the player page draws this.
 
