@@ -21,7 +21,7 @@ Choose the album under **Album for the QR code**, or make a new one such as Part
 the guests only choose photos: the code adds to that album and no other, and it works for 12 hours. In Home Assistant:
 
 ```yaml
-action: eo1bian.show_qr_code
+action: chairframe.show_qr_code
 data:
   device: landscape
   album: Party

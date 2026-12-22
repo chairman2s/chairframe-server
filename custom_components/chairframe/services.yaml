@@ -30,11 +30,11 @@ show_notification:
       selector:
         device:
           filter:
-            integration: eo1bian
+            integration: chairframe
     config_entry_id:
       selector:
         config_entry:
-          integration: eo1bian
+          integration: chairframe
 show_picture:
   fields:
     entity_id:
@@ -77,11 +77,11 @@ show_picture:
       selector:
         device:
           filter:
-            integration: eo1bian
+            integration: chairframe
     config_entry_id:
       selector:
         config_entry:
-          integration: eo1bian
+          integration: chairframe
 show_weather:
   fields:
     entity_id:
@@ -114,11 +114,11 @@ show_weather:
       selector:
         device:
           filter:
-            integration: eo1bian
+            integration: chairframe
     config_entry_id:
       selector:
         config_entry:
-          integration: eo1bian
+          integration: chairframe
 update_weather:
   fields:
     entity_id:
@@ -130,7 +130,7 @@ update_weather:
     config_entry_id:
       selector:
         config_entry:
-          integration: eo1bian
+          integration: chairframe
 show_sky:
   fields:
     direction:
@@ -167,11 +167,11 @@ show_sky:
       selector:
         device:
           filter:
-            integration: eo1bian
+            integration: chairframe
     config_entry_id:
       selector:
         config_entry:
-          integration: eo1bian
+          integration: chairframe
 clear_notification:
   fields:
     tag:
@@ -182,11 +182,11 @@ clear_notification:
       selector:
         device:
           filter:
-            integration: eo1bian
+            integration: chairframe
     config_entry_id:
       selector:
         config_entry:
-          integration: eo1bian
+          integration: chairframe
 show_page:
   fields:
     url:
@@ -199,7 +199,7 @@ show_page:
       selector:
         device:
           filter:
-            integration: eo1bian
+            integration: chairframe
             manufacturer: ChairFrame
     seconds:
       example: 600
@@ -216,14 +216,14 @@ show_page:
     config_entry_id:
       selector:
         config_entry:
-          integration: eo1bian
+          integration: chairframe
 clear_page:
   fields:
     device:
       selector:
         device:
           filter:
-            integration: eo1bian
+            integration: chairframe
             manufacturer: ChairFrame
     tag:
       example: printer
@@ -232,7 +232,7 @@ clear_page:
     config_entry_id:
       selector:
         config_entry:
-          integration: eo1bian
+          integration: chairframe
 show_qr_code:
   fields:
     album:
@@ -251,8 +251,8 @@ show_qr_code:
       selector:
         device:
           filter:
-            integration: eo1bian
+            integration: chairframe
     config_entry_id:
       selector:
         config_entry:
-          integration: eo1bian
+          integration: chairframe

@@ -13,7 +13,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry, async_
 from test_frames import poll, sent, start
 from test_integration import AGENT, FRAME, SERVER, mock_server
 
-from custom_components.eo1bian import wake
+from custom_components.chairframe import wake
 
 BLOOMIN8 = {"battery": 90, "wakes_at": 1797530000.0, "shown": None, "serial": "SN1", "address": "192.168.1.35",
             "show": None}  # fmt: skip
@@ -39,7 +39,7 @@ def presses():
     async def press(hass, address, hold):
         got.append((address, hold))
 
-    with patch("custom_components.eo1bian.wake.press", press):
+    with patch("custom_components.chairframe.wake.press", press):
         yield got
 
 
@@ -60,7 +60,7 @@ async def test_the_button_asks_the_server_and_wakes_the_frame(hass: HomeAssistan
 async def test_it_holds_longer_after_a_while(hass: HomeAssistant, aioclient_mock, presses):
     vendor(hass, "192.168.1.35", "SN1")
     await start(hass, aioclient_mock, EINK)
-    with patch("custom_components.eo1bian.wake.time") as time:
+    with patch("custom_components.chairframe.wake.time") as time:
         now = time.monotonic
         now.return_value = 100.0
         await poll(hass, aioclient_mock, at("waking"))
@@ -106,9 +106,9 @@ async def test_no_second_press_while_the_first_goes_on(hass: HomeAssistant, aioc
         calls.append(args)
         await done.wait()
 
-    with patch("custom_components.eo1bian.wake.press", slow):
+    with patch("custom_components.chairframe.wake.press", slow):
         await poll_only(hass, aioclient_mock, at("waking"), 11)
-        with patch("custom_components.eo1bian.wake.time") as time:
+        with patch("custom_components.chairframe.wake.time") as time:
             time.monotonic.return_value = 10.0**9
             await poll_only(hass, aioclient_mock, at("waking"), 22)
         assert len(calls) == 1
@@ -120,8 +120,8 @@ async def test_a_press_that_fails_is_tried_again_as_short(hass: HomeAssistant, a
     vendor(hass, "192.168.1.35", "SN1")
     await start(hass, aioclient_mock, EINK)
     with (
-        patch("custom_components.eo1bian.wake.press", AsyncMock(side_effect=TimeoutError)) as press,
-        patch("custom_components.eo1bian.wake.time") as time,
+        patch("custom_components.chairframe.wake.press", AsyncMock(side_effect=TimeoutError)) as press,
+        patch("custom_components.chairframe.wake.time") as time,
     ):
         time.monotonic.return_value = 100.0
         await poll(hass, aioclient_mock, at("waking"))

@@ -56,7 +56,7 @@ Two devices always exist: `eo1` and `landscape` (the first landscape frame). Nev
 | Read what is showing, switch albums, change settings | [The control API](#4-read-and-control) |
 | Build a new kind of frame or player | [The frame protocol](#5-be-a-frame) |
 | Add an animation for a special day | [A scene module](#6-a-scene-inside-the-server) |
-| Anything in Home Assistant | The `eo1bian` integration's actions, see `docs/home-assistant.md` |
+| Anything in Home Assistant | The `chairframe` integration's actions, see `docs/home-assistant.md` |
 
 Each device type either shows notifications or says why it cannot, in `cannot.notifications`. E-ink frames cannot.
 
@@ -76,8 +76,9 @@ Each device type either shows notifications or says why it cannot, in `cannot.no
 6. **No CORS.** A web page from another address cannot call the API from the browser. Call it from your own server side.
 7. **Times** are Unix seconds (floats) on the server's clock. Compare with `server_time`, not with your own clock.
 8. **No API version.** Ignore fields you do not know, and treat missing ones as absent.
-9. **Old names.** The project was called `eo1bian-server`. The Home Assistant domain `eo1bian` and the Android id
-   `com.github.chairman2s.eo1frame` still have the old name, for now. The Python package is `chairframe`.
+9. **Old names.** The project was called `eo1bian-server`. The Android id `com.github.chairman2s.eo1frame` still has
+   the old name, for now. The Python package and the Home Assistant domain are `chairframe`. eo1bian itself is the
+   EO1's own software, and keeps its name.
 
 ## 1. Files: add pictures and videos
 
@@ -404,7 +405,7 @@ people's walls.
 | Pictures the server draws | `notecard.py`, `weathercard.py`, `skycard.py` |
 | Special days | `occasions.py`, `scenes/` |
 | The web UI, the player page | `static/index.html`, `static/play.html` (plain ES5, for old browsers) |
-| Home Assistant | `custom_components/eo1bian/`, tests in `tests_ha/` |
+| Home Assistant | `custom_components/chairframe/`, tests in `tests_ha/` |
 | The Android app | `android/` |
 
 - **A new device type** goes in `DeviceType` and the table in `features.py`. It needs either a `Notifier` in `notifiers.py`

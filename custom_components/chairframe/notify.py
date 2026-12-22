@@ -1,5 +1,5 @@
 """notify.send_message to a frame: shown over the art for a minute. Each frame that can show notifications has one.
-For the time, urgency or a tag, use the eo1bian.show_notification action."""
+For the time, urgency or a tag, use the chairframe.show_notification action."""
 
 from __future__ import annotations
 

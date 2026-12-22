@@ -243,12 +243,12 @@ Built in this order; each is useful on its own.
   through the frame's agent and puts it back to sleep after.
 - Posting needs a shared key (an environment variable), so only HA can post.
 - Pictures in notifications (a doorbell snapshot): built 2026-12-09, `picture` on the notification and
-  `eo1bian.show_picture` in Home Assistant.
+  `chairframe.show_picture` in Home Assistant.
 - It reaches the frame within one poll (10 s).
 
 ### 3. Home Assistant integration (built 2026-12-08; see [home-assistant.md](home-assistant.md))
 
-- Lives in this repository (`custom_components/eo1bian/`, installed through HACS as a custom repository).
+- Lives in this repository (`custom_components/chairframe/`, installed through HACS as a custom repository).
 - The screen is a light entity (on/off and brightness). It switches "by hand", like the frame's button.
 - Besides the plan: a camera with the screenshot, room light and temperature sensors, and automatic
   brightness.

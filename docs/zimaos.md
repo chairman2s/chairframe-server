@@ -134,7 +134,7 @@ x-casaos:
   index: /
   port_map: "8090"
   scheme: http
-  icon: https://raw.githubusercontent.com/eo1bian/eo1bian/main/remote/icon.svg   # placeholder: use your own icon
+  icon: https://raw.githubusercontent.com/chairman2s/chairframe-server/main/src/chairframe/static/icon.svg
   title:
     en_US: EO1 server
   tagline:

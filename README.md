@@ -17,9 +17,10 @@ A self-hosted picture and video server for the photo frames in the house: an Ele
 **Status:** v0.1 written, not yet tried on the frame. Design in [`docs/design.md`](docs/design.md), terms in
 [`GLOSSARY.md`](GLOSSARY.md).
 
-**The name:** this was `eo1bian-server` until December 2026. These keep the old name, so nothing has to be set up again: the
-Home Assistant integration `eo1bian`, the data folder `/DATA/AppData/eo1bian-server` and the Android app's id. The
-Python package is now `chairframe`. An installed ZimaOS app needs one change: its image is now
+**The name:** this was `eo1bian-server` until December 2026. The Python package is now `chairframe`, and so is the Home
+Assistant integration from 0.6.0 (moving over: [`docs/home-assistant.md`](docs/home-assistant.md#from-the-eo1bian-integration-before-060)).
+These keep the old name, so nothing has to be set up again: the data folder `/DATA/AppData/eo1bian-server` and the
+Android app's id. An installed ZimaOS app needs one change: its image is now
 `ghcr.io/chairman2s/chairframe-server:latest`.
 
 ## Docs
@@ -74,7 +75,7 @@ uv run ruff check . && uv run ruff format --check .
 
 ## Home Assistant
 
-The integration in `custom_components/eo1bian/` (install through HACS) shows each frame as a device of its own:
+The integration in `custom_components/chairframe/` (install through HACS) shows each frame as a device of its own:
 what is showing, next/previous, album switches and display time, with notifications, the screen for the EO1, and clock,
 weather and pages for the others. See
 [`docs/home-assistant.md`](docs/home-assistant.md).

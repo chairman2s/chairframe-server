@@ -31,7 +31,7 @@ To stop, turn off the upstream in the app. Removing the device here only means t
 **Show now** on the web page, or `button.<frame>_show_now` in Home Assistant, sends the frame what its show is at. The
 server tries for two minutes to reach it, so the frame only has to wake meanwhile:
 
-- **By itself, with Home Assistant.** The server does not use Bluetooth. The `eo1bian` integration (0.5.0 or newer) sees
+- **By itself, with Home Assistant.** The server does not use Bluetooth. The `chairframe` integration (0.5.0 or newer) sees
   that the server waits, and sends the frame a wake signal over Home Assistant's Bluetooth. It finds the frame's Bluetooth
   address in the [BLOOMIN8 integration](https://github.com/ARPOBOT-BLOOMIN8/eink_canvas_home_assistant_component), so
   that has to be set up too, with the Bluetooth address and not the Wi-Fi one (the app shows it). It looks every 10
@@ -60,7 +60,7 @@ whoever wants it without Home Assistant:
 - The wake signal works like a button: connect, write `01` to characteristic `0xF001`, hold it, write `00`, and write to
   no other characteristic. Without the `00` the frame does not sleep again. The BLOOMIN8 integration 1.7.0 holds it for
   1 ms, and a 13.3" frame (firmware 1.8.46) slept on. It slept through 50 ms too, and woke at 200 ms, which is where
-  `custom_components/eo1bian/wake.py` starts.
+  `custom_components/chairframe/wake.py` starts.
 - The frame tells its Bluetooth address as `bt_mac` in `/deviceInfo`.
 - In the code it belongs where `ShowNow` in `bloomin8.py` waits for the frame. The rest stays as it is.
 

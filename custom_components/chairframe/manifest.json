@@ -1,6 +1,6 @@
 {
-  "domain": "eo1bian",
-  "name": "EO1 frame (ChairFrame-Server)",
+  "domain": "chairframe",
+  "name": "ChairFrame",
   "after_dependencies": ["bluetooth"],
   "codeowners": [],
   "config_flow": true,
@@ -9,5 +9,5 @@
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/chairman2s/chairframe-server/issues",
   "requirements": [],
-  "version": "0.5.1"
+  "version": "0.6.0"
 }

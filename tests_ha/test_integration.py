@@ -11,7 +11,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.eo1bian.const import DOMAIN
+from custom_components.chairframe.const import DOMAIN
 
 SERVER = "http://192.168.1.13:8090"
 AGENT = "http://192.168.1.41:2324/"
@@ -141,7 +141,7 @@ async def test_config_flow(hass: HomeAssistant, aioclient_mock):
     mock_all(aioclient_mock)
     r = await hass.config_entries.flow.async_init(DOMAIN, context={"source": config_entries.SOURCE_USER})
     assert r["type"] is FlowResultType.FORM and r["step_id"] == "user"
-    with patch("custom_components.eo1bian.async_setup_entry", return_value=True):
+    with patch("custom_components.chairframe.async_setup_entry", return_value=True):
         r = await hass.config_entries.flow.async_configure(r["flow_id"], {"server": "192.168.1.13:8090/"})
         assert r["step_id"] == "frame"
         schema = {str(k): k.default() for k in r["data_schema"].schema}
@@ -174,7 +174,7 @@ async def test_a_frame_that_is_away_does_not_hold_up_the_rest(hass: HomeAssistan
 
 
 def test_only_the_servers_own_picture_paths_are_fetched():
-    from custom_components.eo1bian.api import media_url
+    from custom_components.chairframe.api import media_url
 
     assert media_url(SERVER, "/media/img/0123456789abcdef0123.jpg") == SERVER + "/media/img/0123456789abcdef0123.jpg"
     for bad in ("@evil.example/x.jpg", "//evil.example/x.jpg", "/media/../etc/passwd", "http://x/y.jpg", None, 3):
@@ -182,7 +182,7 @@ def test_only_the_servers_own_picture_paths_are_fetched():
 
 
 def test_a_trailing_newline_is_not_a_picture_path():
-    from custom_components.eo1bian.api import media_url
+    from custom_components.chairframe.api import media_url
 
     assert media_url(SERVER, "/media/img/0123456789abcdef0123.jpg\n") is None
 
