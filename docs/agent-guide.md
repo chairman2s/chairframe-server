@@ -88,7 +88,8 @@ For a program that cannot reach the library's folder, such as a photo manager on
 1. `GET /api/albums` to choose an album, or `POST /api/albums` with `{"name": "Trips"}` to make one (no error if it is there).
 2. `GET /api/albums/{album}/photos` for what was sent before, each with `name` and `sha256`. Skip what has not changed.
 3. `PUT /api/albums/{album}/photos/{name}` with the file itself as the body. The same name again replaces it. The answer says
-   which `frames` can play it; 422 says why none ever can (square, too long, unreadable).
+   which `frames` can play it; 422 says why none ever can (square, too long, unreadable). Add `?shape=9x16` when the file
+   is cut for frames of that shape only, and `&title=…` for what the frames call it (`docs/uploads.md`).
 4. `DELETE /api/albums/{album}/photos/{name}` for what is gone. Only what was sent can be deleted, never the library's files.
 
 URL-encode `{album}` and `{name}`. Every field and error is in `docs/uploads.md`. What plays where is below; the rules about the

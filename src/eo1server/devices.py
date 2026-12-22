@@ -73,12 +73,19 @@ class Device:
         return self.id in (EO1, LANDSCAPE)
 
 
-def orientation_of(scr: str | None) -> Orientation | None:
+def size_of(scr: str | None) -> tuple[int, int] | None:
     """From a frame's "WIDTHxHEIGHT". None when it is missing or makes no sense."""
     m = re.fullmatch(r"(\d{1,5})x(\d{1,5})", scr or "")
-    if not m:
+    if not m or not int(m[1]) or not int(m[2]):
         return None
-    return Orientation.LANDSCAPE if int(m[1]) > int(m[2]) else Orientation.PORTRAIT
+    return int(m[1]), int(m[2])
+
+
+def orientation_of(scr: str | None) -> Orientation | None:
+    size = size_of(scr)
+    if size is None:
+        return None
+    return Orientation.LANDSCAPE if size[0] > size[1] else Orientation.PORTRAIT
 
 
 class Devices:
@@ -132,6 +139,7 @@ class Devices:
             d.player.become(kind, orientation)
         d.name, d.key = str(r["name"])[:MAX_NAME], str(r.get("key", ""))
         d.new, d.screen = bool(r.get("new", False)), str(r.get("screen", ""))
+        d.player.set_screen(size_of(d.screen))
         if p := r.get("page"):
             d.page = Page(str(p["id"]), str(p["url"]), str(p["tag"]), None if p["until"] is None else float(p["until"]))
         if link := r.get("bloomin8"):
@@ -210,6 +218,7 @@ class Devices:
                 d = self._known(key) or self._arrived(key, shape or Orientation.LANDSCAPE, name)
                 if shape is not None and d.screen != scr:
                     d.screen = str(scr)
+                    d.player.set_screen(size_of(d.screen))
                     self._save()
                 if address:
                     d.seen = (address, self._clock())
@@ -254,6 +263,7 @@ class Devices:
                     other.bloomin8 = None
             d.bloomin8, d.new = link, False
             d.screen = f"{size[0]}x{size[1]}"
+            d.player.set_screen(size)
             self._save()
 
     def remember(self) -> None:
@@ -369,6 +379,9 @@ class Devices:
             "new": d.new,
             "builtin": d.builtin,
             "screen": d.screen or None,
+            "width": size[0] if (size := p.size) else None,
+            "height": size[1] if size else None,
+            "display": "eink" if p.kind is DeviceType.EINK else "colour",
             "address": last[0] if last else None,
             "seen_at": last[1] if last else None,
             "play": None if p.kind is DeviceType.EO1 or d.bloomin8 else f"/play?device={d.id}",

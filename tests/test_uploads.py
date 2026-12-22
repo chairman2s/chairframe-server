@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import json
 import random
 
 import pytest
@@ -228,3 +229,125 @@ def test_the_qr_picture_has_the_frames_shape(size):
 def test_the_page_for_phones(env):
     client, _, _ = env
     assert "Legg til bilder" in client.get("/add").text
+
+
+# ---- what ChairPhoto sends with a file (docs/chairphoto.md) ----
+
+
+def frames_of(r):
+    return [f["id"] for f in r.json()["frames"]]
+
+
+def a_three_by_four_frame(client):
+    client.get("/api/frame/state?client=page&scr=1200x1600&device=hall")
+
+
+def test_a_file_for_one_shape_of_frame(env):
+    client, _, _ = env
+    a_three_by_four_frame(client)
+    tall = client.put("/api/albums/Trips/photos/sea (9x16).jpg?shape=9x16", content=b"tall", headers=KEY)
+    four = client.put("/api/albums/Trips/photos/sea (3x4).jpg?shape=3x4", content=b"four", headers=KEY)
+    anywhere = put(client)
+    assert (frames_of(tall), frames_of(four), frames_of(anywhere)) == (["eo1"], ["hall"], ["eo1", "hall"])
+    client.scan()
+    assert ready(client) == ready(client, "hall") == {"Trips": 3}  # own.jpg, sea.jpg and the one of its shape
+    photos = {p["name"]: p for p in client.get("/api/albums/Trips/photos", headers=KEY).json()["photos"]}
+    assert {n: p["shape"] for n, p in photos.items()} == {
+        "sea (9x16).jpg": "9x16",
+        "sea (3x4).jpg": "3x4",
+        "sea.jpg": None,
+    }
+
+
+def test_a_put_says_everything_about_the_file(env):
+    client, _, _ = env
+    a_three_by_four_frame(client)
+    url = "/api/albums/Trips/photos/sea (3x4).jpg"
+    client.put(f"{url}?shape=3x4&title=Sunset", content=b"four", headers=KEY)
+    again = client.put(url, content=b"four", headers=KEY)  # the same file, now for any frame and without a title
+    assert again.json()["unchanged"] and again.json()["shape"] is None and frames_of(again) == ["eo1", "hall"]
+    assert (again.json()["title"], again.json()["own_title"]) == ("sea (3x4)", None)
+
+
+def test_a_shape_no_frame_has_is_kept(env):
+    client, _, _ = env
+    r = client.put("/api/albums/Trips/photos/sea.jpg?shape=2x3", content=b"photo", headers=KEY)
+    assert r.status_code == 201 and r.json()["shape"] == "2x3" and frames_of(r) == []
+    client.scan()
+    assert ready(client) == {"Trips": 1}
+    a_three_by_four_frame(client)  # 2:3 is not 3:4 either
+    assert ready(client, "hall") == {"Trips": 1}
+
+
+def test_a_post_of_the_same_file_keeps_what_it_had(env):
+    client, _, _ = env
+    first = client.post("/api/albums/Trips/photos?name=sea.jpg&shape=9x16&title=Sea", content=b"photo", headers=KEY)
+    again = client.post("/api/albums/Trips/photos?name=sea.jpg", content=b"photo", headers=KEY)
+    assert first.status_code == 201 and again.json()["unchanged"]
+    assert (again.json()["shape"], again.json()["title"]) == ("9x16", "Sea")
+
+
+@pytest.mark.parametrize("shape", ["1x1", "0x16", "9x101", "nine", "9x", "9:16", "-9x16"])
+def test_shapes_that_make_no_sense(env, shape):
+    client, _, _ = env
+    r = client.put(f"/api/albums/Trips/photos/sea.jpg?shape={shape}", content=b"photo", headers=KEY)
+    assert r.status_code == 422 and "shape" in r.json()["detail"]
+
+
+def test_a_title_of_its_own_is_what_the_frames_show(env):
+    client, _, _ = env
+    r = client.put("/api/albums/Trips/photos/sea (9x16).jpg?title=  Sunset  at   sea ", content=b"photo", headers=KEY)
+    assert (r.json()["title"], r.json()["own_title"]) == ("Sunset at sea", "Sunset at sea")
+    client.scan()
+    titles = set()
+    for _ in range(4):
+        titles.add(client.get("/api/frame/state").json()["item"]["title"])
+        client.post("/api/now/next")
+    assert titles == {"own", "Sunset at sea"}
+    too_long = client.put(f"/api/albums/Trips/photos/sea.jpg?title={'x' * 201}", content=b"photo", headers=KEY)
+    assert too_long.status_code == 422
+
+
+def test_shape_and_title_after_a_restart(env):
+    client, clock, config = env
+    client.put("/api/albums/Trips/photos/sea.jpg?shape=3x4&title=Sea", content=b"photo", headers=KEY)
+    catalog = Catalog(config, probe=fake_probe, check=fake_check, render=FakeRender(), clock=clock)
+    with TestClient(create_app(config, catalog=catalog, clock=clock, background=False)) as again:
+        assert catalog.label("~uploads/Trips/sea.jpg").title == "Sea"
+        p = again.get("/api/albums/Trips/photos", headers=KEY).json()["photos"][0]
+        assert (p["shape"], p["title"], p["sha256"]) == ("3x4", "Sea", hashlib.sha256(b"photo").hexdigest())
+
+
+def test_an_older_servers_index_is_read(env):
+    client, clock, config = env
+    put(client)
+    index = config.uploads_dir / ".index.json"
+    st = (config.uploads_dir / "Trips" / "sea.jpg").stat()
+    index.write_text(json.dumps({"Trips/sea.jpg": [st.st_size, st.st_mtime_ns, "from the old index"]}))
+    catalog = Catalog(config, probe=fake_probe, check=fake_check, render=FakeRender(), clock=clock)
+    with TestClient(create_app(config, catalog=catalog, clock=clock, background=False)) as again:
+        p = again.get("/api/albums/Trips/photos", headers=KEY).json()["photos"][0]
+        assert (p["sha256"], p["shape"], p["own_title"]) == ("from the old index", None, None)
+        put(again, "sun.jpg")  # the next change writes the new format, with what the old one had
+    files = json.loads(index.read_text())["files"]
+    assert files["Trips/sea.jpg"]["sha256"] == "from the old index" and "Trips/sun.jpg" in files
+
+
+def test_what_this_server_can_do(env):
+    client, _, _ = env
+    info = client.get("/api/ui/info").json()
+    assert info["name"] == "ChairFrame-Server" and info["features"] == ["sizes", "shape", "title"]
+
+
+def test_every_device_has_a_size_and_a_kind_of_display(env):
+    client, _, _ = env
+    a_three_by_four_frame(client)
+    sizes = {d["id"]: (d["width"], d["height"], d["display"]) for d in client.get("/api/ui/devices").json()["devices"]}
+    assert sizes == {
+        "eo1": (1080, 1920, "colour"),  # never says, but is always this
+        "landscape": (None, None, "colour"),  # nothing has asked as it yet
+        "hall": (1200, 1600, "colour"),
+    }
+    client.put("/api/ui/devices/hall", json={"type": "eink"})
+    hall = next(d for d in client.get("/api/ui/devices").json()["devices"] if d["id"] == "hall")
+    assert hall["display"] == "eink"

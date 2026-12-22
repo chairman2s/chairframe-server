@@ -15,6 +15,12 @@ class DeviceType(StrEnum):
 
 TITLES = {DeviceType.EO1: "EO1", DeviceType.LCD: "LCD frame", DeviceType.EINK: "E-ink frame"}
 
+# The screen of a type that never says its size; the others are as they last reported.
+USUAL_SIZE: dict[DeviceType, tuple[int, int]] = {DeviceType.EO1: (1080, 1920)}
+
+# What GET /api/ui/info says this server can do (docs/web-api.md). Add a name when a feature ships; never rename one.
+SERVER_FEATURES = ("sizes", "shape", "title")
+
 # In the order the web UI shows them. "dashboard" is an address; the others are on or off.
 FEATURES = ("videos", "living", "special_days", "notifications", "clock", "weather", "night", "dashboard")
 
