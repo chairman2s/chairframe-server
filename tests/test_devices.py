@@ -8,11 +8,11 @@ import pytest
 from fakes import Clock, FakeRender, add, fake_check, fake_probe, make_config
 from fastapi.testclient import TestClient
 
-from eo1server.app import create_app
-from eo1server.catalog import Catalog
-from eo1server.devices import MAX_DEVICES
-from eo1server.models import Kind, Orientation, Rendition
-from eo1server.player import Player
+from chairframe.app import create_app
+from chairframe.catalog import Catalog
+from chairframe.devices import MAX_DEVICES
+from chairframe.models import Kind, Orientation, Rendition
+from chairframe.player import Player
 
 KEY = {"Authorization": "Bearer k"}
 EO1, WIDE = "/api/frame/state?scr=1080x1920", "/api/frame/state?scr=1280x800"

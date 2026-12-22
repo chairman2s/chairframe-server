@@ -3,8 +3,8 @@ import os
 import pytest
 from fakes import Clock, FakeRender, add, fake_check, fake_probe, make_config
 
-from eo1server.catalog import CACHE_GRACE_SECONDS, Catalog, Status
-from eo1server.models import RejectReason
+from chairframe.catalog import CACHE_GRACE_SECONDS, Catalog, Status
+from chairframe.models import RejectReason
 
 
 def make(tmp_path, **kw):
@@ -182,7 +182,7 @@ def test_background_threads_make_renditions(tmp_path):
 
 
 def test_temporary_failures_are_retried_then_rejected(tmp_path):
-    from eo1server.catalog import MAX_ATTEMPTS
+    from chairframe.catalog import MAX_ATTEMPTS
 
     c = make_config(tmp_path)
     attempts = []
@@ -260,7 +260,7 @@ def test_render_temp_files_are_not_cleaned_while_rendering(tmp_path):
 
 
 def test_renditions_of_an_older_recipe_are_made_again(tmp_path, monkeypatch):
-    from eo1server import models
+    from chairframe import models
 
     c, cat, render, _ = make(tmp_path)
     add(c, "A/x.jpg")

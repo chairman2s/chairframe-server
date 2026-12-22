@@ -14,8 +14,8 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from test_devices import devices, serve
 
-from eo1server import bloomin8
-from eo1server.models import Kind, Orientation, Rendition
+from chairframe import bloomin8
+from chairframe.models import Kind, Orientation, Rendition
 
 SERVER = "http://192.168.1.13:8090"
 HOUR = 3600

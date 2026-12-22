@@ -9,13 +9,13 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from test_render import ffmpeg, ffprobe, frame_at, is_blue, is_red, marked, needs_ffmpeg
 
-from eo1server.app import create_app
-from eo1server.catalog import Catalog, Status
-from eo1server.devices import orientation_of
-from eo1server.media import probe
-from eo1server.models import Orientation
-from eo1server.player import Player
-from eo1server.render import render
+from chairframe.app import create_app
+from chairframe.catalog import Catalog, Status
+from chairframe.devices import orientation_of
+from chairframe.media import probe
+from chairframe.models import Orientation
+from chairframe.player import Player
+from chairframe.render import render
 
 EO1, WIDE = "/api/frame/state?scr=1080x1920", "/api/frame/state?scr=1280x800"
 

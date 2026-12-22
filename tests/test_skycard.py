@@ -8,7 +8,7 @@ import astronomy as astro
 import pytest
 from PIL import Image
 
-from eo1server import skycard
+from chairframe import skycard
 
 CET = timezone(timedelta(hours=1))
 NIGHT = datetime(2026, 12, 11, 23, 0, tzinfo=CET)

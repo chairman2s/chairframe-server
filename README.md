@@ -18,8 +18,8 @@ A self-hosted picture and video server for the photo frames in the house: an Ele
 [`GLOSSARY.md`](GLOSSARY.md).
 
 **The name:** this was `eo1bian-server` until December 2026. These keep the old name, so nothing has to be set up again: the
-Home Assistant integration `eo1bian`, the data folder `/DATA/AppData/eo1bian-server`, the Python package `eo1server` and
-the Android app's id. An installed ZimaOS app needs one change: its image is now
+Home Assistant integration `eo1bian`, the data folder `/DATA/AppData/eo1bian-server` and the Android app's id. The
+Python package is now `chairframe`. An installed ZimaOS app needs one change: its image is now
 `ghcr.io/chairman2s/chairframe-server:latest`.
 
 ## Docs
@@ -48,7 +48,7 @@ Locally, with [uv](https://docs.astral.sh/uv/) and ffmpeg installed:
 
 ```sh
 uv sync
-PHOTOS_DIR=~/Pictures/eo1 DATA_DIR=/tmp/eo1-data uv run python -m eo1server   # http://localhost:8090/
+PHOTOS_DIR=~/Pictures/eo1 DATA_DIR=/tmp/eo1-data uv run python -m chairframe   # http://localhost:8090/
 uv run pytest            # tests (the ffmpeg ones need ffmpeg/ffprobe on PATH)
 uv run ruff check . && uv run ruff format --check .
 ```

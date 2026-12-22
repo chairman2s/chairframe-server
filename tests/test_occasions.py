@@ -8,12 +8,12 @@ import pytest
 from fakes import Clock, FakeRender, add, fake_check, fake_probe, make_config
 from fastapi.testclient import TestClient
 
-from eo1server import scenes
-from eo1server.app import create_app
-from eo1server.catalog import Catalog
-from eo1server.models import Kind, Rendition
-from eo1server.occasions import BadOccasion, Occasions, easter, next_on, on, valid_rule
-from eo1server.player import Player
+from chairframe import scenes
+from chairframe.app import create_app
+from chairframe.catalog import Catalog
+from chairframe.models import Kind, Rendition
+from chairframe.occasions import BadOccasion, Occasions, easter, next_on, on, valid_rule
+from chairframe.player import Player
 
 # ---- date rules ----
 

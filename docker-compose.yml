@@ -25,7 +25,7 @@ x-casaos:
   index: /
   port_map: "8090"
   scheme: http
-  icon: https://raw.githubusercontent.com/chairman2s/chairframe-server/main/src/eo1server/static/icon.svg
+  icon: https://raw.githubusercontent.com/chairman2s/chairframe-server/main/src/chairframe/static/icon.svg
   title:
     en_US: ChairFrame
   tagline:

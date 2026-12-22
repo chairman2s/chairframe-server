@@ -76,8 +76,8 @@ Each device type either shows notifications or says why it cannot, in `cannot.no
 6. **No CORS.** A web page from another address cannot call the API from the browser. Call it from your own server side.
 7. **Times** are Unix seconds (floats) on the server's clock. Compare with `server_time`, not with your own clock.
 8. **No API version.** Ignore fields you do not know, and treat missing ones as absent.
-9. **Old names.** The project was called `eo1bian-server`. The Python package `eo1server`, the Home Assistant domain
-   `eo1bian` and the Android id `com.github.chairman2s.eo1frame` keep their names. Do not rename them.
+9. **Old names.** The project was called `eo1bian-server`. The Home Assistant domain `eo1bian` and the Android id
+   `com.github.chairman2s.eo1frame` still have the old name, for now. The Python package is `chairframe`.
 
 ## 1. Files: add pictures and videos
 
@@ -326,7 +326,7 @@ The EO1 itself follows an older, fixed contract: `docs/frame-contract.md`. Do no
 
 ## 6. A scene inside the server
 
-A scene is an animation for a special day. Add one module in `src/eo1server/scenes/`: it is found by itself and
+A scene is an animation for a special day. Add one module in `src/chairframe/scenes/`: it is found by itself and
 can then be picked for any special day in the web UI. It is part of the image, so it needs a pull request and a new build.
 
 ```python
@@ -383,7 +383,7 @@ def painter(ctx) -> Callable[[int], np.ndarray]:
 
 ```sh
 uv sync
-PHOTOS_DIR=/tmp/lib DATA_DIR=/tmp/eo1-data NOTIFY_KEY=test uv run python -m eo1server   # http://localhost:8090/
+PHOTOS_DIR=/tmp/lib DATA_DIR=/tmp/eo1-data NOTIFY_KEY=test uv run python -m chairframe   # http://localhost:8090/
 uv run pytest
 uv run ruff check . && uv run ruff format --check .
 ```

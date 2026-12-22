@@ -1,4 +1,4 @@
-"""python -m eo1server: runs the server with settings from the environment (see config.py)."""
+"""python -m chairframe: runs the server with settings from the environment (see config.py)."""
 
 from __future__ import annotations
 

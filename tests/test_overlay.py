@@ -8,12 +8,12 @@ from fakes import Clock, FakeRender, add, fake_check, fake_probe, make_config
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from eo1server import weathercard
-from eo1server.app import create_app
-from eo1server.catalog import Catalog
-from eo1server.models import Orientation
-from eo1server.overlay import WEATHER_LASTS, LatestWeather
-from eo1server.player import Player
+from chairframe import weathercard
+from chairframe.app import create_app
+from chairframe.catalog import Catalog
+from chairframe.models import Orientation
+from chairframe.overlay import WEATHER_LASTS, LatestWeather
+from chairframe.player import Player
 
 KEY = {"Authorization": "Bearer k"}
 PAGE = "/api/frame/state?client=page&scr=1280x800"

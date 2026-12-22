@@ -10,11 +10,11 @@ from fakes import Clock, FakeRender, add, fake_check, fake_probe, make_config
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from eo1server import qrcard, uploads
-from eo1server.app import _for_phones, create_app
-from eo1server.catalog import Catalog
-from eo1server.config import Limits
-from eo1server.player import Player
+from chairframe import qrcard, uploads
+from chairframe.app import _for_phones, create_app
+from chairframe.catalog import Catalog
+from chairframe.config import Limits
+from chairframe.player import Player
 
 KEY = {"Authorization": "Bearer k"}
 

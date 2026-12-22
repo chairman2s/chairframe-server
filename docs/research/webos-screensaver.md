@@ -1,7 +1,7 @@
 # Research: an LG webOS TV as a second eo1bian screen (screensaver or ambient app)
 
 Researched 2026-12-04. Question: can a third-party app replace, or act as, the screensaver on an LG webOS TV, so the
-TV shows art from eo1bian-server ([`frame-contract.md`](../frame-contract.md), [`design.md`](../design.md))
+TV shows art from ChairFrame-Server ([`frame-contract.md`](../frame-contract.md), [`design.md`](../design.md))
 when it would otherwise idle? The TV model is unknown, so answers are given per webOS version and year.
 
 Naming: LG's marketing names and internal versions differ. webOS 22 = 7.x, 23 = 8.x, 24 = 9.x, 25 = 10.x,
@@ -205,7 +205,7 @@ CanI.RootMy.TV [34] is the authority for each firmware. Summary from the tools' 
 | Survives updates | yes | yes, while the session lasts | the mount may break; Aerial needed new code for 24, 25 and 26 |
 | Effort | high, and slow | **low**. Recommended first | medium; reuse Aerial's `apply.sh` approach |
 
-**What the eo1bian-server side needs (all approaches):**
+**What the ChairFrame-Server side needs (all approaches):**
 1. **A second screen profile, landscape 16:9.**
    - Today the server rejects anything that isn't portrait and builds 1080×1920 / rotated-H.264 renditions for
      the EO1 [design.md, frame-contract.md].
@@ -223,7 +223,7 @@ CanI.RootMy.TV [34] is the authority for each firmware. Summary from the tools' 
    - The `scr=` parameter already exists in the contract.
 3. **CORS:** add `Access-Control-Allow-Origin: *` on `/api/*` and on media, because a packaged app's page has a
    `file://` origin. Alternatively, ship a thin app that navigates to `http://<server>/tv/`, so the player code
-   is served by eo1bian-server and updates without reinstalling **(both untested on webOS)**.
+   is served by ChairFrame-Server and updates without reinstalling **(both untested on webOS)**.
 4. **HEVC/4K renditions are optional.** H.264 1080p plays on every webOS TV [6] and is cheapest to transcode on
    the ZimaCube. Add 4K HEVC later if a UHD panel makes the difference worth it.
 5. `blank: true` and a night schedule are useful, so the TV can sleep. OLED compensation runs at power-off
@@ -261,7 +261,7 @@ CanI.RootMy.TV [34] is the authority for each firmware. Summary from the tools' 
     schedule plus SSAP power-off **(inference)**.
   - LCD TVs: LG documents no Type 2/3 behaviour and no timeout figure [2].
 
-## Recommended approach for eo1bian-server
+## Recommended approach for ChairFrame-Server
 
 1. **Server, now:**
    - Add a `tv` screen with its own cycle and a landscape 1920×1080 rendition profile (JPEG; H.264 High 1080p,
@@ -277,7 +277,7 @@ CanI.RootMy.TV [34] is the authority for each firmware. Summary from the tools' 
      dims).
    - Maps the remote's ◀/▶ to next/prev for the TV screen.
    - Sideload it with Developer Mode, and set up Developer Mode auto-renewal.
-3. **Automation, no root:** use Home Assistant (or eo1bian-server itself through SSAP) to wake the TV and launch
+3. **Automation, no root:** use Home Assistant (or ChairFrame-Server itself through SSAP) to wake the TV and launch
    the app on a schedule, and to turn the TV off at night [40].
 4. **Later, only if the TV can be rooted:** install the same HTML page as `com.webos.app.screensaver`, following
    `custom-screensaver-aerial`'s webOS 25/26 method (web appinfo with `defaultWindowType: screenSaver`, SAM

@@ -9,11 +9,11 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from test_notify import _png
 
-from eo1server.app import create_app
-from eo1server.catalog import Catalog
-from eo1server.features import DeviceType, unsupported
-from eo1server.notifiers import NOTIFIERS
-from eo1server.player import Player
+from chairframe.app import create_app
+from chairframe.catalog import Catalog
+from chairframe.features import DeviceType, unsupported
+from chairframe.notifiers import NOTIFIERS
+from chairframe.player import Player
 
 KEY = {"Authorization": "Bearer k"}
 
@@ -127,7 +127,7 @@ def test_switched_off_or_turned_into_a_type_that_cannot(env):
 
 
 def test_an_urgent_one_for_another_frame_does_not_wake_the_eo1(tmp_path, monkeypatch):
-    from eo1server import frame_agent
+    from chairframe import frame_agent
 
     sent = []
     monkeypatch.setattr(frame_agent, "send_later", lambda *a, **kw: sent.append(a))

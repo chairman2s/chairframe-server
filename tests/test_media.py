@@ -9,9 +9,9 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from eo1server.config import Limits
-from eo1server.media import UnreadableError, check, is_candidate, probe, video_info, video_rotation
-from eo1server.models import Kind, MediaInfo, Orientation, RejectReason
+from chairframe.config import Limits
+from chairframe.media import UnreadableError, check, is_candidate, probe, video_info, video_rotation
+from chairframe.models import Kind, MediaInfo, Orientation, RejectReason
 
 needs_ffmpeg = pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="no ffmpeg")
 

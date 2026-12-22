@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import random
 
-from eo1server.offline import choose
+from chairframe.offline import choose
 
 
 def _candidates(n: int, size: int = 100) -> list[tuple[str, int]]:

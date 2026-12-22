@@ -8,12 +8,12 @@ from fakes import Clock, FakeRender, add, fake_check, fake_probe, make_config
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from eo1server import living
-from eo1server import render as r
-from eo1server.app import create_app
-from eo1server.catalog import Catalog, NotAPhoto
-from eo1server.models import Kind, Rendition
-from eo1server.player import Player
+from chairframe import living
+from chairframe import render as r
+from chairframe.app import create_app
+from chairframe.catalog import Catalog, NotAPhoto
+from chairframe.models import Kind, Rendition
+from chairframe.player import Player
 
 
 class FakeLiving:
