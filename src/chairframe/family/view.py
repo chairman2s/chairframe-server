@@ -198,9 +198,11 @@ class View:
     def _chores(self, first: date, last: date, week_start: int) -> list[dict[str, Any]]:
         a, b = first.isoformat(), last.isoformat()
         done: dict[str, dict[str, str]] = {}
+        gave: dict[str, dict[str, int]] = {}
         for key, d in self._store.all("done").items():
             if a <= key[-10:] < b:
                 done.setdefault(key[:-11], {})[key[-10:]] = d.get("person", "")
+                gave.setdefault(key[:-11], {})[key[-10:]] = d.get("stars", 0)
         people = self._store.all("people")
         return [
             {
@@ -217,6 +219,7 @@ class View:
                 "part": c.get("part", ""),
                 "who": chores.who(c, first, last, people, week_start),
                 "done": done.get(k, {}),
+                "gave": {d: n for d, n in gave.get(k, {}).items() if n != c.get("stars", 0)},
             }
             for k, c in self._sorted("chores")
             if (c.get("from") or a) < b and (c.get("until") or a) >= a

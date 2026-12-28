@@ -357,7 +357,9 @@
     var s = F.sheet(t(r ? "edit_reward" : "new_reward"), [field(t("what"), name), field(t("cost"), cost), h("div.field", null, h("span", null, t("who_any")), picker(who, false))],
       [r ? kill(function () { F.ops([{ coll: "rewards", key: r.key, "delete": true }]); s.close(); }) : null, save(function () {
         if (!name.value.trim()) return name.focus();
-        F.ops([{ coll: "rewards", key: r ? r.key : F.id(), set: { title: name.value.trim(), cost: Math.max(1, Math.min(1000000, Math.round(+cost.value || 1))), person: who[0] || "" } }]);
+        var set = { title: name.value.trim(), cost: Math.max(1, Math.min(1000000, Math.round(+cost.value || 1))), person: who[0] || "" };
+        if (!r) set.order = F.epoch(); // so that they stay in this order in a backup too
+        F.ops([{ coll: "rewards", key: r ? r.key : F.id(), set: set }]);
         s.close();
       })], { focus: r ? null : "#reward" });
   };

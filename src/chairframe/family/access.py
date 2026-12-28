@@ -81,9 +81,10 @@ class _Tries:
 
     at: dict[str, list[float]] = field(default_factory=dict)
 
-    def check(self, address: str, now: float) -> None:
+    def check(self, address: str, now: float, known: bool = False) -> None:
+        """`known`: a screen that is in already. Strangers cannot use up its guesses."""
         self.at = {a: kept for a, ts in self.at.items() if (kept := [t for t in ts if abs(now - t) < CODE_SECONDS])}
-        if len(self.at.get(address, ())) >= TRIES or sum(map(len, self.at.values())) >= ALL_TRIES:
+        if len(self.at.get(address, ())) >= TRIES or (not known and sum(map(len, self.at.values())) >= ALL_TRIES):
             raise HTTPException(429, "too many wrong codes: wait ten minutes")
 
     def wrong(self, address: str, now: float) -> None:
@@ -339,7 +340,7 @@ class Access(Door):
         """Lets in the screen that shows this code; answers its name."""
         now = self._clock()
         with self._lock:
-            self._tries.check(address, now)
+            self._tries.check(address, now, known=True)
             a = self._asks.get(_plain(code))
             if a is None or not _good(a.until, now):
                 self._tries.wrong(address, now)

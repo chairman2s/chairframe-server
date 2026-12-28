@@ -452,7 +452,7 @@
     if (!c) return;
     if (!c.done) c.done = {};
     by = has(c.done, d) ? c.done[d] : null;
-    paid = by === null ? 0 : has(v._paid, op.key) ? v._paid[op.key] : c.stars || 0;
+    paid = by === null ? 0 : has(v._paid, op.key) ? v._paid[op.key] : c.gave && has(c.gave, d) ? c.gave[d] : c.stars || 0;
     if (by !== null) stars(v, by, -paid);
     if (op["delete"]) { delete c.done[d]; delete v._paid[op.key]; return; }
     now = typeof s.stars === "number" ? s.stars : by === null ? c.stars || 0 : paid;
@@ -519,7 +519,7 @@
         if (c === "people" && v._owed[op.key]) { x.stars += v._owed[op.key]; delete v._owed[op.key]; } // what went on while they were away
         if (c === "recipes") for (d in memo.recipe) if (memo.recipe[d] === op.key && v.meals[d] && !v.meals[d].recipe) v.meals[d].recipe = op.key;
       } else x = list[i];
-      if (c === "chores" && s.stars !== undefined) for (d in x.done) if (!has(v._paid, op.key + "@" + d)) v._paid[op.key + "@" + d] = x.stars || 0; // what is ticked keeps what it gave
+      if (c === "chores" && s.stars !== undefined) for (d in x.done) if (!has(v._paid, op.key + "@" + d) && !(x.gave && has(x.gave, d))) v._paid[op.key + "@" + d] = x.stars || 0; // what is ticked keeps what it gave
       if (c === "messages" && i > 0 && s.text !== undefined && s.text !== x.text) { list.splice(i, 1); list.unshift(x); } // written now: the newest
       put(x, s, not);
     }

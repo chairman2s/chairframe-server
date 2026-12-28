@@ -177,6 +177,23 @@ def test_guessing_codes(house, wall):
     assert c.get(path).status_code == 303
 
 
+def test_strangers_guessing_do_not_stop_the_family(house, wall):
+    code = house.client().post("/api/family/ask", json={"name": "TV"}).json()["ask"]
+    for n in range(25):
+        c = house.client(client=(f"10.0.0.{n + 1}", 1))
+        assert [c.get("/family/join/AAAAAAAAAA").status_code for _ in range(20)] == [404] * 20
+    assert house.client(client=("10.0.1.1", 1)).get("/family/join/AAAAAAAAAA").status_code == 429
+    assert wall.post("/api/family/let-in", json={"code": code}).status_code == 200
+
+
+def test_the_stars_a_tick_gave_are_told(wall):
+    ops(wall, {"coll": "chores", "key": "cat", "set": {"title": "Cat", "stars": 2}})
+    ops(wall, {"coll": "done", "key": "cat@2026-12-28", "set": {"person": "", "stars": 2}})
+    assert wall.get(WEEK).json()["chores"][0]["gave"] == {}
+    ops(wall, {"coll": "chores", "key": "cat", "set": {"stars": 5}})
+    assert wall.get(WEEK).json()["chores"][0]["gave"] == {"2026-12-28": 2}
+
+
 def test_a_frame_is_let_in(house, wall):
     frame, thief = house.client(), house.client()
     code = frame.post("/api/family/ask", json={"name": "Kitchen"}).json()["ask"]

@@ -64,6 +64,13 @@ test('three taps on a reward for all the stars leave none, not less, once the pa
   G.apply(next, { coll: 'spent', key: 's', delete: true }, memo);
   assert.equal(next.people[0].stars, 5);
 });
+test('unticking a chore takes back the stars it gave, not those it gives now', () => {
+  const v = view();
+  v.people[0].stars = 2;
+  v.chores = [{ key: 'c', title: 'C', stars: 5, days: [], who: {}, done: { '2026-12-28': 'p' }, gave: { '2026-12-28': 2 } }];
+  G.apply(v, { coll: 'done', key: 'c@2026-12-28', delete: true }, {});
+  assert.equal(v.people[0].stars, 0);
+});
 test('an edit the page does not know what to make of does no harm', () => {
   for (const op of [{ coll: 'pets', key: 'x', set: { a: 1 } }, { coll: 'events', key: 'gone', set: { title: 'x' } }, { coll: 'events', key: 'gone', split: '2026-12-30', to: 'y', set: {} }, { coll: 'done', key: 'no@2026-12-30', set: { person: 'p' } }, { coll: 'items', key: 'i', set: { list: 'none', text: 'x' } }, { coll: 'overrides', key: 'e@2026-12-30', set: { title: 'x' } }, { coll: 'chores', key: 'c', delete: true }]) {
     const v = view(), was = JSON.stringify(v.people);
