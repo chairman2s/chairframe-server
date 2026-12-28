@@ -1,0 +1,21 @@
+# ChairFrame on any home server with Docker: Synology, QNAP, Unraid, a Raspberry Pi 4 or 5, an old PC.
+# Paste this into the server's Docker app, or run: docker compose -f docker-compose.home.yml up -d
+# Then open http://<the server's address>:8090/family. More: docs/family-install.md
+name: chairframe-server
+services:
+  chairframe-server:
+    image: ghcr.io/chairman2s/chairframe-server:latest
+    container_name: chairframe-server
+    # The server's own network, so that screens find it by themselves. On Docker Desktop (Mac, Windows), use
+    # ports: ["8090:8090"] instead, and type the address on the screen.
+    network_mode: host
+    volumes:
+      - data:/data          # the calendar and its daily backups
+      - photos:/photos:ro   # or a folder with your photo albums: /volume1/photo:/photos:ro
+    environment:
+      TZ: Europe/Oslo       # your time zone
+      MAX_JOBS: "1"
+    restart: unless-stopped
+volumes:
+  data:
+  photos:
