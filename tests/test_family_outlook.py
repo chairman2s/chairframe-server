@@ -14,7 +14,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from family_fakes.outlook_fake import Fault, OutlookFake
+from family_fakes.outlook_fake import Fault, Oops, OutlookFake
 
 from chairframe.family import outlook, recur
 from chairframe.family.model import Changed, Denied, Series, ServiceDown
@@ -837,3 +837,240 @@ def test_random_edits_from_both_sides(seed):
             token = c.token
             made = c.items[0]
     assert len(fake.live()) == 1
+
+
+# -- what the stress test found
+
+
+def test_a_known_copy_does_not_make_ours_a_copy(fake):
+    """The first event is deleted and its copy stays. Ours, made again with the key, is younger than the copy."""
+    o = link(fake)
+    made = o.create("e1", WEEKLY)
+    copy = fake.person_copies(made.remote_id)
+    token = o.changes(None).token
+    fake.person_deletes(made.remote_id)
+    token = o.changes(token).token
+    fake.time += 60
+    new = o.create("e1", WEEKLY)
+    for again in (link(fake), link(fake)):
+        c = again.changes(token)
+        token = c.token
+        assert {r.remote_id: r.key for r in c.items} in ({new.remote_id: "e1"}, {})
+        assert again.get(new.remote_id).key == "e1"
+        assert again.get(copy.id).key is None
+        assert again.create("e1", WEEKLY).remote_id == new.remote_id
+        assert len(fake.live()) == 2
+        fake.person_edits(new.remote_id, subject="Seen")
+
+
+SKIPPED = [
+    ("2027-03-28T02:30", "2027-03-28T03:30"),
+    ("2027-03-28T02:15", "2027-03-28T02:45"),
+    ("2027-03-28T01:30", "2027-03-28T02:30"),
+]
+
+
+@pytest.mark.parametrize(("start", "end"), SKIPPED)
+@pytest.mark.parametrize("ours", [True, False])
+def test_a_series_that_starts_or_ends_in_a_skipped_hour(fake, start, end, ours):
+    """In Oslo 28 March 2027 has no 02:30. Outlook gives the first date's time, which is an hour later."""
+    zone = "W. Europe Standard Time"
+    rule = {"type": "weekly", "interval": 1, "daysOfWeek": ["sunday"]}
+    s = replace(WEEKLY, start=start, end=end, overrides={"2027-04-04": {"title": "Away"}})
+    o = link(fake)
+    if ours:
+        i = o.create("e1", s).remote_id
+    else:
+        i = fake.person_makes(
+            subject=WEEKLY.title,
+            start={"dateTime": f"{start}:00", "timeZone": zone},
+            end={"dateTime": f"{end}:00", "timeZone": zone},
+            recurrence={"pattern": rule, "range": {"type": "noEnd", "startDate": start[:10]}},
+        ).id
+        fake.person_edits(i, "2027-04-04", subject="Away")
+    for r in (o.get(i), link(fake).changes(None).items[0]):
+        assert (r.series.start, r.series.end, r.series.tz) == (start, end, OSLO)
+        assert r.series.overrides == {"2027-04-04": {"title": "Away"}}
+    n = len(fake.log)
+    o.update(r, r.series)
+    if ours:
+        assert len(fake.log) == n
+    # Somebody puts it at the time it seemed to have
+    late = {"dateTime": "2027-03-28T03:30:00", "timeZone": zone}
+    fake.person_edits(i, start=late, end={**late, "dateTime": "2027-03-28T04:30:00"})
+    assert (o.get(i).series.start, o.get(i).series.end) == ("2027-03-28T03:30", "2027-03-28T04:30")
+
+
+def test_one_date_only_and_in_a_skipped_hour(fake):
+    """No other date to ask: then what we wrote."""
+    o = link(fake)
+    s = replace(WEEKLY, start="2027-03-28T02:30", end="2027-03-28T03:30", rrule="FREQ=WEEKLY;COUNT=1")
+    assert o.create("e1", s).series == s
+
+
+def refusing(fake: OutlookFake, *days: str) -> list[str]:
+    """Outlook takes no change of these dates, for a reason of its own. → the dates that were asked for."""
+    asked: list[str] = []
+    really = fake._apply_single
+
+    def apply(e, day, body):
+        if str(day) in days:
+            asked.append(str(day))
+            raise Oops(400, "ErrorInvalidRequest", "Not this one")
+        really(e, day, body)
+
+    fake._apply_single = apply
+    return asked
+
+
+@pytest.mark.parametrize("drops", [True, False])
+@pytest.mark.parametrize("before", [{}, {"title": "Away"}])
+def test_a_refused_date_is_asked_for_once(fake, drops, before):
+    fake.drops_dates = drops
+    o = link(fake)
+    old = {"2027-01-12": before} if before else {}
+    made = o.create("e1", replace(WEEKLY, overrides=old))
+    token = o.changes(None).token
+    asked = refusing(fake, "2027-01-12")
+    dates = {"2027-01-12": {"title": "At home"}, "2027-01-19": {"title": "Match"}}
+    want = replace(WEEKLY, start="2027-01-05T18:00", end="2027-01-05T19:30", overrides=dates)
+    with pytest.raises(outlook.Refused, match="Not this one"):
+        o.update(made, want)
+    assert asked == ["2027-01-12"]
+    assert dates_there(fake, made.remote_id)["2027-01-19"] == ("2027-01-19T18:00", "Match")  # the others are there
+    # It is not reported as done, nor as something a person took away
+    there = replace(want, overrides={**old, "2027-01-19": {"title": "Match"}})
+    for _ in range(4):
+        c = o.changes(token)
+        token = c.token
+        assert all(r.series == there for r in c.items)
+        fake.time += 9 * 3600
+    assert o.get(made.remote_id).series == there
+    assert "Not this one" in o.fits(want)
+    assert asked == ["2027-01-12"]
+    # Another change of the event tries again
+    want = replace(want, title="Football!")
+    assert o.fits(want) is None
+    with pytest.raises(outlook.Refused):
+        o.update(o.get(made.remote_id), want)
+    assert asked == ["2027-01-12"] * 2
+    # And taking back what was refused leaves nothing behind
+    del fake._apply_single
+    want = replace(want, overrides=there.overrides)
+    assert o.update(o.get(made.remote_id), want).series == want
+    assert link(fake).get(made.remote_id).series == want
+    assert dates_there(fake, made.remote_id)["2027-01-12"][1] == (before.get("title") or "Football!")
+
+
+def test_a_refused_event_is_asked_for_once(fake):
+    o = link(fake)
+
+    def refuse(*args):
+        raise Oops(400, "ErrorInvalidRequest", "Not this one")
+
+    fake._create = refuse
+    with pytest.raises(outlook.Refused):
+        o.create("e1", WEEKLY)
+    assert "Not this one" in o.fits(WEEKLY)
+    assert o.fits(replace(WEEKLY, title="Other")) is None
+
+
+def test_the_rest_of_a_change_that_was_cut_off_is_refused(fake):
+    o = link(fake)
+    made = o.create("e1", replace(WEEKLY, overrides={"2027-01-12": {"title": "Away"}}))
+    token = o.changes(None).token
+    fake.faults.append(Fault("timeout", method="PATCH", path=".2027-"))
+    with pytest.raises(ServiceDown):
+        o.update(made, replace(made.series, start="2027-01-05T18:00", end="2027-01-05T19:30"))
+    asked = refusing(fake, "2027-01-12")
+    for _ in range(4):
+        c = o.changes(token)
+        token = c.token
+        assert all(r.series.overrides == {"2027-01-12": {"title": "Away"}} for r in c.items)
+    assert asked == ["2027-01-12"]
+
+
+@pytest.mark.parametrize("readable", [True, False])
+def test_what_is_deleted_when_outlook_does_not_filter_by_uid(fake, readable):
+    fake.filters_uid, fake.keeps_deleted_readable = False, readable
+    o = link(fake)
+    made = [o.create(f"e{i}", WEEKLY) for i in range(15)]  # more than a page
+    token = o.changes(None).token
+    fake.person_deletes(made[0].remote_id)
+    fake.person_moves(made[1].remote_id, "cal-2")
+    assert [o.get(m.remote_id) is None for m in made] == [True, True, *[False] * 13]
+    for m in made[:2]:
+        with pytest.raises(Changed) as e:
+            o.update(m, replace(WEEKLY, title="Other"))
+        assert e.value.gone
+    assert {r.remote_id for r in o.changes(token).items if r.deleted} == {m.remote_id for m in made[:2]}
+    fake.time += 86401
+    c = o.changes(token)
+    assert c.full
+    assert {r.remote_id for r in c.items} == {m.remote_id for m in made[2:]}
+
+
+def test_a_list_that_loses_a_row_between_its_pages_is_no_proof(fake):
+    """The pages count from the front, so a delete on the way hides one event at the seam."""
+    fake.filters_uid = False
+    o = link(fake)
+    made = [o.create(f"e{i}", WEEKLY) for i in range(12)]
+    seen = []
+
+    def delete_on_the_way(method, path):
+        if path.endswith("/events"):
+            seen.append(path)
+            if len(seen) == 3:  # the refused filter, the first page, the second
+                fake.person_deletes(made[0].remote_id)
+
+    delete_on_the_way.again = True
+    fake.before = delete_on_the_way
+    assert o.get(made[10].remote_id) is not None
+    assert len(seen) > 3
+
+
+@pytest.mark.parametrize(
+    ("own", "fits"),
+    [
+        ({"start": "2027-05-10", "end": "2027-05-12"}, False),
+        ({"start": "2027-05-10", "end": "2027-05-11"}, True),
+        ({"start": "2027-05-09", "end": "2027-05-10"}, False),
+    ],
+)
+def test_an_all_day_date_among_dates_with_a_time(fake, own, fits):
+    o = link(fake)
+    daily = replace(WEEKLY, start="2027-05-04T03:00", end="2027-05-04T04:30", rrule="FREQ=DAILY")
+    made = o.create("e1", daily)
+    want = replace(daily, overrides={"2027-05-10": own})
+    assert (o.fits(want) is None) is fits
+    if fits:
+        assert o.update(made, want).series == want
+
+
+@pytest.mark.parametrize("floats", [True, False])
+@pytest.mark.parametrize(
+    ("home", "zone"),
+    [(OSLO, "Eastern Standard Time"), ("America/Los_Angeles", "Tokyo Standard Time"), (OSLO, "Tokyo Standard Time")],
+)
+def test_a_time_on_one_date_of_an_all_day_series_of_another_zone(fake, home, zone, floats):
+    fake.all_day_floats = floats
+    o = link(fake, tz=home)
+    e = fake.person_makes(
+        subject="School",
+        isAllDay=True,
+        start={"dateTime": "2027-03-09T00:00:00", "timeZone": zone},
+        end={"dateTime": "2027-03-10T00:00:00", "timeZone": zone},
+        recurrence={
+            "pattern": {"type": "weekly", "interval": 1, "daysOfWeek": ["tuesday"]},
+            "range": {"type": "noEnd", "startDate": "2027-03-09"},
+        },
+    )
+    r = o.get(e.id)
+    dates = {
+        "2027-03-16": {"start": "2027-03-16T07:00", "end": "2027-03-16T07:30"},
+        "2027-03-23": {"start": "2027-03-24", "end": "2027-03-25"},
+        "2027-03-30": {"title": "Closed"},
+    }
+    want = replace(r.series, overrides=dates)
+    assert o.update(r, want).series == want
+    assert link(fake, tz=home).get(e.id).series == want
