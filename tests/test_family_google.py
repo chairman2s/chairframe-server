@@ -799,6 +799,25 @@ def test_a_person_changes_a_half_written_event(one):
     assert r.series.start == "2027-01-05T19:00"
 
 
+def test_a_person_gives_a_half_written_series_another_title():
+    """Google leaves its dates as they are, and shows the old title there: so do we, cut off or not."""
+    fake = FakeGoogle(rewrites="kept")
+    cal = link(fake)
+    own = {"2027-01-19": {"location": "Away"}}
+    made = cal.create("e1", weekly(overrides=own))
+    was = made.series.title
+    writes = iter(range(9))
+    fake.fault = lambda method, _: "timeout_before" if method == "PATCH" and next(writes) > 0 else None
+    with pytest.raises(ServiceDown):
+        cal.update(made, weekly(notes="New", overrides=own))
+    fake.fault = None
+    fake.person.edit(made.remote_id, summary="Theirs")
+    now = cal.get(made.remote_id)
+    assert now.series.title == "Theirs" and now.updated > 0
+    assert now.series.overrides == {"2027-01-19": {"location": "Away", "title": was}}
+    assert see(fake) == shown(now.series)
+
+
 def test_lists_that_lag_behind(fake):
     cal = link(fake)
     made = cal.create("e1", BEFORE)

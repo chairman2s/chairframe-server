@@ -19,11 +19,12 @@ class Denied(Exception):
 
 
 class Changed(Exception):
-    """The event is not as we last saw it: read it, merge, try again. `gone`: it was deleted there."""
+    """The event is not as we last saw it: read it, merge, try again. `gone`: it was deleted there. `left`: we deleted
+    it ourselves, and it turned out to have been changed just before: as it was then."""
 
-    def __init__(self, message: str = "", gone: bool = False) -> None:
+    def __init__(self, message: str = "", gone: bool = False, left: Remote | None = None) -> None:
         super().__init__(message)
-        self.gone = gone
+        self.gone, self.left = gone, left
 
 
 FIELDS = ("title", "start", "end", "all_day", "tz", "location", "notes", "rrule", "second")

@@ -116,7 +116,11 @@ def _names(*all_units: Units) -> list[str]:
 
 def changed(side: Series, shadow: Units) -> bool:
     now = units(side)
-    return any(_value(n, side, now, shadow) != shadow.get(n) for n in _names(now, shadow))
+    return any(
+        _value(n, side, now, shadow) != shadow.get(n)
+        and not (n == "rrule" and _same_dates(shadow.get(n), now.get(n), side))
+        for n in _names(now, shadow)
+    )
 
 
 _DATE_PARTS = ("title",), ("start", "end", "second"), ("location",), ("notes",)
@@ -151,11 +155,35 @@ def merge(
             out[n] = a
         elif a == sh.get(n):
             out[n] = b
+        elif n == "rrule" and _same_dates(sr.get(n), b, remote):
+            out[n] = a
+        elif n == "rrule" and _same_dates(sh.get(n), a, hub):
+            out[n] = b
         elif n.startswith("o:"):
+            if a and a.get("cancelled") and not sr.get(n) and _saved_again(b, remote):
+                out[n] = a
+                continue
             out[n] = _merge_date(a, b, sr.get(n), lambda f, n=n: hub_time(n, f) > updated)
         else:
             out[n] = a if hub_time(n, "") > updated else b
     return out
+
+
+def _saved_again(date: Any, series: Series) -> bool:
+    """A date with nothing of its own but notes that lost an empty line: what is left by Outlook's apps when a date is
+    saved again. Nobody edited it."""
+    return bool(date) and set(date) == {"notes"} and str(date["notes"]).split() == series.notes.split()
+
+
+def _same_dates(was: Any, now: Any, side: Series) -> bool:
+    """Whether only the day it ends was changed, and no date came or went with that: nothing to beat a real change of
+    the other side with."""
+    if not (isinstance(was, str) and was and isinstance(now, str) and now):
+        return False
+    if recur.written(was, UNTIL=None) != recur.written(now, UNTIL=None):
+        return False
+    a, b = sorted((recur.rule(x, side.start, side.tz) for x in (was, now)), key=lambda r: r.until)
+    return a.until == b.until or b.next(a.until + timedelta(days=1)) is None
 
 
 def _same_zone(a: Any, b: Any) -> bool:
@@ -962,6 +990,10 @@ class _Run:
             back = bool(past)
             key = key or _made_key(remote.uid or f"{a.service} {a.calendar} {remote.remote_id}")
             old = s._link(db, "account=? AND key=?", a.key, key)
+            if back and old and old.state == "new" and old.intents:  # may have been made, or will be
+                self._past(db, _ORPHAN + key, key, old.intents)
+            if back and old and old.state == "new" and self._hub(key) is None:
+                self._gone(db, old)  # deleted here, and since then put back there: it comes in again
             same = old and old.state == "gone" and (old.remote_id, old.etag) == (remote.remote_id, remote.etag)
             if same and _read_only(remote):
                 return key  # it was deleted here, and could not be there: no news, unless it has changed (_fresh)
@@ -979,8 +1011,6 @@ class _Run:
             if (heir or copied) and not orphan:
                 return _made_key(f"{remote.uid} {a.calendar} {remote.remote_id}")
             if back and old and old.state == "new" and not old.sr:  # where it left off
-                if old.intents:  # what we asked for in its place may have been made, or will be
-                    self._past(db, _ORPHAN + key, key, old.intents)
                 old.sh, old.sr, old.intents = json.loads(past[1]), json.loads(past[1]), []
                 s._save(db, old)
         if orphan:
@@ -1018,9 +1048,10 @@ class _Run:
                 (remote.remote_id, a.key, key),
             )
             if back:
+                here = past[1] if self._hub(key) else "{}"  # deleted here: then it was put back since
                 db.execute(
                     "UPDATE sync_links SET sh=?, sr=?, intents='[]' WHERE account=? AND key=?",
-                    (past[1], past[1], a.key, key),
+                    (here, here, a.key, key),
                 )
         return key
 
@@ -1058,6 +1089,11 @@ class _Run:
             try:
                 got = self._write(key, plan)
             except Changed as e:
+                if plan.kind == "delete" and e.left:
+                    self._save_what_is_left(key, e.left)
+                    return
+                if plan.kind == "delete":
+                    self._not_deleted(key)
                 if plan.kind == "create" or plan.remote is None:
                     seen = UNSEEN
                 else:
@@ -1208,6 +1244,7 @@ class _Run:
         again = _made_key(f"{key} again")
         db.execute("UPDATE OR IGNORE sync_links SET key=? WHERE key=? AND state='gone'", (again, key))
         db.execute("UPDATE sync_past SET key=? WHERE key=?", (again, key))
+        self.s.store.became(key, again)
         return again
 
     def _import(self, db: sqlite3.Connection, link: _Link, remote: Remote) -> None:
@@ -1221,7 +1258,7 @@ class _Run:
         got = self._bring(link.key, self._hub(link.key), series, not remote.key, remote.updated)
         self._know(link, remote)
         self._agree(link, units(got), units(series))
-        link.why, link.tries, link.next_at, link.reread = "", 0, 0.0, False
+        link.why, link.tries, link.next_at, link.reread, link.intents = "", 0, 0.0, False, []
         self.s._save(db, link)
 
     def _agree(self, link: _Link, hub: Units, there: Units) -> set[str]:
@@ -1334,7 +1371,16 @@ class _Run:
                 self._will_delete(link)
                 self.s._save(db, link)
                 return _Plan("delete", remote, None)
-            if heir := self._heir(db, link.key):
+            heir = self._heir(db, link.key)
+            if heir and heir == _made_key(f"{link.key} again"):
+                known = self.s._link(db, "account=? AND key=?", link.account, heir)
+                if known is None or known.state != "live":  # it is that one that was changed here
+                    db.execute(
+                        "DELETE FROM sync_links WHERE account=? AND key IN (?,?)", (link.account, link.key, heir)
+                    )
+                    link.key = heir
+                    return self._both(db, link, self._hub(heir), remote, there)
+            if heir:
                 # What was changed there is for the event this has become. That one is made there, and this one goes.
                 self._know(link, remote)
                 if there_now := self._hub(heir):
@@ -1360,6 +1406,29 @@ class _Run:
         """Saved before it is asked for, as what we send is: should the answer be lost, it was not a person."""
         if {} not in link.intents:
             link.intents = [*link.intents, {}][-6:]
+
+    def _save_what_is_left(self, key: str, left: Remote) -> None:
+        """Our delete took an edit with it that we had not seen: an edit wins, so the event comes in again."""
+        there = canon(left.series, self.home) if left.series else None
+        with self.s._tx() as db:
+            link = self.s._link(db, "account=? AND key=?", self.a.key, key)
+            assert link
+            if (heir := self._heir(db, key)) and there and (hub := self._hub(heir)):
+                self._merge(link, heir, hub, left, there, units(there))
+            self._gone(db, link)
+            if heir or there is None or self._hub(key):
+                return
+            if self._heir(db, key, loose=True):  # edits of this key would go astray
+                key = self._again(db, key)
+            self._bring(key, None, there, not left.key, left.updated)
+        self._settle(key, UNSEEN)
+
+    def _not_deleted(self, key: str) -> None:
+        """The service said no to it: what is there is news, and not what a delete of ours left."""
+        with self.s._tx() as db:
+            if link := self.s._link(db, "account=? AND key=?", self.a.key, key):
+                link.intents = [i for i in link.intents if i]
+                self.s._save(db, link)
 
     def _merge(self, link: _Link, key: str, hub: _Hub, remote: Remote, there: Series, r: Units) -> Series:
         """Merges what is there into the event `key` here. What that became."""
@@ -1395,6 +1464,8 @@ class _Run:
         same = bool(link.intents) and link.intents[-1] == sending
         if not same:
             link.intents = [*link.intents, sending][-6:]
+        if remote is None and len(link.intents) > 1 - same:  # asked before: there may come to be two
+            self._past(db, _ORPHAN + link.key, link.key, link.intents)
         if link.next_at > self.s.clock() and same:
             self.s._save(db, link)
             return None  # it was refused as it is; later, or when it is changed

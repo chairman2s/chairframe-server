@@ -481,13 +481,22 @@ def _fields(s: Series) -> list[Any]:
 
 
 def _pack(
-    dates: Mapping[str, Any], known: list[str], old: Mapping[str, str], at: float | None = None
+    dates: Mapping[str, Any],
+    known: list[str],
+    old: Mapping[str, str],
+    at: float | None = None,
+    texts: Mapping[str, str] | None = None,
 ) -> dict[str, str | None]:
-    """The journal. `at`: when the person did what is only put right here."""
-    plain = json.dumps({"dates": dates, "known": known, "at": at}, separators=(",", ":"), ensure_ascii=False)
+    """The journal. `at`: when the person did what is only put right here. `texts`: of the series, as it was meant."""
+    entry = {"dates": dates, "known": known, "at": at, "texts": texts or {}}
+    plain = json.dumps(entry, separators=(",", ":"), ensure_ascii=False)
     packed = base64.b64encode(zlib.compress(plain.encode(), 9)).decode()
     chunks = [packed[i : i + _CHUNK] for i in range(0, len(packed), _CHUNK)]
     return _no_journal(old) | {_JOURNAL: str(len(chunks))} | {f"{_JOURNAL}{i}": c for i, c in enumerate(chunks)}
+
+
+def _print_text(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()[:12]
 
 
 def _no_journal(private: Mapping[str, str]) -> dict[str, str | None]:
@@ -974,7 +983,8 @@ class GoogleCalendar:
                 contents.append(content | {n: moved.pattern(day)[n] for n in _ENDS})
         for content in contents:
             known |= {group.print(content), group.print(content if content == CANCELLED else content | over)}
-        return _pack(want.overrides, sorted(known), _private(group.master), at)
+        texts = {f: _print_text(getattr(want, f)) for f in _TEXTS}
+        return _pack(want.overrides, sorted(known), _private(group.master), at, texts)
 
     def _finish(self, group: _Group) -> tuple[_Group, bool]:
         """Bring the single dates to what the journal says, then take it away. Also: whether a person had been there."""
@@ -992,6 +1002,9 @@ class GoogleCalendar:
                     if (journal.get("lost") and day not in since) or not canonical.has_date(group.series, day):
                         continue
                     now, meant = group.now(day), since.get(day) or group.meant(day, journal["dates"])
+                    if day in group.dates and CANCELLED not in (now, meant) and day not in since:
+                        kept = self._own_since(group, journal, day, now)
+                        foreign, meant = foreign or bool(kept), meant | kept
                     if now == meant:
                         continue
                     if day in group.dates and group.print(now) not in journal["known"]:
@@ -1018,6 +1031,17 @@ class GoogleCalendar:
                     raise _Gone("deleted meanwhile") from None
                 group = self._regroup(again, fresh)
         raise ServiceDown("The event keeps changing in Google")
+
+    @staticmethod
+    def _own_since(group: _Group, journal: Mapping[str, Any], day: str, now: Mapping[str, Any]) -> dict[str, Any]:
+        """The series was given another text by someone before we were done: the date still has the one that was meant,
+        and Google shows it as the date's own from now on."""
+        own, was = journal["dates"].get(day) or {}, journal.get("texts") or {}
+        return {
+            f: now[f]
+            for f in _TEXTS
+            if f not in own and now[f] != getattr(group.series, f) and was.get(f) == _print_text(now[f])
+        }
 
     def _put_date(self, group: _Group, day: str, meant: dict[str, Any]) -> Raw | None:
         now = group.now(day)

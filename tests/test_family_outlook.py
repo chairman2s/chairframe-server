@@ -1006,6 +1006,31 @@ def test_a_date_changed_between_two_of_our_requests_is_the_persons(fake):
     assert o.get(r.remote_id).series.overrides["2027-01-19"]["notes"] == "Only this one"
 
 
+def meddle(fake, o) -> None:
+    """A person changes the event between our reading it and our delete, and Outlook does not look at If-Match."""
+    fake.if_match, really = False, o._call
+
+    def call(method, path, *a, **kw):
+        if method == "DELETE":
+            o._call = really
+            fake.person_edits(fake.live()[0].id, subject="Changed just now")
+        return really(method, path, *a, **kw)
+
+    o._call = call
+
+
+def test_an_edit_that_our_delete_took_with_it_is_handed_back(fake):
+    o = link(fake)
+    r = o.create("e1", WEEKLY)
+    other = o.create("e2", replace(WEEKLY, title="Other"))
+    meddle(fake, o)
+    with pytest.raises(Changed) as e:
+        o.delete(r)
+    assert e.value.gone and e.value.left.series.title == "Changed just now"
+    o.delete(other)  # nobody touched this one
+    assert not fake.live()
+
+
 def test_one_date_only_and_in_a_skipped_hour(fake):
     """No other date to ask: then what we wrote."""
     o = link(fake)

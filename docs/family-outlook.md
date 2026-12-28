@@ -68,7 +68,7 @@ the person logs in again.
 | Same event twice | our key is in an extended property that `create` searches for first [9]; `transactionId` is made from the key, so a create that arrives late makes no second one. If the event with that id was deleted, the key's next id is used |
 | Which edit is newer | Outlook's times are corrected by the `Date` of its answers, should the clock here be wrong |
 | A series only on nights that skip its time (last Sunday of March, 02:15) | No other date tells its time of day: it is kept as Outlook shows it, 03:15 |
-| Two writers | the state is read and compared before each write, and `If-Match` is sent. Only fields that changed are sent |
+| Two writers | the state is read and compared before each write, and `If-Match` is sent. Only fields that changed are sent. After a delete the event is read once more: if Outlook ignored `If-Match` and an edit went with it, it comes in again. Where a deleted event cannot be read, an edit in the instant between is lost |
 | Texts | sent as plain text; Outlook makes HTML of it. A body people wrote is not touched unless the notes changed. The block with the link of an online meeting stays, as Microsoft requires [10] |
 | Time zones | Windows names [11]. `Europe/Oslo` and `Europe/Berlin` are the same zone in Outlook, so the event also remembers ours |
 | A date Outlook refuses | the other dates are written, `update` raises `Refused` with Outlook's words, and `fits` repeats them. It is not asked for again until the event changes or the server restarts. Until then it is reported as it was before, not as done and not as taken away |

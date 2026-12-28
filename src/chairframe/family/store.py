@@ -437,6 +437,13 @@ class Store:
             self._splits.setdefault(event, {})[day] = dest
         return self._rev
 
+    def became(self, event: str, dest: str) -> None:
+        """A deleted event goes on as `dest`: edits of it go there from now on, putting it back too."""
+        with self.transaction() as db:
+            day = self._data["events"][event].fields["start"][:10]
+            db.execute("INSERT OR REPLACE INTO splits VALUES (?, ?, ?)", (event, day, dest))
+            self._splits.setdefault(event, {})[day] = dest
+
     def _forget(self, newest: int, now: float | None = None) -> None:
         """Takes the oldest edits out of the history: those that are KEEP_HISTORY old at `now`, or enough to be a tenth
         below its bounds. The newest stays, however big. Holding a transaction."""
@@ -980,6 +987,9 @@ class _Work:
                 to = None
             if to is None:
                 continue
+            if change.get("second"):  # a time that is no longer its own is not the second of anything
+                names = [n for n in change["second"] if change.get(n)]
+                change = {k: v for k, v in change.items() if k != "second"} | ({"second": names} if names else {})
             by = to - date.fromisoformat(d)
             if by:
                 change = dict(change)

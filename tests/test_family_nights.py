@@ -80,6 +80,27 @@ def test_one_date_of_a_series(home):
     assert home.get("overrides", "e@2027-11-01") == {"start": "2027-11-01T02:30", "end": "2027-11-01T03:00"}
 
 
+def test_all_dates_moved_from_the_one_that_is_the_second(home):
+    """The times are named for all dates, and this one has none of its own any more: it is the first 02:30, like any."""
+    put(home, start="2027-10-30T02:30", end="2027-10-30T02:30", tz=OSLO, rrule="FREQ=DAILY;COUNT=3")
+    put(home, coll="overrides", key="e@2027-10-31", start=BACK + "02:30", end=BACK + "02:30", second=["start", "end"])
+    put(home, coll="overrides", key="e@2027-10-31", title="Night")
+    new = {"start": BACK + "02:30", "end": BACK + "02:30"}
+    home.apply("wall", [{"coll": "events", "key": "e", "occurrence": "2027-10-31", "set": new}])
+    assert home.get("overrides", "e@2027-10-31") == {"title": "Night"}
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "shown"),
+    [("02:00", "03:30", ("03:00", "04:30", None)), ("02:30", "03:00", ("03:30", "04:00", None)),
+     ("01:30", "02:30", ("01:30", "03:30", 60))],
+)  # fmt: skip
+def test_a_series_on_the_night_that_skips_its_start(home, start, end, shown):
+    """As long as on any date (RFC 5545, 3.8.5.3)."""
+    put(home, start=f"2027-03-21T{start}", end=f"2027-03-21T{end}", tz=OSLO, rrule="FREQ=WEEKLY;COUNT=3")
+    assert seen(home, "2027-03-28")[0] == shown
+
+
 def test_any_moment_in_any_zone_is_kept():
     rng = random.Random(3)
     zones = [OSLO, "UTC", "America/New_York", "Australia/Lord_Howe", "Asia/Kolkata"]

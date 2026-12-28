@@ -177,6 +177,8 @@ An event is from one moment to another, and that is what counts. Its times are w
 2. **A start that is skipped** (02:30 in March) is as much later, and the end with it. An end alone that is skipped is as much later. The record keeps what was said.
    This is for what people say here. What comes from a calendar means what that calendar's own app shows. In a calendar file (Apple, feeds) a skipped time has the offset from before the change (RFC 5545, 3.3.5), start and
    end each by itself: 02:00–03:30 comes in as 03:00–03:30. A series keeps its time of day, for its other dates.
+   A date of a series that is skipped is as long as the others: 02:00–03:30 is 03:00–04:30 that night, wherever the series was made. That is what RFC 5545 says (3.8.5.3: "the same exact duration will apply to all the members"). Google and
+   Microsoft write down no rule for it; not tried with real accounts.
 3. **The end shown is never before the start.** Where the clock would say so, the end is the start and the length: 02:30 to the second 02:00 shows as 02:30–03:00. 02:00 to the second 02:00 is not before it: that is 02:00–02:00, and `minutes` is 60.
 4. **The length shown is the real one.** Where the two times do not say it, the event has `minutes`: 01:00–06:00 in October is 360. Without `minutes`, it is what the times say.
 
@@ -191,6 +193,7 @@ service is merged with the hub, never with another service.
 
 - **A three-way merge.** For each event in each linked calendar the server keeps the *shadow*: what both sides agreed on last.
   Field by field: changed on one side only → that side; on both → the hub's value if it was changed after the service's `updated` time, else the service's.
+  An end of a series that was moved without a date coming or going does not count against a real change of the other side.
 - **Never doubled.** The event's key travels with it (Google: the event id and `extendedProperties.private`; Graph: `transactionId` and an extended property;
   CalDAV: the UID and file name). A create whose answer was lost finds itself again. An event that was deleted there is remembered for 400 days (`sync_past`): put back, it is the same event here,
   and one we made in its place goes. Events with the same iCalendar UID are one.
@@ -228,6 +231,11 @@ Details that matter when changing `sync.py`:
   sent back and forth.
 - What is about to be sent is saved first (`intents`). After a crash or a lost answer the next round knows its own writing.
 - "This and all later dates" from the *first* date makes another event of the series here. An edit made meanwhile in the linked calendar goes to that one.
+- Deleted and put back: the last thing a person did holds, and of two who did not know of each other the one who wants the event wins. A create or delete of ours that arrives late or gets no answer is not a person's.
+  Every state of a link against every such order is a table in tests/test_family_links.py. One case cannot be told apart: what we made there without an answer, deleted there and here before we ever saw it, and put back there, is taken for our
+  own late create and goes. Put back once more, it stays. So does one that is put back there in the moment before we look again after a delete of ours that got no answer: it is as it was, and saving an event
+  without changing it is no edit.
+  A series that gave its later dates to another event and is put back in a calendar after that goes on under another key; edits of the old key, putting it back here too, are for that one (`store.became`).
 - More than half of over 20 events deleted at once: nothing is deleted, the account's state is `check`, and a person answers `accept` or `restore`.
 - An event moved from one linked calendar to another is not a deletion. With `mirror` false only that calendar's own events are shared.
 - A meeting the family is only invited to cannot be changed in the service. An edit of it here stays on the wall, and `problem` says so.

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import base64
 import calendar as _calendar
+import contextlib
 import hashlib
 import html
 import json
@@ -715,6 +716,16 @@ def _content(e: dict[str, Any]) -> str:
     return json.dumps([*(e.get(n) for n in names), place, text_of(e.get("body"))], sort_keys=True)
 
 
+def _edited(was: Series | None, now: Series | None) -> bool:
+    """Whether somebody changed it. That dates are missing says nothing of an event that is deleted."""
+    if was is None or now is None:
+        return False
+    dates = {d: x for d, x in now.overrides.items() if not x.get("cancelled")}
+    return replace(was, overrides={}) != replace(now, overrides={}) or any(
+        was.overrides.get(d) != x for d, x in dates.items()
+    )
+
+
 def _etag(raw: dict[str, Any]) -> str:
     """Of the master, the exceptions and the cancelled dates together."""
     parts = [raw.get("changeKey") or raw.get("@odata.etag") or ""]
@@ -1342,6 +1353,11 @@ class OutlookCalendar:
             self._call("DELETE", f"/me/events/{quote(raw['id'], safe='')}", etag=raw.get("@odata.etag") or "")
         except _Gone:
             return
+        # Should Outlook not look at If-Match: what someone changed since we read it can still be read in Deleted Items
+        with contextlib.suppress(ServiceDown):
+            after = self._read(raw["id"])
+            if after and _edited(self._remote(raw).series, (left := self._remote(after)).series):
+                raise Changed("It was changed in Outlook just before", gone=True, left=left)
 
     def _write(self, raw: dict[str, Any], series: Series) -> dict[str, Any]:
         try:
