@@ -1,0 +1,122 @@
+/* Which screen this is, drawing it, and moving about with arrow keys. */
+(function (F) {
+  "use strict";
+  var S = F.S, app = document.getElementById("app"), served = 0;
+
+  function choose() {
+    var m = /[?&]screen=(wall|phone|tv|eink)/.exec(location.search), kept = F.saved("family.screen"), ua = navigator.userAgent;
+    if (m) { F.save("family.screen", m[1]); return m[1]; }
+    if (kept) return kept;
+    if (/\bTV\b|BRAVIA|AFT[A-Z]|Web0S|Tizen.*TV|CrKey/.test(ua)) return "tv";
+    return Math.min(window.innerWidth, window.innerHeight) < 560 && window.innerWidth < 960 ? "phone" : "wall";
+  }
+
+  F.draw = function () {
+    var v = F.view, scroll = {}, focus, act = document.activeElement, kids, i, typing = F.typing, val;
+    if (!v || F.busy) return;
+    F.typing = null;
+    if (v.settings.lang) F.lang = v.settings.lang;
+    F.weekStartsOn = v.settings.week_start || 0;
+    document.documentElement.lang = F.lang;
+    if (!S.day) S.day = v.today;
+    Array.prototype.forEach.call(app.querySelectorAll("[data-scroll]"), function (e) { scroll[e.getAttribute("data-scroll")] = e.scrollTop; });
+    if (act && app.contains(act)) { focus = Array.prototype.indexOf.call(app.querySelectorAll("[data-nav]"), act); if (act.tagName === "INPUT") { typing = typing || act.id; val = act.value; } }
+    kids = S.screen === "tv" ? F.drawTv() : S.screen === "eink" ? F.drawEink() : F.drawMain();
+    app.className = S.screen + " tab-" + S.tab;
+    app.innerHTML = "";
+    for (i = 0; i < kids.length; i++) if (kids[i]) app.appendChild(kids[i]);
+    Array.prototype.forEach.call(app.querySelectorAll("[data-scroll]"), function (e) { var y = scroll[e.getAttribute("data-scroll")]; if (y) e.scrollTop = y; });
+    if (S.screen === "wall") F.fit();
+    if (S.screen === "eink") F.fitInk();
+    if (typing && (act = document.getElementById(typing))) { act.focus(); if (val && !act.value) act.value = val; }
+    else if (focus >= 0 && F.keys) { act = app.querySelectorAll("[data-nav]")[focus]; if (act) act.focus(); }
+    else if (S.screen === "tv") { act = app.querySelector(".tvev"); if (act) act.focus(); }
+  };
+
+  F.onview = function (v) {
+    if (!v) {
+      if (!app.children.length || app.className === "loading") { app.className = "loading"; app.textContent = F.t("no_server"); }
+      setTimeout(F.boot, 5000);
+      return;
+    }
+    var first = !served;
+    served = Date.now();
+    F.draw();
+    if (first) F.toToday();
+  };
+  F.onlocked = function () { if (app.className !== "welcome") F.locked(); };
+
+  F.boot = function () {
+    F.request("GET", "/hello", null, function (status, r) {
+      if (status === 200 && r && !r.set_up) return F.setup();
+      if (status === 200 && r && !r.known) return F.locked();
+      var today = r && r.today || local(), w;
+      if (r && r.week_start !== undefined) F.weekStartsOn = r.week_start;
+      w = F.weekStart(today);
+      if (S.screen === "eink") F.load(today, F.add(today, 7));
+      else F.load(w, F.add(w, 7));
+      if (!started) { started = true; F.start(); }
+    });
+  };
+  var started = false;
+  function local() { var d = new Date(); return d.getFullYear() + "-" + ("0" + (d.getMonth() + 1)).slice(-2) + "-" + ("0" + d.getDate()).slice(-2); }
+
+  // the clock between answers from the server; a new day turns the page by itself
+  setInterval(function () {
+    if (!F.view || !served) return;
+    var now = F.plus(F.view.now, Math.floor((Date.now() - served) / 60000)), e = document.getElementById("clock"), was = F.view.today;
+    if (e) e.textContent = F.time(now);
+    if (F.day(now) !== was && !F.busy) {
+      if (S.day === was) S.day = F.day(now);
+      var here = S.screen === "eink" ? F.day(now) : F.window.from === F.weekStart(was) ? F.weekStart(F.day(now)) : F.window.from;
+      F.load(here, F.add(here, 7));
+    }
+  }, 10000);
+
+  // ---- arrow keys and remotes: to the nearest thing in that direction ----
+  function box(e) { return e.getBoundingClientRect(); }
+  function nearest(code) {
+    var root = document.getElementById("layer").lastChild || app, all = root.querySelectorAll("[data-nav]"), now = document.activeElement, a, i, b, best = null, low = 1e9, dx, dy, along, across, cost;
+    if (!now || !root.contains(now)) return all[0];
+    a = box(now);
+    for (i = 0; i < all.length; i++) {
+      if (all[i] === now || all[i].disabled) continue;
+      b = box(all[i]);
+      if (!b.width || !b.height) continue;
+      dx = b.left > a.right - 2 ? b.left - a.right : b.right < a.left + 2 ? b.right - a.left : 0;
+      dy = b.top > a.bottom - 2 ? b.top - a.bottom : b.bottom < a.top + 2 ? b.bottom - a.top : 0;
+      along = code === 37 ? -dx : code === 39 ? dx : code === 38 ? -dy : dy;
+      if (along <= 0 && !(along === 0 && beyond(code, a, b))) continue;
+      across = code === 37 || code === 39 ? Math.abs(dy) + Math.abs((b.top + b.bottom) - (a.top + a.bottom)) / 20 : Math.abs(dx) + Math.abs(b.left - a.left) / 20;
+      cost = along + across * 3;
+      if (cost < low) { low = cost; best = all[i]; }
+    }
+    return best;
+  }
+  function beyond(code, a, b) { return code === 37 ? b.right <= a.left + 2 : code === 39 ? b.left >= a.right - 2 : code === 38 ? b.bottom <= a.top + 2 : b.top >= a.bottom - 2; }
+  document.addEventListener("keydown", function (e) {
+    var c = e.keyCode, tag = (e.target.tagName || ""), type = e.target.type, to;
+    if (c === 27 || c === 461 || c === 10009 || (c === 8 && tag !== "INPUT" && tag !== "TEXTAREA")) { // Escape, or Back on a TV
+      if (F.closeTop()) e.preventDefault();
+      else if (S.tab !== "week" && S.screen !== "tv") { e.preventDefault(); F.tab("week"); }
+      return;
+    }
+    if (c < 37 || c > 40) return;
+    if (tag === "SELECT" || tag === "TEXTAREA") return;
+    if (tag === "INPUT" && (type === "date" || type === "time" || type === "number" || c === 37 || c === 39)) return;
+    F.keys = true;
+    document.body.className = "keys";
+    if (S.screen === "tv" && F.tvKey(c)) { e.preventDefault(); return; }
+    to = nearest(c);
+    if (to) { e.preventDefault(); to.focus(); if (to.scrollIntoView) to.scrollIntoView({ block: "nearest", inline: "nearest" }); }
+  });
+  document.addEventListener("touchstart", function () { F.keys = false; document.body.className = ""; }, { passive: true });
+  document.addEventListener("mousedown", function () { F.keys = false; document.body.className = ""; });
+  var wide = 0;
+  window.addEventListener("resize", function () { clearTimeout(wide); wide = setTimeout(F.draw, 150); });
+
+  S.screen = F.screen || choose();
+  app.className = "loading";
+  app.textContent = F.t("loading");
+  F.boot();
+})(Family);
