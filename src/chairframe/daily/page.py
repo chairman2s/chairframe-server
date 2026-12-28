@@ -1023,6 +1023,10 @@ def _day_rows(s: Sheet, width: int, look: Look, most: int) -> Block | None:
     px = look.small
     size, step = round(px * 1.75), round(px * 1.95)
     head = _heading(s, s.say("days"), width, look.text)
+    # the lowest stands clear of the widest highest ("−15°  −10°"), in one column for all the days
+    gap = max(round(px * 2.3), *(Line(words.degrees(d.high), STRONG, px).width + round(px * 0.6) for d in days))
+    lows = max((Line(words.degrees(d.low), SANS, px).width for d in days if d.low is not None), default=0)
+    room = width - max(round(px * 12.6), round(px * 8.3) + gap + lows)
 
     def draw(x: int, y: int) -> None:
         head.draw(x, y)
@@ -1036,12 +1040,12 @@ def _day_rows(s: Sheet, width: int, look: Look, most: int) -> Block | None:
             if _known(d.condition):
                 s.icon(d.condition, x + round(px * 5.6), top + (step - size) // 2 + look.thin, size - look.thin)
             if width > px * 17:
-                word = _wrap(words.condition(d.condition, s.lang), SANS, px, width - round(px * 12.6))
+                word = _wrap(words.condition(d.condition, s.lang), SANS, px, room)
                 if word:
                     s.write(word[0], x + round(px * 7.8), ty, kind="small")
             s.write(Line(words.degrees(d.high), STRONG, px), x + width, ty, anchor="r", kind="small")
             if d.low is not None and width >= px * 12:
-                s.write(Line(words.degrees(d.low), SANS, px), x + width - round(px * 2.3), ty, anchor="r", kind="small")
+                s.write(Line(words.degrees(d.low), SANS, px), x + width - gap, ty, anchor="r", kind="small")
 
     return Block(head.height + px // 5 + step * len(days), draw)
 

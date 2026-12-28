@@ -510,6 +510,22 @@ def test_symbol_word_and_amount_agree():
     assert (few.condition, words.weather_line(few, DAY, "nb")) == ("snowy", "Snø")
 
 
+@pytest.mark.parametrize("name", ["bloomin8-13", "bloomin8-13-wide", "colour-7"])
+def test_the_lowest_and_the_highest_stand_apart(name, quick_pictures):
+    e = quiet(0)
+    cold = [Day(at(DAY, 12 + 24 * i), "pouring", -20, -25 - i) for i in range(5)]
+    made = page.render(replace(e, weather=replace(e.weather, days=cold)), PANELS[name])
+    check(made, e, PANELS[name])
+    rows = 0
+    for i in range(1, 5):
+        for low in (p for p in made.placed if p.text == f"−{25 + i}°"):
+            high = [p for p in made.placed if p.text == "−20°" and p.box[0] > low.box[2]
+                    and p.box[1] < low.box[3] and low.box[1] < p.box[3]]  # fmt: skip
+            assert high and high[0].box[0] - low.box[2] >= (low.box[3] - low.box[1]) * 0.7, (low, high)
+            rows += 1
+    assert rows
+
+
 def test_warnings_are_one_quiet_line(quick_pictures):
     some = ["Kalenderen «Emma» svarte ikke. Planene er fra i går.", "Bildene mangler.",
             "Kalenderen «Jonas» svarte ikke."]  # fmt: skip
