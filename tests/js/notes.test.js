@@ -353,9 +353,10 @@ test('odd input does not break it, and does not take long', () => {
   const odd = ['', '\n\n', '....', '32. januar', '0/0', '31.02', '99. mai', 'uke 54', '|||', 'l. l. l', '1/1/1/1', 'mandag mandag mandag',
     '14. '.repeat(3000), 'mandag 14. januar og '.repeat(400), 'a'.repeat(20000), '1 '.repeat(10000), '\u0000\ud800'];
   for (const text of odd) {
-    const t = Date.now();
+    const t = process.cpuUsage(); // not the clock: a busy machine is not a slow reader
     Notes.read(text, { today: TODAY });
-    assert.ok(Date.now() - t < 1500, `${JSON.stringify(text.slice(0, 30))} took ${Date.now() - t} ms`);
+    const ms = process.cpuUsage(t).user / 1000;
+    assert.ok(ms < 1500, `${JSON.stringify(text.slice(0, 30))} took ${ms} ms`);
   }
   assert.deepStrictEqual(Notes.read('31.02.2027 og 30. februar', { today: TODAY }), []);
 });
