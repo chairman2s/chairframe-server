@@ -13,6 +13,7 @@ description. What matters here:
 - `filename` is how it knows a picture: the same name as last time is not drawn again, if it was a PNG. A BMP is drawn
   each time. Names over 31 characters are cut.
 - `refresh_rate` is how many seconds it sleeps, by a clock that can be some percent wrong.
+- A file over `MAX_IMAGE_SIZE` (include/config.h) is refused, and the screen shows a message about it: `most_bytes`.
 - A picture is cropped to the panel. Only some panels turn an upright one, so it is turned here.
 """
 
@@ -56,6 +57,9 @@ _NAMES = {
     "reterminal_e1004": "reTerminal E1004",
     "photo_painter": "PhotoPainter",
 }
+_FRAME, _PSRAM, _PLAIN = 5_500_000, 750_000, 90_000  # MAX_IMAGE_SIZE, the same in 1.8.23 and 1.8.24
+_BOARD = 1536 * 1024  # PICTURE_MAX in boards/components/chairframe/logic.h
+LIMITS = (_FRAME, _PSRAM, _PLAIN, _BOARD)
 _VOLTS = ((3.0, 0), (3.4, 2), (3.6, 5), (3.7, 14), (3.75, 23), (3.8, 38), (3.85, 52), (3.9, 61), (4.0, 74), (4.1, 85),
           (4.2, 95), (4.25, 100))  # fmt: skip
 
@@ -118,6 +122,20 @@ def inks_of(model: str, clients_own: bool) -> Inks:
     if clients_own or model in _GREY:
         return Inks.GREY4
     return Inks.SIX if any(c in model for c in _COLOUR) else Inks.BW
+
+
+def most_bytes(pull: Pull) -> int | None:
+    """How big a file this screen takes: it has to be smaller than this. None: no limit is known (e-readers).
+
+    TRMNL's firmware takes more on boards with PSRAM. Every colour and grey model has it. Of the black and white ones
+    only some do, but none of their panels needs more than the least at 1 bit, and an unknown model is safe with it."""
+    if pull.kind == "board":
+        return _BOARD
+    if pull.grey8:
+        return None
+    if pull.model == "trmnl_frame":
+        return _FRAME
+    return _PLAIN if pull.inks is Inks.BW else _PSRAM
 
 
 def name_of(model: str, clients_own: bool, mac: str) -> str:
@@ -191,6 +209,15 @@ def _packed(codes: np.ndarray, bits: int) -> np.ndarray:
     return out
 
 
+# The first is best for type and flat areas, the second for photos in dots. PNG's own filters make such rows bigger.
+_WAYS = (zlib.Z_DEFAULT_STRATEGY, zlib.Z_FILTERED)
+
+
+def _deflated(raw: bytes, how: int) -> bytes:
+    c = zlib.compressobj(9, zlib.DEFLATED, zlib.MAX_WBITS, 9, how)
+    return c.compress(raw) + c.flush()
+
+
 def png(im: Image.Image, inks: Inks, grey8: bool = False) -> bytes:
     """A lossless file in exact inks, as docs/boards-protocol.md describes it."""
     codes, palette = _codes(im, inks), b""
@@ -212,7 +239,34 @@ def png(im: Image.Image, inks: Inks, grey8: bool = False) -> bytes:
     out = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head)
     if palette:
         out += chunk(b"PLTE", palette)
-    return out + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b"")
+    return out + chunk(b"IDAT", min((_deflated(raw, how) for how in _WAYS), key=len)) + chunk(b"IEND", b"")
+
+
+def coarser(im: Image.Image, n: int) -> Image.Image:
+    """In dots of n x n pixels, each with the ink of one of its pixels. Which one is by chance, so greys and mixed
+    colours stay about as they were."""
+    a, rng = np.asarray(im.convert("RGB")), np.random.default_rng(n)
+    h, w = a.shape[:2]
+    y, x = np.mgrid[0:h:n, 0:w:n]
+    y = np.minimum(y + rng.integers(0, n, y.shape), h - 1)
+    x = np.minimum(x + rng.integers(0, n, x.shape), w - 1)
+    return Image.fromarray(a[y, x].repeat(n, 0).repeat(n, 1)[:h, :w])
+
+
+def fitted(im: Image.Image, inks: Inks, grey8: bool, most: int | None) -> bytes:
+    """The PNG, under `most` bytes. No panel of a known model needs more (docs/web-api.md), so this is for new ones: a
+    coarse picture is better than the screen's message that the file is too big."""
+    data = png(im, inks, grey8)
+    if most is None or len(data) < most:
+        return data
+    size, full = f"{im.width}x{im.height}", len(data)
+    for n in (2, 3, 4):
+        data = png(coarser(im, n), inks, grey8)
+        if len(data) < most:
+            log.warning("a %s picture is %d bytes and the screen takes %d: sent in dots of %d", size, full, most, n)
+            return data
+    log.warning("a %s picture is %d bytes and the screen takes %d: it will refuse it", size, len(data), most)
+    return data
 
 
 def bmp(im: Image.Image) -> bytes:

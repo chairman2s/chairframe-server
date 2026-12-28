@@ -46,7 +46,9 @@ from .render import LANDSCAPE_PICTURE, H, W
 log = logging.getLogger(__name__)
 
 _RENDITION_NAME = re.compile(r"^[0-9a-f]{20}(?:\.poster)?\.(?:jpg|mp4)$")
-_PAGE_NAME = re.compile(r"^([0-9a-f]{20})-(six|bw|grey4)(-turned)?(-8)?\.(png|bmp)$")
+_PAGE_NAME = re.compile(
+    rf"^([0-9a-f]{{20}})-(six|bw|grey4)(-turned)?(-8)?(?:-under({'|'.join(map(str, trmnl.LIMITS))}))?\.(png|bmp)$"
+)
 _EINK_NAME = re.compile(r"^[0-9a-f]{20}-\d+-\d{3,4}x\d{3,4}_[PL]\.jpg$")
 _TIME = r"^([01][0-9]|2[0-3]):[0-5][0-9]$"
 _WEB_ADDRESS = r"^(https?://[^\s/]+\S*)?$"  # or none
@@ -733,11 +735,14 @@ def create_app(
         os.replace(tmp, folder / f"{id_}.png")
 
     def page_name(d: Device, id_: str, kind: str = "png") -> str:
-        """How the file for this screen's panel is called: which inks, whether it is turned, 8-bit grey."""
+        """How the file for this screen's panel is called: which inks, whether it is turned, 8-bit grey, and how
+        big it may be."""
         assert d.pull is not None
         w, h = (int(n) for n in d.screen.split("x"))
         turned = (w > h) != (d.player.orientation is Orientation.LANDSCAPE)
-        return f"{id_}-{d.pull.inks}{'-turned' if turned else ''}{'-8' if d.pull.grey8 else ''}.{kind}"
+        most = trmnl.most_bytes(d.pull)
+        end = f"{'-turned' if turned else ''}{'-8' if d.pull.grey8 else ''}{f'-under{most}' if most else ''}"
+        return f"{id_}-{d.pull.inks}{end}.{kind}"
 
     def page_bytes(name: str) -> tuple[bytes, str]:
         m = _PAGE_NAME.match(name)
@@ -748,9 +753,9 @@ def create_app(
             im = src.convert("RGB")
         if m[3]:
             im = trmnl.for_panel(im, im.size[::-1])
-        if m[5] == "bmp":
+        if m[6] == "bmp":
             return trmnl.bmp(im), "image/bmp"
-        return trmnl.png(im, Inks(m[2]), grey8=bool(m[4])), "image/png"
+        return trmnl.fitted(im, Inks(m[2]), bool(m[4]), int(m[5]) if m[5] else None), "image/png"
 
     def board(
         request: Request,

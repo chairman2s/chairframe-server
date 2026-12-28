@@ -191,6 +191,12 @@ It gets a PNG in its panel's own size: 1 bit, 2-bit grey, or six inks with a pal
 Firmware older than 1.5.2 gets a BMP (1 bit, 800×480), and e-readers get 8-bit grey. The file name changes only when
 the picture does, so the screen does not refresh for nothing. Errors that a screen reports go to the server's log.
 
+The firmware refuses files over a limit: 90,000 bytes on boards without PSRAM, 750,000 with it, 5,500,000 on the TRMNL
+Frame. The largest that a panel can need, with every dot by chance, is 48 kB in black and white and 126 kB in six inks
+at 800×480, 631 kB on the reTerminal E1004 (1200×1600) and 659 kB on the TRMNL X, so every known model's pictures fit. For
+a model that is not known the limit is 90,000. A picture that is over it is sent in dots of 2×2 to 4×4 pixels, and the
+server's log says so.
+
 Other boards: [`boards-protocol.md`](boards-protocol.md).
 
 ## `GET /api/ui/info`

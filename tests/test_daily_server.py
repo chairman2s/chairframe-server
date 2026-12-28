@@ -685,6 +685,61 @@ def test_png_gives_the_picture_back(inks, width):
         assert (np.asarray(back.convert("RGB")) == a).all()
 
 
+# What the firmware (1.8.24) says it is, its panel, and its MAX_IMAGE_SIZE
+MODELS = {
+    "og": (800, 480, Inks.BW, 90_000),
+    "xteink_x3": (792, 528, Inks.BW, 90_000),
+    "og_gen2": (800, 480, Inks.BW, 90_000),  # it takes 750,000, and does not need it
+    "reterminal_e1002": (800, 480, Inks.SIX, 750_000),
+    "reterminal_e1004": (1200, 1600, Inks.SIX, 750_000),
+    "m5_papers3": (960, 540, Inks.GREY4, 750_000),
+    "x": (1872, 1404, Inks.GREY4, 750_000),
+    "trmnl_frame": (2560, 1440, Inks.SIX, 5_500_000),
+}
+
+
+def noise(w, h, inks):
+    """Every pixel by chance: no photo in dots is harder to pack."""
+    each = np.array([ink.NAMES[n] for n in ink.OF[inks]], np.uint8)
+    return Image.fromarray(each[np.random.default_rng(1).integers(0, len(each), (h, w))])
+
+
+@pytest.mark.parametrize("model", MODELS)
+def test_any_picture_fits_the_screens_limit(model, caplog):
+    w, h, inks, most = MODELS[model]
+    pull = trmnl.Pull("trmnl", trmnl.inks_of(model, False), model=model)
+    assert pull.inks is inks and trmnl.most_bytes(pull) == most
+    im = noise(w, h, inks)
+    data = trmnl.fitted(im, inks, False, most)
+    assert len(data) < most and not [r for r in caplog.records if r.name == "chairframe.trmnl"]
+    assert (np.asarray(Image.open(io.BytesIO(data)).convert("RGB")) == np.asarray(im)).all()  # and nothing is lost
+
+
+def test_a_picture_that_does_not_fit_gets_coarser(caplog):
+    im = noise(1601, 1203, Inks.BW)
+    data = trmnl.fitted(im, Inks.BW, False, 90_000)
+    back = Image.open(io.BytesIO(data))
+    assert len(data) < 90_000 and back.size == im.size and "takes 90000: sent in dots of 2" in caplog.text
+    a = np.asarray(back.convert("L"))
+    assert (a[::2, :-1:2] == a[::2, 1::2]).all() and abs(float(a.mean()) - 127) < 3  # as light as it was
+    assert len(trmnl.fitted(im, Inks.BW, False, None)) > 200_000  # an e-reader: no limit
+    trmnl.fitted(im, Inks.BW, False, 5000)
+    assert "takes 5000: it will refuse it" in caplog.text
+
+
+def test_the_limit_goes_with_the_pictures_address(env, caplog):
+    client, app, *_ = env
+    app.state.editions.render = lambda e, p: Page(noise(p.width, p.height, p.inks), [])
+    t = Trmnl(client, "new_panel", (1600, 1200))  # a model from after this was written
+    t.setup()
+    change(client, "trmnl-aabbcc001122", on=True)
+    v = t.wakes()
+    assert v["image_url"].endswith("-bw-under90000.png") and t.picture.size == (1600, 1200)
+    assert "sent in dots of 2" in caplog.text
+    name = v["image_url"].rsplit("/", 1)[1]
+    assert client.get(f"/media/page/{name.replace('90000', '80000')}").status_code == 404
+
+
 def test_an_upright_page_is_turned_for_a_lying_panel(env):
     client, _app, _config, _clock, _frame = env
     board(client)

@@ -48,6 +48,7 @@ The server answers within 10 seconds. It never redirects, compresses or uses chu
 
 - Exactly `size`, whichever way the frame hangs: when people choose an upright frame on a lying panel, the server has
   turned the page (its top is at the panel's right edge). The board never turns or scales anything.
+- Smaller than 1.5 MiB (1,572,864 bytes). At 1200×1600 in six inks it is at most 631 kB, at 800×480 126 kB.
 - Not interlaced, without transparency, and with only the panel's inks: nothing to dither.
 - `six`: 4 bits per pixel with a palette of 7. The palette's numbers are the ones a Spectra 6 panel uses itself, so an
   unpacked row can go to the panel as it is, two pixels per byte with the left one in the high half:
