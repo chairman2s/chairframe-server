@@ -1311,7 +1311,11 @@ test('the date that opens a news text is never sure', () => {
     'Lillevik 15. januar 2027 – Skoleforestilling med hundre barn på scenen trekker folk fra hele fylket.']) {
     assert.ok(fifth(text).every((g) => g.sure < 0.75), text);
   }
-  assert.ok(fifth('Karneval\nFredag 12. februar kl. 17')[0].sure >= 0.75);
+  // words of its own that say what happens then
+  for (const text of ['Fredag 12. februar: Karneval', 'Karneval fredag 12. februar kl. 17 i gymsalen. Ta med noe å drikke.', 'Årsmøte i FAU\nDato: 11. februar 2027\nKlokkeslett: 19.00',
+    'The book bus comes to school on Monday 25 January.', 'Mandag 1. februar har vi planleggingsdag, og skolen er stengt.', 'Leirskole 15.-17. mars']) {
+    assert.ok(fifth(text)[0].sure >= 0.75, text);
+  }
   assert.ok(fifth('Dugnad\nLørdag 17. april\nKl. 11-14')[0].sure >= 0.75);
 });
 
@@ -1354,4 +1358,101 @@ test('what is full or past is not offered', () => {
   for (const text of ['Fullmåneturen er fredag 12. februar', 'Husk full regntøypakke på tur torsdag 11. februar', 'Concert with full orchestra Friday 12 February']) {
     assert.strictEqual(fifth(text).length, 1, text);
   }
+});
+
+// news texts from school and club pages: the first date is when they were put out
+const OPENINGS = [
+  'Vinterleker i skolegården\n14. januar 2027\nElevrådet inviterte til aking, stafett og kakao i storefri.',
+  '14. januar 2027\nVinterleker i skolegården\nElevrådet inviterte til aking, stafett og kakao i storefri.',
+  'Torsdag 14. januar 2027\nSkidag for hele skolen\nDet ble en strålende dag i løypene.',
+  'Skidag for hele skolen\nTorsdag 14. januar kl. 08.15\nDet ble en strålende dag i løypene.',
+  'Karneval på mellomtrinnet\nRektor | 11. februar 2027\nMusikk og dans fylte gymsalen.',
+  'Karneval på mellomtrinnet\n11. februar 2027 | Rektor\nMusikk og dans fylte gymsalen.',
+  '11. februar 2027 – Karneval på mellomtrinnet samlet to hundre barn i gymsalen.',
+  '11.02.2027: Karnevalet samlet to hundre barn i gymsalen, og korpset spilte.',
+  'Fredag 15. januar hadde klubben besøk av svømmelandslaget, og barna fikk autografer.',
+  'Klubbkveld med ny trener\nAv styreleder, fredag 15. januar\nDen nye treneren er på plass og gleder seg.',
+  'Klubbkveld med ny trener\nSist oppdatert 15.01.2027 kl. 12:40\nDen nye treneren er på plass og gleder seg.',
+  'Klubbkveld med ny trener\nLagt ut av sekretæren 15. jan. 2027\nDen nye treneren er på plass og gleder seg.',
+  'Juniorcup i hallen\n2027-02-13\nElleve lag stiller, og kiosken trenger flere hender.',
+  'NYHETER\n20. januar 2027\nForeldremøte om nettvett\nMange foreldre er opptatt av skjermbruk.',
+  'Nyheter - 20.1.2027 - Foreldremøte om nettvett\nMange foreldre er opptatt av skjermbruk.',
+  'Vårkonserten nærmer seg\nonsdag 20. januar 2027, kl 14:05\nKoret øver hver dag, og billettene legges ut snart.',
+  'Vårkonserten nærmer seg (20. januar 2027)\nKoret øver hver dag, og billettene legges ut snart.',
+  'Vårkonserten nærmer seg – 20. januar\nKoret øver hver dag, og billettene legges ut snart.',
+  'Hei alle sammen!\n18. januar 2027\nSkolefesten står for døren og vi trenger kaker.',
+  'Winter Games in the Playground\n14 January 2027\nThe school council invited everyone to sledging and hot chocolate.',
+  'January 14, 2027\nWinter Games in the Playground\nThe school council invited everyone to sledging.',
+  'Thursday 14 January 2027\nSki Day a Huge Success\nEvery class went up the hill this year.',
+  'Ski Day\nPosted on Thursday, January 14, 2027 at 9:15 am by Admin\nEvery class went up the hill.',
+  'Ski Day\nThursday, January 14, 2027 9:15 am\nEvery class went up the hill.',
+  'Carnival Fills the Hall\nHead teacher | 11 February 2027\nMusic and dancing took over the gym.',
+  'Carnival Fills the Hall\n11 Feb 2027 — Club secretary\nMusic and dancing took over the gym.',
+  '11 February 2027 – Carnival took over the gym as two hundred children danced.',
+  'Summer Fair Needs You\n9th February 2027\nWe are looking for helpers on every stall.',
+  'Science Fair | 15 Jan 2027\nPupils from every year showed volcanoes, rockets and robots.',
+  'News: Science Fair - 15/01/2027\nPupils from every year showed volcanoes, rockets and robots.',
+  'Swimming gala\nLast updated: 15 January 2027, 16:20\nOur youngest swimmers have been training hard.',
+  'Club night returns\nFri, 15 Jan 2027\nThe hall is ready again and the new coach has arrived.',
+  'Book Week\nFebruary 1st, 2027 · 3 min read\nReading is at the heart of what we do here.',
+  'Dugnad på klubbhuset\nmandag 1. februar\nTaket lekker og veggene trenger maling.',
+  'Turneringen er i gang\n1/2-2027\nLagene har reist langt for å være med.',
+  'Nytt fra klubben\nHåndballskole, 1. februar 2027\nPåmeldingen har åpnet og mange har allerede meldt seg på.',
+  'Hjem / Aktuelt / Svømmedag\nSvømmedag for 4. trinn\n29. januar 2027\nBarna gledet seg i ukevis.',
+  'Svømmedag for 4. trinn\nPublisert: fredag 29. januar 2027\nBarna gledet seg i ukevis.',
+  '29. JANUAR 2027\nSVØMMEDAG FOR 4. TRINN\nBarna gledet seg i ukevis og hadde det kjempegøy.',
+  'Svømmedag! 29. januar 2027. Barna gledet seg i ukevis og hadde det kjempegøy.',
+  '29/01/27 Svømmedag for 4. trinn. Barna gledet seg i ukevis.',
+  'Fre 29. jan – Svømmedag\nBarna gledet seg i ukevis, og alle turte å stupe.',
+  'Skrevet av trener den 29. januar 2027 klokken 20\nCupen i nabobygda ga mange fine minner.',
+  'Cuphelg i nabobygda, 29. januar 2027\nLaget sto på fra første kamp og ga aldri opp.',
+  'Cuphelg i nabobygda\n29. januar\nLaget sto på fra første kamp og ga aldri opp.',
+  'Kampreferat\nCuphelg i nabobygda • 29.01.27 • Lagleder\nLaget sto på fra første kamp.',
+  'Loppemarkedet slo alle rekorder\nTekst og foto: FAU, 1. februar 2027\nAldri før har så mange handlet.',
+  'Loppemarkedet\nlørdag 30. januar 2027 17:22\nAldri før har så mange handlet hos oss.',
+  '29 januar 2027 kl. 08:00 Foreldremøte om skolemiljø. Skolen ønsker et godt samarbeid med hjemmet.',
+  'Klubben sin årsfest\n30. januar 2027 kl 23.10\nMat, musikk og god stemning heile kvelden.',
+  'School News, 29 January 2027\nBook Fair\nThe hall was packed with readers of every age.',
+  'Book Fair Fun!\nPublished 29 January 2027 in News\nThe hall was packed with readers.',
+  'Book Fair Fun!\n01/29/2027\nThe hall was packed with readers of every age.',
+  '29th January 2027 - Book Fair\nThe hall was packed with readers of every age.',
+  'Fri 29 Jan: Book Fair Fun\nThe hall was packed with readers of every age.',
+  'By the PTA chair • Jan 29, 2027 • Book Fair\nThe hall was packed with readers of every age.',
+  'Our spring show\n29 January 2027 @ 8:00 am\nRehearsals are in full swing and costumes are being sewn.',
+  'Our spring show, 29 January 2027: rehearsals are in full swing and costumes are being sewn.',
+  'Tournament report\nSaturday 30 January\nOur under tens played six matches and never gave up.',
+  'Friday 29 January 2027, 3pm\nMessage from the head\nThe spring concert is getting closer.',
+  '29.1.2027 08:30 | Åpen dag | Skolen ønsker nye familier velkommen til et besøk.',
+  'Åpen dag (oppdatert 29.1.2027)\nSkolen ønsker nye familier velkommen til et besøk.',
+];
+
+test('however a news text opens, its first date is not sure', () => {
+  for (const text of OPENINGS) { assert.ok(fifth(text).every((g) => g.sure < 0.75), text); }
+});
+
+test('the replacement for what is full is offered', () => {
+  for (const [text, start, title] of [['Museumsturen 4. februar er fullbooket, så vi drar til teknisk museum 11. februar i stedet.', '2027-02-11', /museum/i],
+    ['The trip on 4 February is full, so we go on 11 February instead.', '2027-02-11', /trip/i],
+    ['Kurset lørdag 6. februar er fulltegnet, men det er plass på ekstrakurset lørdag 13. februar.', '2027-02-13', /kurset/i],
+    ['Extra show Friday 12 March, as Thursday 11 March is sold out.', '2027-03-12', /extra show/i],
+    ['Lørdag 6. februar er utsolgt; ny forestilling søndag 7. februar kl. 15.', '2027-02-07T15:00', /ny forestilling/i]]) {
+    const got = fifth(text);
+    assert.deepStrictEqual(got.map((g) => g.start), [start], text);
+    assert.match(got[0].title, title);
+  }
+});
+
+test('a clock time between two cells of a photographed month is left out', () => {
+  const lines = [{ text: 'Februar 2027', cells: [[0, 0.4, 0.6, 0.05]] }];
+  const put = (y, words) => { // [text, left] …
+    let text = '';
+    const cells = words.map(([word, left]) => { text += text ? '   ' : ''; const c = [text.length, left, left + 0.01 * word.length, y]; text += word; return c; });
+    lines.push({ text, cells });
+  };
+  for (let week = 0; week < 4; week++) {
+    put(0.2 + 0.1 * week, [0, 1, 2, 3, 4, 5, 6].map((d) => [String(week * 7 + d + 1), 0.05 + 0.13 * d]));
+    if (week === 1) { put(0.34, [['Karneval', 0.05], ['18.00', 0.145], ['Kino', 0.31], ['19.00', 0.36]]); put(0.37, [['17.30', 0.18]]); }
+  }
+  const got = Notes.read(lines.map((l) => l.text).join('\n'), { today: '2027-01-08', lang: 'nb', lines: lines.map((l, n) => Object.assign({ x: 0, y: 0, w: 1, h: 0.02, conf: 90, digits: 90, n }, l)) });
+  assert.deepEqual(got.map((g) => `${g.start} ${g.title}`), ['2027-02-08 Karneval', '2027-02-10T19:00 Kino']);
 });

@@ -705,6 +705,7 @@ var Notes = (function () {
   var SIDE = /^\W*(?:dørene|dører|døren|doors?|sted|stad|(?:hvor|kor)(?=\s*:)|where|place|venue|tickets?|billett(?:er|ene)?|entr[ée]|inngang|inngangspenger|pris|price|cost|admission|entry|kr|£)(?![a-zæøåé])/i;
   // it can no longer be joined
   var FULL = /(?:fully booked|sold out|utsolgt|utseld|fulltegnet|fullteikna|fullbooket|(?:er|is|now|nå|no) (?:helt |already |allerede |dessverre )?full(?:t|e)?(?![a-zæøå])|ingen (?:ledige )?plasser igjen|no (?:places|spaces|spots|tickets) left)/i;
+  var BYLINE = /(?:^|[^a-zæøå])(?:rektor|styre\w*|leder|leiar|lærer|sekretær\w*|redaksjon\w*|redaktør|admin\w*|webansvarlig|kontoret|trener|nyhe(?:t|ter)|nyhende|aktuelt|nytt|artikkel|news|update[ds]?|oppdatert|lagt ut|publi\w+|posted|blog|article|head ?teacher|principal|secretary|editor|office|coach|staff|min read|read)(?![a-zæøå])/i;
   var VENUE = /^(?!open |åpen |åpent |new |ny )(?:(?:i|in|at|på|the) )?(?:[a-zæøå0-9'’.-]+ ){0,3}[a-zæøå]*(?:hall|hallen|sal|salen|aula|aulaen|kantina|kantinen|bibliotek|biblioteket|library|gym|gymnasium|auditorium|cafeteria|canteen|park|parken|huset|klasserom|klasserommet|room ?\w*|rom \w+|playground|skolegården|church|kirka|kirken|centre|center|stadium|banen|field)$/i;
   var MESSAGE = /(?:^|[^a-zæøå])(?:reminder|message|information|info|informasjon|update|notice|letter|news|summary|notes? (?:on|about|from)|words? (?:on|about|from)|beskjed|melding|påminnelse|oppsummering|orientering|brev|nytt fra|spørsmål|questions|policy|rutiner|regler|rules|om|about|regarding|ang\.?|angående|ordet)(?![a-zæøå])/i;
   var EVENT_ING = /(?:meeting|training|swimming|skating|reading|trening|bading|svømming|symjing|øving|samling|avslutning|forestilling|førestilling|utstilling|åpning|opning|opening|feiring|markering|baking|utflytting|overnatting|grilling|rydding|oppvisning|høytlesning|generalforsamling|vaksinering|fotografering)(?:en|s)?(?![a-zæøå])/i;
@@ -1943,6 +1944,10 @@ var Notes = (function () {
         if (x.kind === 'dates' && /^[\s\u0003,|]*(?:(?:at|in|i|på|ved|hos)\s|(?:the )?(?:cafeteria|library|gym|auditorium|hall|school hall|playground|aula|gymsal|storsal|kantin|bibliotek|skolegård|skulegard|klasserom|rom |room ))/i.test(without(x.e, b)) && good(h = headline(x)) && !PLAN.test(h)) { s = h; } // that is only the place
       }
       if (!s && weak(left)) { s = left; }
+      if (FULL.test(hidden.slice(a, b)) && same.length > 1 && at && (/^full(?:t|e|teg|tei|book)?/i.test(s) || FULL.test(s) || !good(s) || /^(?:instead|i stedet|i staden)$/i.test(s))) { // the replacement: "… er fullt, men det er plass på ekstrakurset lørdag"
+        s = clean(left.replace(new RegExp('^.*?(?:' + FULL.source + '|^full[te]?(?![a-z]))', 'i'), ' ').replace(/^[\s,;.–-]*(?:(?:så|men|og|so|but|and)(?![a-zæøå]))?/i, ' '));
+        if (!good(s) || /^(?:(?:vi|we) )?(?:drar|reiser|går|go|are going)?\s*(?:på|on|i stedet|instead)?$/i.test(s)) { s = lead; }
+      }
       var whole = hidden.slice(a, b), was = s, verb = /^(ends?|starts?|begins?|opens?|closes?|slutter|sluttar|starter|startar|avsluttes|åpner|opnar|stenger)$/i.exec(s);
       s = shorten(s);
       if (verb && good(lead)) { s = shorten(lead).replace(/ (?:ends|starts|begins|opens|closes|slutter|sluttar|starter|startar|åpner|opnar|stenger)$/i, '') + ' ' + verb[1].toLowerCase(); }
@@ -2170,11 +2175,22 @@ var Notes = (function () {
       if (near3.length < 3 || plain3.length * 2 < near3.length) { return null; }
       return { these: near3.map(function (q) { return q.f; }), menu: STANDING.test(text) || near3.filter(function (q) { return FOOD.test(q.name); }).length * 3 > near3.length };
     })();
+    // "fully booked" belongs to the date before it in its sentence, or to the first one after it; another day there is the replacement
+    function isFull(x) {
+      var a = x.sentence[0], b = Math.max(x.sentence[1], starts[x.lastLine] + lines[x.lastLine].length), said = hidden.slice(a, b), hit = FULL.exec(said), at, all, before, own;
+      if (!hit) { return false; }
+      at = a + hit.index;
+      if (at > x.e && /[.!?]\s/.test(hidden.slice(x.e, at))) { return false; }
+      all = mentions.filter(function (y) { return !y.skip && y.i >= a && y.e <= b && found.some(function (g) { return g.x === y; }); });
+      before = all.filter(function (y) { return y.e <= at; });
+      own = before.length ? before[before.length - 1] : all[0];
+      return own === x;
+    }
     // What is no event at all is left out
     found = found.filter(function (f) {
       var x = f.x, line = lines[x.line], said = text.slice(x.sentence[0], x.sentence[1]), left = hidden.slice(starts[x.line], x.i), right = hidden.slice(x.e, starts[x.lastLine] + lines[x.lastLine].length);
       if (f.flags.indexOf('just-passed') >= 0 || f.last < today && !(x.kind === 'dates' && (x.items.length > 2 || mentions.length > 2 && !/[.!?]\s*$/.test(line)))) { return false; } // the past rows of a list of dates stay, never sure
-      if (FULL.test(hidden.slice(x.sentence[0], x.sentence[1])) || FULL.test(hidden.slice(x.e, starts[x.lastLine] + lines[x.lastLine].length).split(/[.!?] /)[0])) { return false; }
+      if (isFull(x)) { return false; }
       // "Uke 7, 15.–19. februar": the days say more than the week
       if (x.kind === 'week' && mentions.some(function (y) {
         if (y.kind !== 'dates' || y.skip || y.items.length !== 2 || !y.items[1].range || eventful(clean(without(Math.min(x.e, y.e), Math.max(x.i, y.i))))) { return false; }
@@ -2312,7 +2328,7 @@ var Notes = (function () {
       if ([said, around[0], around[1]].some(function (q) { return !IF.test(q) && !/(?:kan|may|might) (?:[a-zæøå]+ )?(?:bli|be)(?![a-z])/i.test(q) && (CANCELLED.test(q) || DROPPED.test(q) || MOVED.test(q) || CHANGES.test(q)); })) { return 'moved'; }
       if (!announced(x, a, b) || BACK.test(around[1])) { return 'doubt'; }
       if (!(d.wd !== null || span || items2.length > 1 || x.kind !== 'dates' || IS.test(said) || eventful(it.title) || !it.all_day || rows(x))) { return 'told'; }
-      if (heading(x, it, dates)) { return 'written'; }
+      if (wordless(x, dates) || heading(x, it, dates)) { return 'written'; }
       // nothing in the way the note is laid out had to be interpreted
       if (gridRows > 1 && !f.fits || !oneRow(x, row) || weekAt[x.line] && weekAt[x.line].x !== x && weekAt[x.line].x.kind === 'week' && !f.fits || x.kind === 'dates' && monthAt[x.line] && monthAt[x.line].m !== parts(f.day).m) { return 'layout'; }
       if (/(?:^|[^a-zæøå])(?:hver|kvar|every|each|annenhver|ukentlig|weekly|monthly|månedlig|from now|week (?:commencing|beginning)|w\/c)(?![a-zæøå])/i.test(said) || one && /(?:fra og med|frå og med|f\.? ?o\.? ?m)/i.test(said)) { return 'repeats'; }
@@ -2378,6 +2394,29 @@ var Notes = (function () {
     }
     // A date that opens the text, or stands beside a place or a sender, is the date of the text itself, unless there is
     // plainly something on that day
+    // The first date of a note is when the text was put out, unless words of its own say what happens then: an event or a plan
+    // joined to it, a label ("Når:"), or hours from – to. A headline over it, a name or a role beside it do not say that.
+    function wordless(x, dates) {
+      if (x.kind !== 'dates' || dates[0] !== x || x.items.length > 1 || rows(x)) { return false; } // a time from – to, or several days, is no such date
+      var d = x.items[0], a = starts[x.line], b = starts[x.lastLine] + lines[x.lastLine].length, prose, left, right, own, wide = x.sentence;
+      // a sentence that runs over the end of the line
+      if (wide[0] < a && x.line && lines[x.line - 1].trim().split(/\s+/).length > 5 && /^\s*[a-zæøå0-9]/.test(lines[x.line])) { a = wide[0]; }
+      if (wide[1] > b && lines[x.lastLine].trim().split(/\s+/).length > 5) { b = wide[1]; }
+      left = hidden.slice(Math.max(a, wide[0]), x.i);
+      right = hidden.slice(x.e, Math.min(b, wide[1]));
+      if (/^\W*(?:når|dato|tid|tidspunkt|when|date|time)\s*:/i.test(left)) { return false; }
+      if (/^\W*(?:kl\.?\s*)?\d{1,2}(?:[.:]\d\d)?\s*(?:[ap]m)?\s*(?:[-–]|til|to)\s*\d/i.test(lines[x.lastLine + 1] || '') || times.some(function (t) { return t.to > t.from && !t.guess && t.i >= a && t.e <= b && /[-–]|til|to/i.test(text.slice(t.i, t.e)); })) { return false; }
+      if (/^\W*(?:sted|stad|hvor|kor|where|place|venue|tid|klokkeslett|time)\s*:/i.test(lines[x.lastLine + 1] || '')) { return false; }
+      prose = lines.slice(x.lastLine + 1).some(function (l) { return l.trim().split(/\s+/).length > 7 || /^\W*\S+(?: \S+){2,}[.!?](?:\s|$)/.test(l); });
+      own = prose ? left.split(/[|·•(]|\s[-–—]\s/).pop() + ' ' + right.split(/[|·•)]|\s[-–—]\s/)[0] : left + ' ' + right;
+      // it opens the text: with a year, or before a story of what was
+      if (!/[a-zæøå]/i.test(hidden.slice(0, x.i)) && !IS.test(right) && !SAYS.test(right.replace(/^\s+/, '')) && !PLANNED.test(right) && (d.y && (prose || /[.!?]\s+\S+ \S+ \S/.test(hidden.slice(x.e, b))) ||
+        prose && /(?:^|\s)(?:was|were|had|ble|blei|vart|var|hadde)\s/i.test(lines[x.lastLine + 1] || ''))) { return true; }
+      // words right up against the date, with no comma or bar between, that are not who wrote it or what kind of text it is
+      var by = clean(left.split(/[|·•(,]|\s[-–—]\s/).pop()) || clean(right.split(/[|·•),.]|\s[-–—]\s/)[0]), many = by.split(/\s+/);
+      if (/[a-zæøå]{3}/i.test(by) && !BYLINE.test(by) && !(many.length > 1 && many.length < 4 && many.every(function (w) { return /^[A-ZÆØÅ]/.test(w); })) && (d.y ? many.length > 2 : true)) { return false; }
+      return !(eventful(clean(own)) || IS.test(own) || SAYS.test(right.replace(/^\s+/, '')) || PLANNED.test(own));
+    }
     function heading(x, it, dates) {
       var d = found[items.indexOf(it)].d, left = hidden.slice(starts[x.line], x.i), said = hidden.slice(x.sentence[0], x.sentence[1]), opens = !/[a-zæøå]/i.test(hidden.slice(0, x.i).replace(/(?:^|\s)(?:on|på|den)\s*$/i, ''));
       var event = eventful(it.title);
@@ -2575,8 +2614,32 @@ var Notes = (function () {
         if (p.v < -0.15 || col < 0 || col > 6 || q.conf < 55 || !valid(year0, month, d) || !/[a-zæøå0-9]{2}/i.test(q.s)) { return; }
         from4 = Math.min(from4, q.n);
         to4 = Math.max(to4, q.n);
+        q.u = p.u;
+        q.v = p.v;
+        q.w = place4(q.e, q.y).u;
+        q.cell = d;
         (cells4[d] = cells4[d] || []).push(q);
       });
+      // A clock time counts only when it is clearly in this cell: right beside a name there, or lined up with one above or below it.
+      function clear4(d) {
+        var all = cells4[d], runs = [], names, near4;
+        function hours(q) { return /\d/.test(q.s) || /^\W*(?:k[li1]|[ap]\.?m)?\W*$/i.test(q.s); }
+        function gap(a, b) { return Math.max(a.u - b.w, b.u - a.w); }
+        all.forEach(function (q) {
+          var run = runs[runs.length - 1];
+          if (run && run.n === q.n && run.y === q.y && q.u - run.w < 0.15) { run.w = q.w; run.these.push(q); } else { runs.push({ n: q.n, y: q.y, u: q.u, w: q.w, v: q.v, these: [q] }); }
+        });
+        names = runs.filter(function (run) { return !run.these.every(hours); });
+        return all.filter(function (q) {
+          if (!hours(q)) { return true; }
+          var run = runs.filter(function (z) { return z.these.indexOf(q) >= 0; })[0], part = run.v - Math.floor(run.v);
+          near4 = bits.some(function (z) { return z.cell && z.cell !== q.cell && z.n === q.n && Math.abs(z.y - q.y) < 0.01 && gap(z, run) < 0.08; });
+          if (near4 || part > 0.7 && part < 0.9) { return false; }
+          return names.indexOf(run) >= 0 || names.some(function (z) { return Math.abs(z.v - run.v) > 0.05 && (Math.abs(z.u - run.u) < 0.12 || Math.abs(z.u + z.w - run.u - run.w) < 0.2); });
+        });
+      }
+      Object.keys(cells4).forEach(function (d) { cells4[d].clear = clear4(d); });
+      Object.keys(cells4).forEach(function (d) { cells4[d] = cells4[d].clear; });
       return tableItems(year0, month, Object.keys(cells4).map(function (d) {
         return { d: +d, words: cells4[d].map(function (q) { return q.s; }), lines: cells4[d].map(function (q) { return q.n; }).filter(function (n, k, all5) { return all5.indexOf(n) === k; }) };
       }), [from4, to4], true);
