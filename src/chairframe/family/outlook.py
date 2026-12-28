@@ -780,6 +780,7 @@ class OutlookCalendar:
         self._copies: set[str] = set()  # events a person copied in Outlook, our key and all
         self._filters = True  # Outlook looks for events by their UID
         self._made: dict[str, tuple[int, int]] = {}  # key → which transactionId is next, how often it was in the way
+        self.used: Callable[[str], None] | None = None  # see Service
         self._given: set[str] = set()  # ids of the events we made
         self._server_time = 0.0  # as the last answer had it
         self._ahead = 0.0  # how far our clock is ahead of Outlook's
@@ -1268,6 +1269,8 @@ class OutlookCalendar:
             if other:  # as it is: a person may have changed it since, and the hub merges the two
                 view = self._view(other)
                 return self._remote(self._finish(other, view) if view.state.get("todo") else other)
+            if self.used:  # we were given it, and it is not there: should it come back, a person has put it back
+                self.used(got["id"])
             self._next(key)
         else:
             raise ServiceDown("Outlook gives us the deleted event instead of a new one")

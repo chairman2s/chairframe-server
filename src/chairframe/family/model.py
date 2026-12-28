@@ -64,6 +64,7 @@ class Remote:
     deleted: bool = False
     series: Series | None = None
     raw: Any = None  # as the service gave it, for writing back what we do not understand
+    untouched: bool = False  # the service itself says that nothing was done to it since it was made
 
 
 @dataclass(slots=True)
@@ -74,7 +75,10 @@ class Changes:
 
 
 class Service(Protocol):
-    """One linked calendar. Every method may raise ServiceDown or Denied."""
+    """One linked calendar. Every method may raise ServiceDown or Denied.
+
+    A service may have an attribute `used`, a function of an id that `create` calls before it makes another event: what
+    was made with that id for this key existed, and somebody has deleted it."""
 
     def changes(self, token: str | None) -> Changes: ...
 

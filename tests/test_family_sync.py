@@ -251,6 +251,10 @@ def test_a_write_whose_answer_was_lost(house: House, what: str, then: str, crash
     titles = [s.title for s in house.same()]
     if then == "edit here" or (then == "edit there" and what != "delete"):
         assert titles == ["Later"]
+    elif what == "create" and then == "delete here":  # someone may have deleted it there and put it back: it stays
+        assert titles == ["Match"]
+        house.delete("events", "e1")
+        assert house.same() == []
     elif what == "delete" or then.startswith("delete"):
         assert titles in ([], ["Match"]) if then == "delete there" else titles == []
     else:

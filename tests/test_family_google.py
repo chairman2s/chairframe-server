@@ -167,6 +167,42 @@ def test_a_deleted_key_gets_a_new_id(one):
     assert len(ids) == 3
 
 
+def test_an_id_that_was_used_is_told_before_another_is_tried(one):
+    cal = link(one)
+    first = cal.create("e1", event()).remote_id
+    one.person.delete(first)
+    told = []
+    again = link(one)
+    again.used = lambda i: told.append((i, sum(m == "POST" for m, _ in one.requests)))
+    posts = sum(m == "POST" for m, _ in one.requests)
+    made = again.create("e1", event())
+    assert told == [(first, posts + 1)] and made.remote_id != first
+
+
+def test_google_says_what_nobody_touched(one):
+    cal = link(one)
+    made = cal.create("e1", weekly())
+    i = made.remote_id
+    assert made.untouched and cal.get(i).untouched
+    one.clock = lambda: 2_000_000_000.0
+    was = dict(one.person.cal.events[i])
+    one.person.delete(i)
+    one._store(one.person.cal, was)  # put back
+    assert not cal.get(i).untouched
+
+
+def test_what_we_finish_ourselves_is_untouched_still(one):
+    cal = link(one)
+    writes = iter(range(9))
+    one.fault = lambda method, _: "timeout_before" if method in ("PATCH", "PUT") and next(writes) == 0 else None
+    with pytest.raises(ServiceDown):
+        cal.create("e1", BEFORE)
+    one.fault = None
+    real, one.clock = one.clock, lambda: real() + 500
+    (now,) = link(one).changes(None).items
+    assert same(now.series, BEFORE) and now.untouched
+
+
 def test_a_copy_does_not_carry_the_key(one):
     cal = link(one)
     made = cal.create("e1", weekly())

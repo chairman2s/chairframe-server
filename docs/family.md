@@ -177,8 +177,9 @@ An event is from one moment to another, and that is what counts. Its times are w
 2. **A start that is skipped** (02:30 in March) is as much later, and the end with it. An end alone that is skipped is as much later. The record keeps what was said.
    This is for what people say here. What comes from a calendar means what that calendar's own app shows. In a calendar file (Apple, feeds) a skipped time has the offset from before the change (RFC 5545, 3.3.5), start and
    end each by itself: 02:00–03:30 comes in as 03:00–03:30. A series keeps its time of day, for its other dates.
-   A date of a series that is skipped is as long as the others: 02:00–03:30 is 03:00–04:30 that night, wherever the series was made. That is what RFC 5545 says (3.8.5.3: "the same exact duration will apply to all the members"). Google and
-   Microsoft write down no rule for it; not tried with real accounts.
+   A date of a series that is skipped is as long as the others: 02:00–03:30 is 03:00–04:30 that night, wherever the series was made, as RFC 5545 says (3.8.5.3: "the same exact duration will apply to all the members").
+   **Elsewhere we differ from the RFC, on purpose.** Taken at its word, a file's weekly 01:00–06:00 would end at 07:00 or 05:00 on a night of change, and a series that starts on such a night would have that night's real length on all its dates. Here it ends at 06:00
+   by the clock on every date: that is what people mean by "to 06:00". What Apple's own app shows, nobody has checked, and Google and Microsoft write down no rule. Real accounts must settle it.
 3. **The end shown is never before the start.** Where the clock would say so, the end is the start and the length: 02:30 to the second 02:00 shows as 02:30–03:00. 02:00 to the second 02:00 is not before it: that is 02:00–02:00, and `minutes` is 60.
 4. **The length shown is the real one.** Where the two times do not say it, the event has `minutes`: 01:00–06:00 in October is 360. Without `minutes`, it is what the times say.
 
@@ -232,9 +233,13 @@ Details that matter when changing `sync.py`:
 - What is about to be sent is saved first (`intents`). After a crash or a lost answer the next round knows its own writing.
 - "This and all later dates" from the *first* date makes another event of the series here. An edit made meanwhile in the linked calendar goes to that one.
 - Deleted and put back: the last thing a person did holds, and of two who did not know of each other the one who wants the event wins. A create or delete of ours that arrives late or gets no answer is not a person's.
-  Every state of a link against every such order is a table in tests/test_family_links.py. One case cannot be told apart: what we made there without an answer, deleted there and here before we ever saw it, and put back there, is taken for our
-  own late create and goes. Put back once more, it stays. So does one that is put back there in the moment before we look again after a delete of ours that got no answer: it is as it was, and saving an event
-  without changing it is no edit.
+  **Never deleted on a guess.** Where nobody can know whether an event is what a person put back or what a write of ours left, it stays. To delete it once more is a nuisance; to lose it is a loss. So an event deleted here can come in again (`Report.kept` counts them)
+  when we made it there without an answer and see it for the first time after the delete, or when a delete of ours got no answer and the event has another version since. It is deleted for good when it is deleted once more.
+  What we do know: Google uses an id once, so when it refuses one that is gone, that event existed and somebody deleted it; this is saved before the next request. The same is saved when Outlook answers a create with an event made earlier and we then find that it is gone. That is what our own request saw; Microsoft does not document what a `transactionId` gives after a delete. Google's `updated` is the last change of an event, so one that was not changed after its `created` was never put back.
+  Microsoft documents `createdDateTime` and `lastModifiedDateTime` as times, and not whether deleting and putting back changes them, so they decide nothing. The same version (`etag`, `changeKey`) as before a delete without an answer means that nothing was done to it, and it is deleted.
+  Apple's file name says nothing of this, and a create that was answered, but not with its version (`etag`), counts as unknown too.
+  A create or delete without an answer is asked for once more at once, so that it is seldom unknown.
+  Every state of a link against every such order is a table in tests/test_family_links.py, where `REAPPEARS` marks what comes back without a person.
   A series that gave its later dates to another event and is put back in a calendar after that goes on under another key; edits of the old key, putting it back here too, are for that one (`store.became`).
 - More than half of over 20 events deleted at once: nothing is deleted, the account's state is `check`, and a person answers `accept` or `restore`.
 - An event moved from one linked calendar to another is not a deletion. With `mirror` false only that calendar's own events are shared.

@@ -495,6 +495,16 @@ def _pack(
     return _no_journal(old) | {_JOURNAL: str(len(chunks))} | {f"{_JOURNAL}{i}": c for i, c in enumerate(chunks)}
 
 
+def _untouched(m: Raw) -> bool:
+    """`updated` is the "last modification time of the main event data" (events: resource). To delete an event and to
+    put it back are two of those, and nobody does both within two seconds of its making."""
+    try:
+        made, changed = (datetime.fromisoformat(m[n]).timestamp() for n in ("created", "updated"))
+    except (KeyError, TypeError, ValueError):
+        return False
+    return changed - made < 2
+
+
 def _print_text(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()[:12]
 
@@ -518,6 +528,7 @@ class GoogleCalendar:
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.tokens, self.calendar_id, self._sleep = tokens, calendar_id, sleep
+        self.used: Callable[[str], None] | None = None  # see Service
         self._url = f"{base_url.rstrip('/')}/calendars/{quote(calendar_id, safe='')}/events"
         self._client = client or httpx.Client(timeout=20)
         self._tz = self._role = ""
@@ -602,7 +613,9 @@ class GoogleCalendar:
             remote = self._settled(group) if group else None
             if remote and not remote.deleted:
                 return remote
-            # Made once and deleted since: its id is used up
+            # Made once and deleted since: its id is used up, and should it come back, a person has put it back
+            if self.used:
+                self.used(body["id"])
         raise Refused("Google has deleted this event too many times to make it again.")
 
     def update(self, remote: Remote, series: Series) -> Remote:
@@ -791,10 +804,11 @@ class GoogleCalendar:
 
     def _settled(self, group: _Group) -> Remote:
         """The Remote, after finishing what an update left half done and bringing back what a move left behind."""
+        untouched = _untouched(group.master)  # before we finish it: that is a change too
         for attempt in range(8):
             journal = group.journal()
             if journal is None and not group.strays:
-                return self._remote(group)
+                return replace(self._remote(group), untouched=untouched)
             meant = group.right()
             if journal is None and (self._why_not(group.master) or self.fits(meant)):
                 return self._remote(group, meant)
@@ -810,7 +824,7 @@ class GoogleCalendar:
                 again = self._read(group.master["id"])
                 if again is None:
                     return self._deleted(group.master)
-                group = again
+                group, untouched = again, _untouched(again.master)
             except Refused as e:  # no longer ours to write: say what was meant, not what was left behind
                 log.warning("google: %s stays half written: %s", group.master["id"], e)
                 if journal is not None:
@@ -840,6 +854,7 @@ class GoogleCalendar:
             updated=group.updated(),
             series=series or group.whole(),
             raw={"event": m, "exceptions": group.parts(), "read_only": self._why_not(m) or ""},
+            untouched=_untouched(m),
         )
 
     def _deleted(self, raw: Raw) -> Remote:

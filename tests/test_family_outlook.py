@@ -438,6 +438,18 @@ def test_a_lost_answer_does_not_make_two(fake):
     assert len(fake.live()) == 4
 
 
+def test_an_event_we_are_given_and_that_is_gone_is_told_before_another_is_made(fake):
+    first = link(fake).create("e1", WEEKLY).remote_id
+    fake.person_deletes(first)
+    fake.time += 60
+    told = []
+    o = link(fake)
+    o.used = lambda i: told.append((i, len(fake.events)))
+    before = len(fake.events)
+    made = o.create("e1", WEEKLY)
+    assert told == [(first, before)] and made.remote_id != first
+
+
 def test_a_create_that_arrives_late_does_not_make_two(fake):
     sent = []
 

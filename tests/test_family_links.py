@@ -3,6 +3,8 @@
 The rule (docs/family.md, Sync): the last thing a person did holds. When two did something without knowing of each
 other, an event that somebody wants (made, changed, put back) wins over a delete. What the network does decides nothing:
 a create or a delete that arrives late, or whose answer is lost, is neither a person's edit nor a person's delete.
+Where nobody can know whether it was the network or a person, the event stays: REAPPEARS says where that brings one back
+that nobody put back.
 """
 
 from __future__ import annotations
@@ -26,7 +28,10 @@ class Refused(ServiceDown):
 class Plain:
     """A calendar that does as it is told, and a network that need not. An id outlives a delete, as with a bin."""
 
-    def __init__(self) -> None:
+    def __init__(self, knows: bool = False) -> None:
+        self.knows = knows  # as Google: an id is used once, and what nobody has touched since it was made says so
+        self.ids: set[str] = set()
+        self.used: Any = None
         self.events: dict[str, Remote] = {}
         self.bin: dict[str, Remote] = {}
         self.n = 0
@@ -42,7 +47,7 @@ class Plain:
 
     def touch(self, r: Remote) -> Remote:
         self.n += 1
-        return replace(r, etag=f"v{self.n}", updated=self.clock())
+        return replace(r, etag=f"v{self.n}", updated=self.clock(), untouched=False)
 
     def one(self) -> str:
         if not [r for r in self.events.values() if r.series.title != "Later"]:
@@ -105,15 +110,25 @@ class Plain:
         if self.refuses and self.refuses in series.title:
             raise Refused("It is refused")
 
+        deleted: list[str] = []
+
         def do() -> Remote:
             if there := [r for r in self.events.values() if r.key == key]:
                 return copy.deepcopy(there[0])
             self.n += 1
             i = f"id{self.n}"
-            self.events[i] = self.touch(Remote(i, "", key, f"uid{i}", series=copy.deepcopy(series)))
+            if self.knows:
+                deleted.extend(x for x in sorted(self.ids) if x.startswith(f"{key} "))
+                i = f"{key} {len(deleted)}"
+                self.ids.add(i)
+            made = self.touch(Remote(i, "", key, f"uid{i}", series=copy.deepcopy(series)))
+            self.events[i] = replace(made, untouched=self.knows)
             return copy.deepcopy(self.events[i])
 
-        return self._write(do, make=True)
+        out = self._write(do, make=True)
+        for i in deleted:
+            self.used(i)
+        return out
 
     def _same(self, remote: Remote) -> Remote:
         there = self.events.get(remote.remote_id)
@@ -143,6 +158,8 @@ class Plain:
             self.bin = {left.remote_id: left}
             raise Changed("changed just before", gone=True, left=copy.deepcopy(left))
         if remote.remote_id not in self.events:
+            if self.net:
+                raise ServiceDown("no answer")
             return
         there = self._same(remote)
 
@@ -156,8 +173,8 @@ class Plain:
 class Family(House):
     """The hub, the calendar A whose link is looked at, and another one, B."""
 
-    def __init__(self, path: Path) -> None:
-        self.a, self.b = Plain(), Plain()
+    def __init__(self, path: Path, knows: bool = False) -> None:
+        self.a, self.b = Plain(knows), Plain()
         super().__init__(path)
         for x in (self.a, self.b):
             x.clock = self.clock
@@ -167,6 +184,11 @@ class Family(House):
     def open(self) -> None:
         super().open()
         self.sync.services |= {"a": lambda _: self.a, "b": lambda _: self.b}
+
+    def step(self, account: str) -> Any:
+        report = super().step(account)
+        self.kept_there = getattr(self, "kept_there", 0) + report.kept
+        return report
 
     def make(self) -> None:
         self.football(rrule="")
@@ -238,7 +260,7 @@ def made_again(f: Family) -> None:
     f.a.delete_()
     f.edit("events", "e1", title="Changed")
     f.rounds(2)
-    assert f.a.one() != "id1" and f.a.bin
+    assert f.a.one() not in f.a.bin and f.a.bin
 
 
 def made_again_lost(f: Family) -> None:
@@ -354,7 +376,7 @@ UNSEEN = {asked_lost, asked_late, made_again_lost, made_again_late}
 
 # -- what is done, and what must come of it. "|": the calendars are read in between; "+": nobody knew of the other -----
 
-LIVES, GONE = "lives", "gone"
+LIVES, GONE, REAPPEARS = "lives", "gone", "reappears"
 TABLE = {
     "nothing": LIVES,
     "delete here": GONE,
@@ -399,26 +421,26 @@ AFTER_A_DELETE = {
     "restore here | delete A": GONE,
     "restore A + restore here": LIVES,
     "restore A + restore B": LIVES,
+    "restore A | delete here | restore A": LIVES,
 }
 
 
-def expected(state: Any, acts: str, when: str, must: str) -> str:
-    if state is going_lost and acts == "restore A":
-        return GONE  # before we looked: it cannot be told from one that was never deleted. Put back once more, it stays
+def expected(state: Any, acts: str, when: str, must: str, knows: bool) -> str:
+    if state in UNSEEN and acts in ("delete here", "delete B") and not knows:
+        return REAPPEARS  # what we made shows up after that: someone may have deleted it there and put it back
     if (state, acts, when) == (going_late, "restore here | delete A", "after"):
         return LIVES  # the one that is deleted is one we made in its place, and have not seen
     if state in UNSURE and acts == "delete A":
         return LIVES
     if (state is unfit or (state, when) == (pending, "after")) and acts == "delete A | restore A | delete A":
         return LIVES  # what it has become here was never there
-    if state in UNSEEN and acts in ("delete here + delete A | restore A", "delete A + delete B | restore A"):
-        return GONE  # it cannot be told from a create of ours that arrives late. Put back once more, it stays
     return must
 
 
 CASES = [
-    (state, acts, when, expected(state, acts, when, must))
+    (state, acts, when, expected(state, acts, when, must, knows), knows)
     for state in STATES
+    for knows in ((False, True) if state in UNSEEN | {going_lost, going_late} else (False,))
     for (acts, must), when in itertools.product(
         (AFTER_A_DELETE if state in DELETED else TABLE).items(), ("before", "between", "after")
     )
@@ -455,12 +477,14 @@ def do(f: Family, act: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("state", "acts", "when", "must"), CASES, ids=[f"{s.__name__}: {a} (late: {w})" for s, a, w, _ in CASES]
+    ("state", "acts", "when", "must", "knows"),
+    CASES,
+    ids=[f"{s.__name__}{' known' * k}: {a} (late: {w})" for s, a, w, _, k in CASES],
 )
-def test_what_must_happen(tmp_path: Path, state: Any, acts: str, when: str, must: str) -> None:
+def test_what_must_happen(tmp_path: Path, state: Any, acts: str, when: str, must: str, knows: bool) -> None:
     """`when`: the network works again before, after the first thing done, or much later. What it still owes arrives
     before, or after our next look."""
-    f = Family(tmp_path)
+    f = Family(tmp_path, knows)
     state(f)
     for key, fields in f.store.all("events").items():
         f.kept = (key, fields)
@@ -486,7 +510,9 @@ def test_what_must_happen(tmp_path: Path, state: Any, acts: str, when: str, must
     f.rounds()
     hub = list(f.store.all("events").values())
     title = hub[0]["title"] if hub else ""
-    assert len(hub) == (must == LIVES), f.state()
+    assert len(hub) == (must != GONE), f.state()
+    if must == REAPPEARS or acts == "nothing":
+        assert f.kept_there == (must == REAPPEARS)
     assert [r.series.title for r in f.b.events.values()] == [title] * len(hub)
     if title in ("Odd",) or (state is refused and title == "Football"):
         assert len(f.a.events) <= 1  # what A does not take may stay there as it was
@@ -495,6 +521,16 @@ def test_what_must_happen(tmp_path: Path, state: Any, acts: str, when: str, must
     writes = f.a.n, f.b.n
     f.rounds(2)
     assert (f.a.n, f.b.n) == writes
+    if must == REAPPEARS:  # once more, and it is gone
+        do(f, "delete here")
+        f.rounds()
+        assert not (f.store.all("events") or f.a.events or f.b.events)
+
+
+def test_nothing_is_lost_that_a_person_put_back_last() -> None:
+    for state, acts, when, must, _ in CASES:
+        if acts.split(" + ")[-1].split(" | ")[-1].startswith("restore"):
+            assert must == LIVES, (state.__name__, acts, when)
 
 
 @pytest.mark.parametrize("where", ["here", "B"])
@@ -614,3 +650,39 @@ def test_an_end_that_changes_no_date_does_not_undo_a_delete(tmp_path: Path) -> N
         f.delete("events", "e1")
         f.rounds()
         assert bool(f.store.all("events")) == bool(f.a.events) == bool(f.b.events) == there
+
+
+def test_what_we_learn_of_an_id_outlives_a_crash(tmp_path: Path) -> None:
+    """The service tells that what we made was deleted there; then the program stops, before the next one is made."""
+    f = Family(tmp_path, knows=True)
+    asked_lost(f)
+    f.a.net = ""
+    f.a.delete_()
+
+    def create(key: str, series: Series) -> Remote:
+        f.a.used("e1 0")
+        raise KeyboardInterrupt
+
+    f.a.create, was = create, f.a.create  # type: ignore[method-assign]
+    with pytest.raises(KeyboardInterrupt):
+        f.step(f.link_a)
+    f.a.create = was  # type: ignore[method-assign]
+    f.restart()
+    do(f, "delete here")
+    do(f, "restore A")
+    f.rounds()
+    assert len(f.store.all("events")) == len(f.a.events) == len(f.b.events) == 1
+    with f.sync._tx() as db:
+        assert db.execute("SELECT 1 FROM sync_past WHERE remote_id='e1 0'").fetchone()
+
+
+def test_a_delete_without_an_answer_when_no_version_is_known(tmp_path: Path) -> None:
+    """Nothing says that it is the one that was deleted here, so it stays."""
+    f = Family(tmp_path)
+    going_late(f)
+    f.a.soon.clear()
+    with f.sync._tx() as db:
+        db.execute("UPDATE sync_links SET etag='' WHERE account=? AND key='e1'", (f.link_a,))
+    f.a.net = ""
+    f.rounds()
+    assert len(f.store.all("events")) == len(f.a.events) == len(f.b.events) == 1

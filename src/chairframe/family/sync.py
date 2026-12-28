@@ -175,6 +175,16 @@ def _saved_again(date: Any, series: Series) -> bool:
     return bool(date) and set(date) == {"notes"} and str(date["notes"]).split() == series.notes.split()
 
 
+def _began(sent: Any, remote: Remote, home: str) -> Units:
+    """What the two sides had when they parted. A list: one of these was sent, and which one arrived was never told."""
+    if not isinstance(sent, list):
+        return dict(sent)
+    there = canon(remote.series, home) if remote.series else None
+    r = json.loads(json.dumps(units(there))) if there else {}
+    best = max(sent, key=lambda i: sum(r.get(n) == v for n, v in i.items()), default={})
+    return {n: v for n, v in best.items() if n in r}
+
+
 def _same_dates(was: Any, now: Any, side: Series) -> bool:
     """Whether only the day it ends was changed, and no date came or went with that: nothing to beat a real change of
     the other side with."""
@@ -272,6 +282,7 @@ class Report:
     writes: int = 0  # asked of the service
     hub: int = 0  # edits made here
     failed: int = 0
+    kept: int = 0  # deleted here, and in again: it may have been put back there, and nobody can know
 
     @property
     def quiet(self) -> bool:
@@ -994,6 +1005,7 @@ class _Run:
                 self._past(db, _ORPHAN + key, key, old.intents)
             if back and old and old.state == "new" and self._hub(key) is None:
                 self._gone(db, old)  # deleted here, and since then put back there: it comes in again
+            began = _began(json.loads(past[1]), remote, self.home) if past else {}
             same = old and old.state == "gone" and (old.remote_id, old.etag) == (remote.remote_id, remote.etag)
             if same and _read_only(remote):
                 return key  # it was deleted here, and could not be there: no news, unless it has changed (_fresh)
@@ -1002,7 +1014,9 @@ class _Run:
             # does not; with a create of ours that has no answer yet nobody knows.
             known = old.uid if old and old.state != "new" else ""
             copied = remote.key and remote.uid and known not in ("", remote.uid) and not back
-            orphan = bool(copied) and self._orphan(db, key, remote)
+            # One of ours, made without an answer. Late, or deleted by someone before we saw it and put back: nobody can
+            # know. So it goes only where the event stays all the same, in the one we have there.
+            orphan = self._orphan(db, key, remote) if copied else {}
             if heir and not copied:  # put back there by someone, but the key means another event now
                 again = self._again(db, key)
                 link = s._link(db, "account=? AND key=?", a.key, again)
@@ -1011,14 +1025,8 @@ class _Run:
             if (heir or copied) and not orphan:
                 return _made_key(f"{remote.uid} {a.calendar} {remote.remote_id}")
             if back and old and old.state == "new" and not old.sr:  # where it left off
-                old.sh, old.sr, old.intents = json.loads(past[1]), json.loads(past[1]), []
+                old.sh, old.sr, old.intents = dict(began), dict(began), []
                 s._save(db, old)
-        if orphan:
-            self.report.writes += 1
-            with contextlib.suppress(Changed):
-                self.service.delete(remote)
-                self.dropped.add(remote.remote_id)
-            return ""
         if old and old.state == "new" and old.intents and not remote.key and not back:
             with s._tx() as db:  # the invitation itself, while a copy we asked for may be on its way
                 self._past(db, _ORPHAN + key, key, old.intents)
@@ -1028,6 +1036,14 @@ class _Run:
         # an event of its own (someone copied it, and our mark with it).
         if old.remote_id in gone or (there := self._ask(old.remote_id)) is None:
             gone.discard(old.remote_id)
+        elif orphan and self._hub(key) is None:
+            return ""  # the one we have there goes first, and this one comes in after that
+        elif orphan:
+            self.report.writes += 1
+            with contextlib.suppress(Changed):
+                self.service.delete(remote)
+                self.dropped.add(remote.remote_id)
+            return ""
         elif back and old.made and there.etag != old.etag:
             return ""  # what is new in the one we made in its place comes first
         elif old.made and (back or not remote.key):
@@ -1047,8 +1063,9 @@ class _Run:
                 "UPDATE sync_links SET remote_id=?, etag='', old_etags='[]' WHERE account=? AND key=?",
                 (remote.remote_id, a.key, key),
             )
-            if back:
-                here = past[1] if self._hub(key) else "{}"  # deleted here: then it was put back since
+            if back or orphan:
+                # Deleted here: then it was put back since
+                here = json.dumps((began or orphan) if self._hub(key) else {})
                 db.execute(
                     "UPDATE sync_links SET sh=?, sr=?, intents='[]' WHERE account=? AND key=?",
                     (here, here, a.key, key),
@@ -1075,6 +1092,7 @@ class _Run:
                 except Exception as e:
                     self._aside(key, None, e)
                     return
+        at_once = True
         for _ in range(_TRIES):
             try:
                 plan = self._meet(key, seen)
@@ -1111,6 +1129,10 @@ class _Run:
                 if type(e).__name__ == "Refused":  # Outlook's: no use in asking again
                     self._failed(key, str(e), at_once=True)
                     return
+                if at_once and plan.kind in ("create", "delete") and e.retry_after is None:
+                    # Perhaps it was done, and only the answer was lost. The sooner we know, the less can happen to it
+                    at_once, seen = False, UNSEEN
+                    continue
                 self._failed(key, str(e))
                 self.in_a_row += 1
                 if e.retry_after is not None or self.in_a_row >= _IN_A_ROW:
@@ -1141,6 +1163,8 @@ class _Run:
             return None
         assert plan.series
         if plan.kind == "create":
+            if hasattr(self.service, "used"):
+                self.service.used = lambda remote_id: self._used(key, remote_id)
             for n in range(1, 10):  # a copy there may carry our key, and is an event of its own here
                 got = self.service.create(key if n == 1 else f"{key[:110]}..{n}", plan.series)
                 with self.s._tx() as db:
@@ -1218,17 +1242,28 @@ class _Run:
             (self.a.key, remote_id, key, json.dumps(sr), now),
         )
 
-    def _orphan(self, db: sqlite3.Connection, key: str, remote: Remote) -> bool:
-        """Whether this is one of ours, made without an answer, for an event that has been put back there since. It has
-        nothing that was not sent; some of it may be missing."""
+    def _used(self, key: str, remote_id: str) -> None:
+        """Saved before anything else is sent: what was made with this id did arrive, and somebody has deleted it."""
+        with self.s._tx() as db:
+            link = self.s._link(db, "account=? AND key=?", self.a.key, key)
+            row = db.execute(
+                "SELECT 1 FROM sync_past WHERE account=? AND remote_id=?", (self.a.key, remote_id)
+            ).fetchone()
+            if link and not row:
+                self._past(db, remote_id, key, [i for i in link.intents if i])
+
+    def _orphan(self, db: sqlite3.Connection, key: str, remote: Remote) -> Units:
+        """What was sent, if this is one of ours that was made without an answer, for an event that has been put back
+        there since. It has nothing that was not sent; some of it may be missing."""
         row = db.execute(
             "SELECT sr FROM sync_past WHERE account=? AND remote_id=?", (self.a.key, _ORPHAN + key)
         ).fetchone()
         there = canon(remote.series, self.home) if row and remote.series else None
         if there is None:
-            return False
+            return {}
         r = json.loads(json.dumps(units(there)))
-        return any(all(i.get(n) == v for n, v in r.items()) for i in json.loads(row[0]))
+        sent = json.loads(row[0])
+        return _began(sent, remote, self.home) if any(all(i.get(n) == v for n, v in r.items()) for i in sent) else {}
 
     def _gone(self, db: sqlite3.Connection, link: _Link) -> None:
         if link.remote_id and link.sr:  # someone may put it back
@@ -1308,7 +1343,7 @@ class _Run:
             if link and link.state == "aside":
                 return None
             if hub is None:
-                if link and link.state == "new":  # a create that got no answer shows up by itself, and goes then
+                if link and link.state == "new":  # a create that got no answer shows up by itself, see _both
                     link.pending, link.why = False, ""
                     s._save(db, link)
                 return None
@@ -1363,7 +1398,13 @@ class _Run:
                 link.sh.pop(n, None)
                 link.sr.pop(n, None)
         if hub is None:
-            if link.state != "gone" and link.sr and not changed(there, link.sr):
+            # Known to be the event that was deleted here. One that we have not seen before (`new`), or that has another
+            # version since a delete of ours that got no answer, may as well be one that a person has put back: then it
+            # stays. To delete it once more is a nuisance, to lose it is a loss.
+            unseen = link.state == "new" and not remote.untouched
+            unsure = unseen or ({} in link.intents and link.etag != remote.etag)
+            as_it_was = link.state != "gone" and link.sr and not changed(there, link.sr)
+            if as_it_was and not unsure:
                 if link.why and link.next_at > self.s.clock() and link.etag == remote.etag:
                     return None  # it was refused; later
                 self._know(link, remote)
@@ -1389,6 +1430,8 @@ class _Run:
                 self._will_delete(link)
                 self.s._save(db, link)
                 return _Plan("delete", remote, None)
+            if as_it_was:
+                self.report.kept += 1
             self._import(db, link, remote)
             return None
         if link.state == "gone":
