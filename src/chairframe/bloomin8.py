@@ -42,6 +42,7 @@ DISPLAY_SECONDS = 6 * 3600  # how long a picture stays, until someone chooses
 PAGE_QUALITY = 98  # of a morning page
 PAGE_FULL, PAGE_HALVED = 10, 11  # RECIPE for a page as 4:4:4, and as 4:2:0
 MAX_CROP = 0.15  # crop up to this much to fill the panel; a picture that needs more is shown whole
+MAX_PANEL = 8_000_000  # pixels: a picture takes some 200 bytes of memory for each while it is made
 TIMEOUT = 6.0
 SHOW_FOR = 120.0  # Show now: how long to wait for the frame to wake
 SHOW_EVERY = 2.0
@@ -82,7 +83,7 @@ class Link:
     full: Literal["", "yes", "no"] = ""
     misses: int = 0  # 4:4:4 pages in a row that it did not show
     fetched: bool = False  # it has downloaded what it was offered
-    tried: str = ""  # the page it was told to come back soon for, to see whether it was shown
+    tried: str = ""  # the page, and the misses before it, for which it was told to come back soon
 
     def came_back(self) -> None:
         """It asks again. A frame that cannot read a picture does not say so: it only never reports."""
@@ -92,23 +93,25 @@ class Link:
         self.fetched = False
 
     def reported(self, success: bool) -> None:
-        """About a 4:4:4 page. One failure decides when it never showed one; else two in a row, since then it was
-        most likely the network."""
+        """About a 4:4:4 page. Two failures in a row decide: one can be the network, also when the server saw the whole
+        file go out, since the last part of it may never have arrived."""
         if success:
             self.misses = 0
             if not self.full:
                 self.full = "yes"
             return
         self.misses += 1
-        if self.full != "no" and (not self.full or self.misses > 1):
+        if self.full != "no" and self.misses > 1:
             self.full = "no"
             log.warning("the frame %s does not show 4:4:4 pages: it gets them as 4:2:0 from now on", self.serial)
 
     def on_trial(self, page: str) -> bool:
-        """Whether it should come back soon after this page, so that it need not be without one all day. Once a page."""
-        if self.full == "no" or (self.full == "yes" and not self.misses) or self.tried == page:
+        """Whether it should come back soon after this page, so that it need not be without one all day. Once for a
+        page, and once more when it did not show it."""
+        this = f"{page} {self.misses}"
+        if self.full == "no" or (self.full == "yes" and not self.misses) or self.tried == this:
             return False
-        self.tried = page
+        self.tried = this
         return True
 
     def to_dict(self) -> dict[str, Any]:
@@ -198,7 +201,7 @@ def connect(address: str, server: str, token: str, now: float) -> tuple[str, tup
         serial, size = str(info["sn"]), (int(info["width"]), int(info["height"]))
     except (KeyError, TypeError, ValueError):
         raise CannotConnect("something else than a Bloomin8 frame answers there") from None
-    if not serial or not all(100 <= n <= 5000 for n in size):
+    if not serial or not all(100 <= n <= 5000 for n in size) or size[0] * size[1] > MAX_PANEL:
         raise CannotConnect("something else than a Bloomin8 frame answers there")
     wanted = {"upstream_on": True, "upstream_url": server, "token": token, "cron_time": utc(now + FIRST_WAKE)}
     if _ask(str(ip), "PUT", "/upstream/pull_settings", wanted).get("upstream_on") is not True:

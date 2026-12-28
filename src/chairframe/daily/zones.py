@@ -97,6 +97,7 @@ _SHORT = {
     "MDT": ("America/Denver", "Etc/GMT+6"), "PST": ("America/Los_Angeles", "Etc/GMT+8", "Asia/Manila"),
     "PDT": ("America/Los_Angeles", "Etc/GMT+7"), "IST": ("Asia/Kolkata", "Europe/Dublin", "Asia/Jerusalem"),
 }  # fmt: skip
+MOST_SHIFTS = 2000  # kept for one zone; real ones have two a year
 _OFFSET = re.compile(r"^(?:UTC|GMT)?\s*([+-])(\d{1,2})(?:[:.]?(\d\d))?$", re.I)
 _SAID = re.compile(r"^\((?:UTC|GMT)\s*(?:([+-])(\d{1,2})[:.](\d\d))?\)\s*(.*)$", re.I)
 
@@ -212,7 +213,13 @@ class Described(tzinfo):
                     old = until is not None and until < lo  # rules of the past: their last shift still counts
                     at += rules.expand(r, p.start, until - timedelta(days=800) if old else lo, hi, until, work)
                 out += [(d - p.before, p.before, p.after) for d in set(at)]
-            self._years[year] = sorted(out)
+                if len(out) > MOST_SHIFTS:
+                    raise rules.BadRule("no zone changes its clocks so often")
+            if sum(map(len, self._years.values())) > MOST_SHIFTS:
+                self._years.clear()
+            out.sort()
+            first = bisect_right([s[0] for s in out], lo)  # of those long ago only the last one matters
+            self._years[year] = out[max(0, first - 1) :]
         return self._years[year]
 
     def _at(self, when: datetime) -> timedelta:

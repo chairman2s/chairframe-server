@@ -123,7 +123,12 @@ def _black_slope() -> tuple[float, np.ndarray]:
 
 
 def in_reach(a: np.ndarray) -> np.ndarray:
-    """The nearest colours the inks can mix. A strong orange is allowed to get darker, so that it stays orange."""
+    """The nearest colours the inks can mix. A strong orange is allowed to get darker, so that it stays orange. A strip
+    at a time: a large picture would take a gigabyte in one go."""
+    return np.concatenate([_in_reach(a[y : y + 32]) for y in range(0, len(a), 32)])
+
+
+def _in_reach(a: np.ndarray) -> np.ndarray:
     total, weights = np.zeros_like(a), np.zeros(a.shape[:-1], F32)
     for step in (-0.18, -0.09, 0.0, 0.08):
         tried = a.copy()
@@ -291,84 +296,90 @@ def tones(im: Image.Image, inks: Inks, kind: Look) -> np.ndarray:
     return in_reach(out)
 
 
-def _eye(sigma: float, reach: int) -> np.ndarray:
-    """How much two dots at a distance are seen as one, for an eye that blurs by sigma pixels."""
-    g = np.arange(-reach, reach + 1)
-    k = np.exp(-(g[:, None] ** 2 + g[None] ** 2) / (4 * sigma * sigma))
+def _eye(sigma: float) -> np.ndarray:
+    """How much two dots at a distance along one axis are seen as one, for an eye that blurs by sigma pixels: 0 beyond
+    STEP. Down times across gives it for any two dots."""
+    k = np.exp(-(np.arange(-STEP, STEP + 1) ** 2) / (4 * sigma * sigma))
     return (k / k.sum()).astype(F32)
 
 
 STEP = 6  # dots this far apart hardly disturb each other
+BAND = 16  # rows of squares worked on at a time: what they need stays in the processor's fast memory
 _NEAR = [(0, 1), (1, 0), (0, -1), (-1, 0), (1, 1), (1, -1), (-1, -1), (-1, 1)]
 
 
 def settle(k: np.ndarray, target: np.ndarray, pal: np.ndarray, rounds: int = 4, colour: float = 0.6) -> np.ndarray:
     """Dots changed or traded with a neighbour wherever that brings the picture, seen from a distance, nearer to what
-    it should be (direct binary search). One dot in every six-by-six square at a time, in all squares at once: the
+    it should be (direct binary search). One dot in every six-by-six square at a time, in a band of squares at once: the
     arrays are kept as 36 small pictures, [row in square, column in square, square down, square across]."""
     h, w = k.shape
     weigh = np.array([1, colour, colour], F32)
     pal = (pal * weigh).astype(F32)
-    sigmas = (1.35, 1.9, 1.9)  # the eye is less sharp for colour
-    eyes = np.stack([_eye(v, STEP) for v in sigmas])
-    centre = eyes[:, STEP, STEP]
-    off = pal[k] - target * weigh
+    axes = [c for c in range(3) if np.ptp(pal[:, c]) > 0]  # black ink has nothing to say about colour
+    sigmas = [(1.35, 1.9, 1.9)[c] for c in axes]  # the eye is less sharp for colour
+    eyes = [_eye(v) for v in sigmas]
+    off = (pal[k] - target * weigh)[..., axes]
     off = np.pad(off, ((STEP, STEP), (STEP, STEP), (0, 0)))  # nothing outside the picture
-    seen = [blur(off[..., c], v * 2**0.5)[STEP:-STEP, STEP:-STEP] for c, v in enumerate(sigmas)]
-    seen = np.stack([_squares(v, 0) for v in seen])
-    k = _squares(k, 0)
-    real = _squares(np.ones((h, w), bool), False)
-    apart = ((pal[:, None] - pal[None]) ** 2).astype(F32)  # between two inks, by axis
-    alone = (apart * centre).sum(-1).T
-    trade = [2 * (apart * (centre - eyes[:, STEP + dy, STEP + dx])).sum(-1) for dy, dx in _NEAR]
-    spill = np.zeros((3, 9, 2 * STEP + 3, 2 * STEP + 3), F32)  # what a changed dot, or its neighbour, does around it
-    for j, (dy, dx) in enumerate([(0, 0), *_NEAR]):
-        spill[:, j, 1 + dy : 2 + dy + 2 * STEP, 1 + dx : 2 + dx + 2 * STEP] = eyes
-    spill = np.moveaxis(spill.reshape(3, 9, -1), 1, 2).copy()
+    seen = np.stack([_squares(blur(off[..., i], v * 2**0.5)[STEP:-STEP, STEP:-STEP], 0) for i, v in enumerate(sigmas)])
+    pal = pal[:, axes]
+    out = len(pal)  # the number of what is outside the picture: a change there costs too much
+    k = _squares(k, out)
     m, n = k.shape[2] - 2, k.shape[3] - 2
-    spots = np.arange(m * n).reshape(m, n)
+
+    apart = ((pal[:, None] - pal[None]) ** 2).astype(F32)  # between two inks, by axis
+    centre = np.array([e[STEP] ** 2 for e in eyes])
+    alone = np.full((out, out + 1), 1e9, F32)  # [new ink, old ink]
+    alone[:, :out] = (apart * centre).sum(-1).T
+    gap = np.zeros((len(axes), out + 1, out + 1), F32)  # [axis, my ink, the neighbour's]
+    gap[:, :out, :out] = np.moveaxis(2 * (pal[None] - pal[:, None]), -1, 0)
+    trade = np.full((len(_NEAR), out + 1, out + 1), 1e9, F32)
+    for j, (dy, dx) in enumerate(_NEAR):
+        both = np.array([e[STEP + dy] * e[STEP + dx] for e in eyes])
+        trade[j, :out, :out] = 2 * (apart * (centre - both)).sum(-1)
+    gap, trade = gap.reshape(len(axes), -1), trade.reshape(len(_NEAR), -1)
+    inks = np.vstack([pal, np.zeros((1, len(axes)), F32)]).T  # [axis, ink]
+
     order = np.random.default_rng(3).permutation(STEP * STEP)
-
-    def take(a: np.ndarray, ink_of: np.ndarray) -> np.ndarray:
-        return a.reshape(len(a), -1)[ink_of, spots]
-
+    bands = [(top, min(BAND, m - top)) for top in range(0, m, BAND)]
     for _ in range(rounds):
         moved = 0
-        for y, x in ((v // STEP, v % STEP) for v in order):
-            here = _part(y, x, m, n)
-            a = k[here]
-            pull = _times(2 * pal, seen[(slice(None), *here)].reshape(3, -1)).reshape(-1, m, n)
-            now = take(pull, a)
-            gain = pull - now + alone[:, a]
-            best = gain.argmin(0)
-            low = take(gain, best)
-            which = np.full(a.shape, -1)
-            for j, (dy, dx) in enumerate(_NEAR):
-                there = _part(y + dy, x + dx, m, n)
-                b = k[there]
-                other = _times(2 * pal, seen[(slice(None), *there)].reshape(3, -1)).reshape(-1, m, n)
-                g = take(pull, b) - now + take(other, a) - take(other, b) + trade[j][a, b]
-                better = (g < low) & (a != b) & real[there]
-                low = np.where(better, g, low)
-                best = np.where(better, b, best)
-                which = np.where(better, j, which)
-            go = (low < -1e-5) & real[here]
-            if not go.any():
-                continue
-            moved += int(go.sum())
-            old = a.copy()
-            change = np.zeros((3, 9, m * n), F32)  # the dot itself, then its neighbours
-            change[:, 0] = np.moveaxis((pal[best] - pal[a]) * go[..., None], -1, 0).reshape(3, -1)
-            a[go] = best[go]
-            for j, (dy, dx) in enumerate(_NEAR):
-                mine = go & (which == j)
-                change[:, j + 1] = -change[:, 0] * mine.ravel()
-                k[_part(y + dy, x + dx, m, n)][mine] = old[mine]
-            touched = np.flatnonzero(go)
-            for c in range(3):
-                marks = np.zeros((spill.shape[1], m * n), F32)
-                marks[:, touched] = _times(spill[c], change[c][:, touched])
-                _press(seen[c], marks.reshape(-1, m, n), y, x)
+        for top, high in bands:
+            for y, x in ((int(v) // STEP, int(v) % STEP) for v in order):
+                here = _part(y, x, top, high, n)
+                a, mine = k[here], seen[(slice(None), *here)]
+                old = a.astype(np.intp)
+                pull = (2 * pal @ mine.reshape(len(axes), -1)).reshape(out, high, n)
+                now = (inks.take(old, 1) * mine).sum(0) * 2
+                pull += alone.take(old, 1)
+                best = pull.argmin(0)
+                low = pull.min(0) - now
+                which = np.full(a.shape, -1, np.int8)
+                row = old * (out + 1)
+                for j, (dy, dx) in enumerate(_NEAR):
+                    there = _part(y + dy, x + dx, top, high, n)
+                    b = k[there]
+                    pair = row + b
+                    g = trade[j].take(pair)
+                    for i in range(len(axes)):
+                        g += gap[i].take(pair) * (mine[i] - seen[(i, *there)])
+                    better = g < low
+                    np.copyto(low, g, where=better)
+                    np.copyto(best, b, where=better)
+                    np.copyto(which, j, where=better)
+                go = low < -1e-5
+                count = int(np.count_nonzero(go))
+                if not count:
+                    continue
+                moved += count
+                change = np.zeros((len(axes), 3, 3, high, n), F32)  # [axis, across, down]: the dot and its neighbours
+                change[:, 1, 1] = (inks.take(best, 1) - inks.take(old, 1)) * go
+                np.copyto(a, best, where=go, casting="unsafe")
+                for j, (dy, dx) in enumerate(_NEAR):
+                    swapped = go & (which == j)
+                    change[:, 1 + dx, 1 + dy] = -change[:, 1, 1] * swapped
+                    np.copyto(k[_part(y + dy, x + dx, top, high, n)], old, where=swapped, casting="unsafe")
+                for i, eye in enumerate(eyes):
+                    _press(seen[i], change[i], eye, y, x, top)
         if moved < h * w * 0.004:
             break
     return np.moveaxis(k[:, :, 1:-1, 1:-1], (0, 1), (1, 3)).reshape(m * STEP, n * STEP)[:h, :w]
@@ -382,22 +393,37 @@ def _squares(a: np.ndarray, fill) -> np.ndarray:
     return np.ascontiguousarray(np.moveaxis(a.reshape(m + 2, STEP, n + 2, STEP), (1, 3), (0, 1)))
 
 
-def _part(y: int, x: int, m: int, n: int) -> tuple:
-    """Where the dots (y, x) of all squares are; y and x may point into the next square."""
-    down, across = 1 + y // STEP, 1 + x // STEP
-    return y % STEP, x % STEP, slice(down, down + m), slice(across, across + n)
+def _part(y: int, x: int, top: int, high: int, n: int) -> tuple:
+    """Where the dots (y, x) of a band of squares are; y and x may point into the next square."""
+    down, across = 1 + top + y // STEP, 1 + x // STEP
+    return y % STEP, x % STEP, slice(down, down + high), slice(across, across + n)
 
 
-def _press(seen: np.ndarray, change: np.ndarray, y: int, x: int) -> None:
-    """Adds what changed dots at (y, x) of all squares do to the 15 x 15 dots around each of them."""
-    m, n = change.shape[1:]
-    height, width = seen.shape[2:]
-    around = range(-STEP - 1, STEP + 2)
-    for part, (dy, dx) in zip(change, ((dy, dx) for dy in around for dx in around), strict=True):
-        u, v = y + dy, x + dx
-        r, c = 1 + u // STEP, 1 + v // STEP  # -1 at the outer edge
-        r0, r1, c0, c1 = max(0, -r), min(m, height - r), max(0, -c), min(n, width - c)
-        seen[u % STEP, v % STEP, r + r0 : r + r1, c + c0 : c + c1] += part[r0:r1, c0:c1]
+def _spill(eye: np.ndarray, at: int) -> list[tuple[int, np.ndarray]]:
+    """What changes at `at` and on both sides of it do along one axis: [to place in square, from], by square."""
+    far = STEP + 1
+    out = []
+    for square in range((at - far) // STEP, (at + far) // STEP + 1):
+        d = square * STEP + np.arange(STEP)[:, None] - at - np.arange(-1, 2)
+        out.append((square, np.where(abs(d) <= STEP, eye[np.clip(d, -STEP, STEP) + STEP], 0).astype(F32)))
+    return out
+
+
+def _press(seen: np.ndarray, change: np.ndarray, eye: np.ndarray, y: int, x: int, top: int) -> None:
+    """Adds what changed dots at (y, x) of a band of squares, and their neighbours, do to the dots around them: first
+    across, then down."""
+    high, n = change.shape[2:]
+    rows, columns = seen.shape[2:]
+    wide = np.zeros((STEP, 3, high, columns), F32)
+    for square, m in _spill(eye, x):
+        part = (m @ change.reshape(3, -1)).reshape(STEP, 3, high, n)
+        a, b = max(0, 1 + square), min(columns, 1 + square + n)
+        wide[..., a:b] += part[..., a - 1 - square : b - 1 - square]
+    wide = np.moveaxis(wide, 1, 0).reshape(3, -1)
+    for square, m in _spill(eye, y):
+        part = (m @ wide).reshape(STEP, STEP, high, columns)
+        a, b = max(0, 1 + top + square), min(rows, 1 + top + square + high)
+        seen[:, :, a:b] += part[:, :, a - 1 - top - square : b - 1 - top - square]
 
 
 def _skin(x: np.ndarray) -> np.ndarray:

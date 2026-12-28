@@ -37,6 +37,8 @@ FEATURES = (
 _STILLS = "E-ink shows still pictures only."
 _CHANGES_RARELY = "E-ink changes too slowly for this."
 _FOR_INK = "It is printed for e-ink frames, which change once a day."
+NOT_CONNECTED = "Connect the Bloomin8 frame first. Then it can have this."
+_WEB_PAGE = "This one shows ChairFrame's web page, which has none. A Bloomin8 frame has to be connected first."
 _CANNOT: dict[DeviceType, dict[str, str]] = {
     DeviceType.EO1: {
         "clock": "The EO1's player cannot draw over the art.",
@@ -61,6 +63,12 @@ _CANNOT: dict[DeviceType, dict[str, str]] = {
 def unsupported(kind: DeviceType, feature: str) -> str | None:
     """Why no device of this type can do it; None when some can."""
     return _CANNOT[kind].get(feature)
+
+
+def why_no_page(screen: str) -> str:
+    """Why an e-ink device that is no connected Bloomin8, and fetches no pictures, gets no morning page. `screen`: what
+    it said about itself, if it ever asked for something."""
+    return _WEB_PAGE if screen else NOT_CONNECTED
 
 
 def why_not(kind: DeviceType, orientation: Orientation, feature: str) -> str | None:

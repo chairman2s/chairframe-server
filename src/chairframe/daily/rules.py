@@ -19,6 +19,7 @@ _LIMITS = {
     "BYMONTH": (1, 12), "BYMONTHDAY": (-31, 31), "BYYEARDAY": (-366, 366), "BYWEEKNO": (-53, 53),
     "BYHOUR": (0, 23), "BYMINUTE": (0, 59), "BYSECOND": (0, 60), "BYSETPOS": (-366, 366),
 }  # fmt: skip
+MOST_TIMES = 1500  # in one day; more than one every minute is no calendar
 
 
 class BadRule(ValueError):
@@ -38,14 +39,19 @@ class Work:
 
     def begin(self) -> None:
         """The next event."""
-        self._left = self._one
-        self.spend()
+        self._left, self._next = self._one, 0
+        self.tick()
 
     def spend(self, n: int = 1) -> None:
+        """Before the work is done and its memory taken, not after."""
         self._left -= n
-        self._next -= n
         if self._left < 0:
             raise BadRule("too many times")
+        self.tick(n)
+
+    def tick(self, n: int = 1) -> None:
+        """Only looks at the time."""
+        self._next -= n
         if self._next <= 0:
             self._next = 2000
             if time.monotonic() > self._until:
@@ -119,6 +125,8 @@ def parse(text: str) -> Rule:
         raise BadRule(text) from e
     if r.interval < 1 or (r.count is not None and r.count < 1):
         raise BadRule(text)
+    if max(1, len(r.byhour)) * max(1, len(r.byminute)) * max(1, len(r.bysecond)) > MOST_TIMES:
+        raise BadRule("too many times")
     if r.freq in ("HOURLY", "MINUTELY") and (r.bysetpos or r.byweekno):
         raise BadRule(text)
     if r.freq in ("WEEKLY", "DAILY", "HOURLY", "MINUTELY") and r.byday:  # "the second Monday" says nothing here
@@ -278,6 +286,7 @@ def expand(r: Rule, start: datetime, lo: datetime, hi: datetime, until: datetime
         if got is None or got[0] > last.date():
             break
         k += 1
+        work.spend(len(got[1]) * len(times))
         found = [datetime(d.year, d.month, d.day, *t) for d in got[1] for t in times]
         if r.bysetpos:
             size = len(found)
@@ -312,7 +321,9 @@ def _short_steps(r: Rule, start: datetime, lo: datetime, last: datetime, work: W
             continue
         if not hourly and r.byminute and t0.minute not in r.byminute:
             continue
-        for m in (r.byminute or (start.minute,)) if hourly else (t0.minute,):
+        minutes = (r.byminute or (start.minute,)) if hourly else (t0.minute,)
+        work.spend(len(minutes) * len(seconds))
+        for m in minutes:
             for s in seconds:
                 t = t0.replace(minute=m, second=s)
                 if t <= start or t > last or (r.count is not None and done >= r.count):

@@ -10,9 +10,9 @@ Lines that cannot be read are skipped, but never silently when they matter: an e
 from __future__ import annotations
 
 import html
+import io
 import re
-from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
 from typing import Literal
@@ -22,7 +22,18 @@ from . import rules, zones
 ONE_DAY = timedelta(days=1)
 FARTHEST = timedelta(hours=14)  # how far from ours the clock can be anywhere
 MOST_LETTERS = 500  # of a title or a place
-_NAME = re.compile(r"([A-Za-z0-9-]+)[ \t]*(?=[;:])")
+
+# A small packed file can unfold into anything, so all that is kept has a limit; past one, a file is TooMuch. A busy
+# family's calendar of ten years is about 2 MB and 5,000 events.
+MOST_BYTES = 10 * 1024 * 1024
+MOST_LINE = 64 * 1024
+MOST_EVENTS = 50_000
+MOST_PARTS = 50_000  # calendars, zones and parts of zones
+MOST_LINES = 300_000  # that are kept
+MOST_FOUND = 25_000  # on the days that are asked for
+MOST_ZONES, MOST_IN_ZONE = 50, 500  # zones that calendars describe themselves; lines and dates in one
+MOST_ZONE_NAME = 200
+_NAME = re.compile(rb"([A-Za-z0-9-]+)[ \t]*(?=[;:])")
 _PARAM = re.compile(r';\s*([A-Za-z0-9-]+)\s*=\s*("[^"]*"|[^;:"]*)')
 _TZID = re.compile(r';\s*TZID\s*=\s*("[^"]*"|[^;]*)', re.I)
 _WHEN = re.compile(
@@ -36,11 +47,12 @@ _MAIL = re.compile(r"[\w.+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63})+")
 _BROKEN_UTF8 = re.compile("[ÃÂâ][\u0080-\u00bf\u2018-\u203a\u20ac\u0152-\u0192\u02c6\u02dc]")
 
 _ONE = {  # kept once per event
-    "UID", "SUMMARY", "LOCATION", "DTSTART", "DTEND", "DURATION", "RECURRENCE-ID", "STATUS", "CLASS", "SEQUENCE",
-    "DTSTAMP", "LAST-MODIFIED", "X-MICROSOFT-CDO-ALLDAYEVENT",
+    b"UID", b"SUMMARY", b"LOCATION", b"DTSTART", b"DTEND", b"DURATION", b"RECURRENCE-ID", b"STATUS", b"CLASS",
+    b"SEQUENCE", b"DTSTAMP", b"LAST-MODIFIED", b"X-MICROSOFT-CDO-ALLDAYEVENT",
 }  # fmt: skip
-_MANY = {"RRULE", "EXRULE", "RDATE", "EXDATE", "ATTENDEE"}
-_ZONE = {"DTSTART", "TZOFFSETFROM", "TZOFFSETTO", "RRULE", "RDATE"}
+_MANY = {b"RRULE", b"EXRULE", b"RDATE", b"EXDATE", b"ATTENDEE"}
+_DATED = {b"DTSTART", b"DTEND", b"DURATION", b"RECURRENCE-ID", b"RRULE", b"EXRULE", b"RDATE", b"EXDATE"}
+_ZONE = {b"DTSTART", b"TZOFFSETFROM", b"TZOFFSETTO", b"RRULE", b"RDATE"}
 
 
 class NotACalendar(ValueError):
@@ -91,43 +103,76 @@ def _instant(at: datetime, in_zones: tuple[tzinfo, ...]) -> datetime | None:
     return found.pop() if len(found) == 1 else None
 
 
+_Part = dict[bytes, list[bytes]]
+
+
 @dataclass(slots=True)
 class _Cal:
     """What a VCALENDAR says about itself."""
 
+    encoding: str
+    made: dict[tuple[object, ...], zones.Described | None]  # shared by all calendars in a file: many say the same
     zone: str = ""
     name: str = ""
-    described: dict[str, list[dict[str, list[str]]]] = field(default_factory=dict)
-    made: dict[str, zones.Described | None] = field(default_factory=dict)
+    described: dict[str, list[_Part]] = field(default_factory=dict)
     known: dict[str, tuple[tzinfo, ...]] = field(default_factory=dict)
+
+    def text(self, line: bytes) -> str:
+        for encoding in ("utf-8", self.encoding, "cp1252"):
+            try:
+                return line.decode(encoding)
+            except (UnicodeError, LookupError):
+                continue
+        return line.decode("latin-1")
 
     def find(self, tzid: str) -> tuple[tzinfo, ...]:
         if tzid not in self.known:
-            names = zones.named(tzid)
+            names = zones.named(tzid) if len(tzid) <= MOST_ZONE_NAME else ()
             if len(names) != 1 and (own := self._own(tzid)):
                 names = (own,)
             self.known[tzid] = names
         return self.known[tzid]
 
     def _own(self, tzid: str) -> zones.Described | None:
-        parts = []
-        for p in self.described.get(tzid, ()):
+        parts = self.described.get(tzid)
+        if not parts:
+            return None
+        key = tuple(tuple((k, *v) for k, v in p.items()) for p in parts)
+        if key not in self.made:
+            if len(self.made) >= MOST_ZONES:
+                return None
+            self.made[key] = self._make(tzid, parts)
+        return self.made[key]
+
+    def _make(self, tzid: str, described: list[_Part]) -> zones.Described | None:
+        """The zone; None when any of it is not understood, since a zone half read gives wrong times."""
+        parts, dates = [], 0
+        if sum(len(v) for p in described for v in p.values()) > 5 * MOST_IN_ZONE:
+            return None
+        for lines in described:
             try:
+                p = {k.decode(): [self.text(x) for x in v] for k, v in lines.items()}
                 start = _WHEN.match(p["DTSTART"][0].rpartition(":")[2])
                 part = zones.Part(_wall(start), _offset(p["TZOFFSETFROM"][0]), _offset(p["TZOFFSETTO"][0]))
                 for text in p.get("RRULE", ()):
                     r = rules.parse(text.partition(":")[2])
+                    if r.freq != "YEARLY":
+                        return None
                     until = _WHEN.match(r.until or "")
                     end = _wall(until) if until else None
                     if end and until and (until[7] or "").upper() == "Z":
                         end += part.before
                     part.rules.append((r, end))
                 for text in p.get("RDATE", ()):
-                    part.dates += [_wall(m) for v in text.rpartition(":")[2].split(",") if (m := _WHEN.match(v))]
-            except (KeyError, ValueError, TypeError):
-                return None  # a zone half read gives wrong times
+                    values = text.rpartition(":")[2].split(",")
+                    dates += len(values)
+                    if dates > MOST_IN_ZONE:
+                        return None
+                    part.dates += [_wall(m) for v in values if (m := _WHEN.match(v))]
+            except (KeyError, ValueError, TypeError, OverflowError):
+                return None
             parts.append(part)
-        return zones.Described(tzid, parts) if parts else None
+        return zones.Described(tzid, parts)
 
 
 def _wall(m: re.Match[str] | None) -> datetime:
@@ -181,9 +226,10 @@ class _Item:
     """One VEVENT."""
 
     cal: _Cal
-    raw: dict[str, str]
-    many: dict[str, list[str]]
+    raw: dict[bytes, bytes]  # as they came: letters take less room so than as text
+    many: dict[bytes, list[bytes]]
     number: int
+    lost: bool = False  # a line with dates was too long to keep
     uid: str = ""
     seq: int = 0
     stamp: str = ""
@@ -193,13 +239,22 @@ class _Item:
     rid: _When | None = None
     onward: bool = False  # RECURRENCE-ID;RANGE=THISANDFUTURE
 
+    def line(self, name: bytes) -> str:
+        return self.cal.text(self.raw.get(name, b""))
+
+    def value(self, name: bytes) -> str:
+        return _value(self.line(name)) if name in self.raw else ""
+
+    def lines(self, name: bytes) -> Iterator[str]:
+        return map(self.cal.text, self.many.get(name, ()))
+
     @property
     def title(self) -> str:
-        return text_of(_value(self.raw.get("SUMMARY", "")))
+        return text_of(self.value(b"SUMMARY"))
 
     @property
     def cancelled(self) -> bool:
-        return _value(self.raw.get("STATUS", "")).strip().upper() in ("CANCELLED", "CANCELED")
+        return self.value(b"STATUS").strip().upper() in ("CANCELLED", "CANCELED")
 
 
 def _value(line: str) -> str:
@@ -235,112 +290,140 @@ class Feed:
         return look.all()
 
 
-def read(data: bytes, charset: str = "") -> Feed:
-    """The calendar in these bytes, or NotACalendar."""
-    lines = _lines(data, charset)
+def read(data: bytes, charset: str = "", work: rules.Work | None = None) -> Feed:
+    """The calendar in these bytes, or NotACalendar; TooMuch when it is too big, or takes longer than `work` has."""
+    if len(data) > MOST_BYTES:
+        raise rules.TooMuch
+    work = work or rules.Work()
+    plain = not charset or charset.lower().replace("-", "") in ("utf8", "usascii", "ascii")
+    encoding, made = "cp1252" if plain else charset, {}
     items: list[_Item] = []
-    cals: list[_Cal] = []
-    cal = _Cal()
-    raw: dict[str, str] | None = None
-    many: dict[str, list[str]] = {}
-    inside = ""  # a part within an event (VALARM), skipped
-    zone: list[dict[str, list[str]]] | None = None
-    part: dict[str, list[str]] | None = None
+    name_said = zone_said = ""
+    cal = _Cal(encoding, made)
+    any_cal = False
+    raw: dict[bytes, bytes] | None = None
+    many: dict[bytes, list[bytes]] = {}
+    lost = False
+    inside = b""  # a part within an event (VALARM), skipped
+    zone: list[_Part] | None = None
+    part: _Part | None = None
     zone_id, seen, whole = "", False, False
+    parts = kept = 0
 
     def finish() -> None:
-        nonlocal raw, many
+        nonlocal raw, many, lost
         if raw is not None:
-            items.append(_Item(cal, raw, many, len(items)))
-        raw, many = None, {}
+            if len(items) >= MOST_EVENTS:
+                raise rules.TooMuch
+            items.append(_Item(cal, raw, many, len(items), lost))
+        raw, many, lost = None, {}, False
 
-    for line in lines:
+    for line, cut in _lines(data, work):
         m = _NAME.match(line)
         if m is None:
             continue
-        name, rest = m[1].upper(), line[m.end() :]
-        if name in ("BEGIN", "END"):
-            what = rest.lstrip(";: ").strip().upper()
-            if what == "VEVENT":
+        name = m[1].upper()
+        if name in (b"BEGIN", b"END"):
+            what = cal.text(line[m.end() :]).lstrip(";: ").strip().upper().encode("ascii", "replace")
+            begin = name == b"BEGIN"
+            if what == b"VEVENT":
                 finish()
-                inside = ""
+                inside = b""
                 seen = True
-                if name == "BEGIN":
+                if begin:
                     raw = {}
-            elif what == "VCALENDAR":
+                continue
+            parts += begin
+            if parts > MOST_PARTS:
+                raise rules.TooMuch
+            if what == b"VCALENDAR":
                 finish()
-                inside, seen, whole = "", True, name == "END"
-                if name == "BEGIN":
-                    cal = _Cal()
-                    cals.append(cal)
+                inside, seen, whole = b"", True, not begin
+                if begin:
+                    name_said, zone_said = name_said or cal.name, zone_said or cal.zone
+                    cal, any_cal = _Cal(encoding, made), True
             elif raw is not None:
-                inside = what if name == "BEGIN" else ""
-            elif what == "VTIMEZONE":
-                if name == "BEGIN":
+                inside = what if begin else b""
+            elif what == b"VTIMEZONE":
+                if begin:
                     zone, zone_id, part = [], "", None
                 else:
                     if zone and zone_id:
                         cal.described[zone_id] = zone
                     zone = None
-            elif what in ("STANDARD", "DAYLIGHT") and zone is not None:
-                if name == "BEGIN":
+            elif what in (b"STANDARD", b"DAYLIGHT") and zone is not None:
+                part = None
+                if begin:
                     part = {}
                     zone.append(part)
-                else:
-                    part = None
         elif raw is not None:
             if inside:
                 continue
             if name in _ONE:
-                if name not in raw or not _value(raw[name]).strip():
-                    raw[name] = rest
+                old = raw.get(name)
+                if old is not None and _value(cal.text(old)).strip():
+                    continue
+                raw[name] = line[m.end() :]
             elif name in _MANY:
-                many.setdefault(name, []).append(rest)
+                many.setdefault(name, []).append(line[m.end() :])
+            else:
+                continue
+            kept += 1
+            lost = lost or (cut and name in _DATED)
         elif zone is not None:
             if part is not None and name in _ZONE:
-                part.setdefault(name, []).append(rest)
-            elif name == "TZID":
-                zone_id = _value(rest).strip().strip('"')
-        elif name == "X-WR-TIMEZONE":
-            cal.zone = _value(rest).strip()
-        elif name == "X-WR-CALNAME" and not cal.name:
-            cal.name = text_of(_value(rest))
-    if whole or not cals:
+                part.setdefault(name, []).append(line[m.end() :])
+                kept += 1
+            elif name == b"TZID":
+                zone_id = _value(cal.text(line[m.end() :])).strip().strip('"')
+        elif name == b"X-WR-TIMEZONE":
+            cal.zone = _value(cal.text(line[m.end() :])).strip()[:MOST_ZONE_NAME]
+        elif name == b"X-WR-CALNAME" and not cal.name:
+            cal.name = text_of(_value(cal.text(line[m.end() :])))
+        if kept > MOST_LINES:
+            raise rules.TooMuch
+    if whole or not any_cal:
         finish()  # otherwise the file stops in the middle of this event, and what is there can be wrong
     if not seen:
         raise NotACalendar
     for it in items:
+        work.tick()
         _ready(it)
-    feed = Feed(items, next((c.name for c in cals if c.name), ""), next((c.zone for c in cals if c.zone), ""), whole)
+    feed = Feed(items, name_said or cal.name, zone_said or cal.zone, whole)
     feed.owner = _owner(feed)
     marked = sum(_private(it) for it in items)
     feed.all_private = marked > 3 and marked == len(items)  # the program marks them all: it says nothing
     return feed
 
 
-def _lines(data: bytes, charset: str) -> Iterable[str]:
-    """The lines, unfolded before decoding: a fold can fall in the middle of a letter."""
+def _lines(data: bytes, work: rules.Work) -> Iterator[tuple[bytes, bool]]:
+    """The lines one by one, and whether the end of one is missing. Unfolded before decoding: a fold can fall in the
+    middle of a letter."""
     if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
         data = data.decode("utf-16", "replace").encode()
     elif data[:200].count(0) > 20:
         data = data.decode("utf-16-le" if data[1:2] == b"\0" else "utf-16-be", "replace").encode()
-    data = re.sub(rb"[\r\n]+", b"\n", data.removeprefix(b"\xef\xbb\xbf").lstrip())
-    data = data.replace(b"\n ", b"").replace(b"\n\t", b"").replace(b"\0", b"")
-    try:
-        return data.decode("utf-8").split("\n")
-    except UnicodeDecodeError:
-        pass
-    other = charset if charset and charset.lower().replace("-", "") not in ("utf8", "usascii", "ascii") else "cp1252"
-
-    def one(line: bytes) -> str:
-        for enc in ("utf-8", other, "cp1252"):
-            try:
-                return line.decode(enc)
-            except (UnicodeDecodeError, LookupError):
-                continue
-        return line.decode("latin-1")
-
-    return [one(x) for x in data.split(b"\n")]
+    data = data.removeprefix(b"\xef\xbb\xbf").lstrip()
+    if data.count(b"\r") != data.count(b"\r\n"):
+        data = data.replace(b"\r", b"\n")
+    zeros = b"\0" in data
+    line, cut = bytearray(), False
+    for n, piece in enumerate(io.BytesIO(data)):
+        if not n % 1000:
+            work.tick(1000)
+        piece = piece.rstrip(b"\r\n")
+        if not piece:
+            continue
+        if piece[0] in b" \t" and line:
+            room = MOST_LINE - len(line)
+            cut = cut or len(piece) - 1 > room
+            line += piece[1 : room + 1]
+            continue
+        if line:
+            yield bytes(line.replace(b"\0", b"") if zeros else line), cut
+        line, cut = bytearray(piece[:MOST_LINE]), len(piece) > MOST_LINE
+    if line:
+        yield bytes(line.replace(b"\0", b"") if zeros else line), cut
 
 
 def _when(line: str, cal: _Cal) -> _When:
@@ -387,43 +470,46 @@ _HERE = _Here()
 def _ready(it: _Item) -> None:
     """Reads the dates of an event; what cannot be read stays None."""
     raw = it.raw
-    it.uid = _value(raw.get("UID", "")).strip()
-    seq = _value(raw.get("SEQUENCE", "")).strip()
+    it.uid = it.value(b"UID").strip()
+    seq = it.value(b"SEQUENCE").strip()
     it.seq = int(seq) if seq.isdecimal() and len(seq) < 12 else 0
-    it.stamp = _value(raw.get("LAST-MODIFIED", "") or raw.get("DTSTAMP", "")).strip()
+    it.stamp = (it.value(b"LAST-MODIFIED") or it.value(b"DTSTAMP")).strip()
     try:
-        it.start = _when(raw["DTSTART"], it.cal)
-    except (KeyError, ValueError, OverflowError):
+        it.start = None if it.lost else _when(it.line(b"DTSTART"), it.cal)
+    except (ValueError, OverflowError):
         it.start = None
-    if "RECURRENCE-ID" in raw:
+    if b"RECURRENCE-ID" in raw:
+        line = it.line(b"RECURRENCE-ID")
         try:
-            it.rid = _when(raw["RECURRENCE-ID"], it.cal)
-            it.onward = "THISANDFUTURE" in raw["RECURRENCE-ID"].upper()
+            it.rid = _when(line, it.cal)
+            it.onward = "THISANDFUTURE" in line.upper()
         except (ValueError, OverflowError):
             it.rid = it.start
     if it.start is None:
         return
     try:
-        if "DTEND" in raw:
-            it.end = _when(raw["DTEND"], it.cal)
-        elif "DURATION" in raw:
-            it.length = _length(_value(raw["DURATION"]))
+        if b"DTEND" in raw:
+            it.end = _when(it.line(b"DTEND"), it.cal)
+        elif b"DURATION" in raw:
+            it.length = _length(it.value(b"DURATION"))
     except (ValueError, OverflowError):
         pass  # the start is certain, and that is what matters
-    whole = _value(raw.get("X-MICROSOFT-CDO-ALLDAYEVENT", "")).strip().upper() == "TRUE"
+    whole = it.value(b"X-MICROSOFT-CDO-ALLDAYEVENT").strip().upper() == "TRUE"
     if whole and not it.start.day and it.start.at.time() == datetime.min.time() and it.rid is None:
         it.start = _When(it.start.at, day=True)
         if it.end:
             it.end = _When(it.end.at, day=True)
+    for name in (b"UID", b"SEQUENCE", b"DTSTAMP", b"LAST-MODIFIED", b"DTSTART", b"DTEND", b"DURATION"):
+        raw.pop(name, None)
 
 
 def _private(it: _Item) -> bool:
-    return _value(it.raw.get("CLASS", "")).strip().upper() in ("PRIVATE", "CONFIDENTIAL")
+    return it.value(b"CLASS").strip().upper() in ("PRIVATE", "CONFIDENTIAL")
 
 
 def _people(it: _Item) -> Iterable[tuple[str, bool]]:
     """Who is invited, and whether they said no."""
-    for line in it.many.get("ATTENDEE", ()):
+    for line in it.lines(b"ATTENDEE"):
         if m := _MAIL.search(_value(line)[:400]):
             yield m[0].lower(), bool(re.search(r";\s*PARTSTAT\s*=\s*\"?DECLINED", line, re.I))
 
@@ -432,14 +518,13 @@ def _owner(feed: Feed) -> str:
     """Whose calendar this is: its name when that is an address, or the one who is invited to everything in it."""
     if m := _MAIL.fullmatch(feed.name.strip()):
         return m[0].lower()
-    seen: Counter[str] = Counter()
+    everywhere: set[str] = set()
     asked = 0
     for it in feed.items:
         if people := {who for who, _ in _people(it)}:
             asked += 1
-            seen.update(people)
-    everywhere = [who for who, n in seen.items() if n == asked]
-    return everywhere[0] if asked >= 3 and len(everywhere) == 1 else ""
+            everywhere = everywhere & people if asked > 1 else people
+    return min(everywhere) if asked >= 3 and len(everywhere) == 1 else ""
 
 
 class _Look:
@@ -454,6 +539,7 @@ class _Look:
         self.events: list[Event] = []
         self.doubts: dict[Doubt, None] = {}
         self.only_days = False
+        self._texts: tuple[tuple[int, int], str, str, bool] | None = None  # of the last event, for its next time
 
     def all(self) -> tuple[list[Event], list[Doubt]]:
         groups: dict[str, list[_Item]] = {}
@@ -468,7 +554,7 @@ class _Look:
             self.work.begin()
             try:
                 self._group(items)
-            except (OverflowError, ValueError, ArithmeticError):
+            except (ValueError, ArithmeticError):
                 self.doubt("broken", items[0])
         return self.events, list(self.doubts)
 
@@ -478,13 +564,15 @@ class _Look:
 
     def _perhaps(self, it: _Item) -> bool:
         """Whether an event without a readable start can be on these days: yes, unless its dates say otherwise."""
+        if it.lost:
+            return True
         days = []
-        for y, m, d in _ANY_DAY.findall(it.raw.get("DTSTART", "") or it.raw.get("DTEND", "")):
+        for y, m, d in _ANY_DAY.findall(it.line(b"DTSTART") or it.line(b"DTEND")):
             try:
                 days.append(date(int(y), int(m), int(d)))
             except ValueError:
                 continue
-        if not days or it.many.get("RRULE"):
+        if not days or it.many.get(b"RRULE"):
             return True
         return any(self.first - ONE_DAY <= d <= self.last + ONE_DAY for d in days)
 
@@ -495,19 +583,27 @@ class _Look:
         masters = self._latest_masters([it for it in items if it.rid is None])
         changed: dict[tuple[bool, datetime], _Item] = {}
         for it in single:
+            self.work.tick()
             assert it.rid
             key = (it.rid.day, self._key(it.rid))
             old = changed.get(key)
             if old is None or (it.seq, it.stamp) >= (old.seq, old.stamp):
                 changed[key] = it
-        gone = [m for m in masters if m.cancelled]
+        gone = max((m.seq for m in masters if m.cancelled), default=-1)
         for it in changed.values():
-            if it.start is None or it.cancelled or any(it.seq <= m.seq for m in gone):
+            self.work.tick()
+            if it.start is None or it.cancelled or it.seq <= gone:
                 continue
             self._one(it, it, it.start.at, parent=masters[0] if masters else None)
+        new = list(changed.values())
         for m in masters:
-            if not m.cancelled:
-                self._series(m, list(changed.values()))
+            if m.cancelled:
+                continue
+            self.work.begin()
+            try:
+                self._series(m, new)
+            except (ValueError, ArithmeticError):
+                self.doubt("broken", m)
 
     def _latest_masters(self, items: list[_Item]) -> list[_Item]:
         """The newest version. Programs that give every event the same UID get all of them."""
@@ -516,6 +612,7 @@ class _Look:
         newest = max(it.seq for it in items)
         out: dict[tuple[object, ...], _Item] = {}
         for it in items:
+            self.work.tick()
             if it.seq == newest:
                 key = (it.start and (it.start.at, it.start.zones), it.title)
                 if key not in out or it.stamp >= out[key].stamp:
@@ -557,43 +654,45 @@ class _Look:
             return
         own = self._zones(start)
         zone = own[0] if own else None
+        self.work.spend(len(changed))
         span = self._span(m)
         later = sorted((c for c in changed if c.onward and c.start and not c.cancelled), key=lambda c: self._key(c.rid))  # type: ignore[arg-type]
-        moves = [abs(self._move(c, zone)) for c in later]
+        moves = [self._move(c, zone) for c in later]
         if not start.day and zone is not None:
             lo = self.lo_utc.astimezone(zone).replace(tzinfo=None)
             hi = self.hi_utc.astimezone(zone).replace(tzinfo=None)
         else:
             lo, hi = self.lo, self.hi
-        room = max(moves, default=timedelta(0)) + ONE_DAY
+        room = max(map(abs, moves), default=timedelta(0)) + ONE_DAY
         lo, hi = lo - span - room, hi + room
-        lines = m.many
         times: dict[datetime, tuple[_When | None, tuple[int, timedelta] | None]] = {}
         if lo <= start.at <= hi:
             times[start.at] = (None, None)
-        texts = [_value(x) for x in lines.get("RRULE", ()) if _value(x).strip()]
+        texts = [v for x in m.lines(b"RRULE") if (v := _value(x)).strip()]
         try:
             for text in texts:
+                self.work.spend(20)
                 r = rules.parse(text)
                 for t in rules.expand(r, start.at, lo, hi, self._until(r, start, zone, m.cal), self.work):
                     times.setdefault(t, (None, None))
         except ValueError:
             if start.at <= hi:
                 self.doubt("repeat", m)
-        self._extra_dates(m, lines.get("RDATE", ()), zone, times, lo, hi)
+        self._extra_dates(m, zone, times, lo, hi)
         if texts or times.keys() - {start.at}:
-            self._without(m, lines, changed, zone, times, lo, hi)
+            self._without(m, changed, zone, times, lo, hi)
         else:
             for c in changed:  # an event that was moved, but whose series is gone
                 if c.rid and self._local(c.rid, zone) == start.at:
                     times.pop(start.at, None)
-        repeats = bool(texts or lines.get("RDATE"))
+        repeats = bool(texts or m.many.get(b"RDATE"))
+        since = [self._local(c.rid, zone) for c in later]  # type: ignore[arg-type]
         for t, (end, length) in sorted(times.items()):
-            self.work.spend(5)
+            self.work.spend(5 + len(later) // 10)
             it, at = m, t
-            for c in later:
-                if t >= self._local(c.rid, zone):  # type: ignore[arg-type]
-                    it, at = c, t + self._move(c, zone)
+            for c, a, move in zip(later, since, moves, strict=True):
+                if t >= a:
+                    it, at = c, t + move
             self._one(it, m if it is m else it, at, end=end, length=length, repeats=repeats, parent=m)
         self._leap(m, texts)
 
@@ -609,11 +708,12 @@ class _Look:
             return max(timedelta(0), m.end.at - m.start.at) + ONE_DAY
         return ONE_DAY
 
-    def _extra_dates(self, m, lines, zone, times, lo, hi) -> None:
-        for line in lines:
+    def _extra_dates(self, m, zone, times, lo, hi) -> None:
+        for line in m.lines(b"RDATE"):
             params, values = _dates(line)
             for v in values.split(","):
                 first, _, second = v.partition("/")
+                self.work.spend(3)
                 if not first.strip():
                     continue
                 try:
@@ -634,23 +734,24 @@ class _Look:
                 if lo <= at <= hi:
                     times[at] = (end, length)
 
-    def _without(self, m, lines, changed, zone, times, lo, hi) -> None:
+    def _without(self, m, changed, zone, times, lo, hi) -> None:
         """Takes out the times that are called off, and those that a changed event replaces."""
         away: list[_When] = [c.rid for c in changed]  # what comes instead is an event of its own
-        for c in changed:
-            if c.onward and c.cancelled:
-                for t in [t for t in times if t >= self._local(c.rid, zone)]:
-                    del times[t]
-        for line in lines.get("EXDATE", ()):
+        if ends := [self._local(c.rid, zone) for c in changed if c.onward and c.cancelled]:
+            for t in [t for t in times if t >= min(ends)]:
+                del times[t]
+        for line in m.lines(b"EXDATE"):
             params, values = _dates(line)
             for v in values.split(","):
+                self.work.spend(3)
                 if not v.strip():
                     continue
                 try:
                     away.append(_one_when(v, params, m.cal))
                 except ValueError:
                     self.doubt("repeat", m)
-        for line in lines.get("EXRULE", ()):
+        for line in m.lines(b"EXRULE"):
+            self.work.spend(20)
             try:
                 r = rules.parse(_value(line))
                 until = self._until(r, m.start, zone, m.cal)
@@ -658,20 +759,23 @@ class _Look:
                     times.pop(t, None)
             except ValueError:
                 self.doubt("repeat", m)
+        on_day: dict[date, list[datetime]] = {}
+        for t in times:
+            on_day.setdefault(t.date(), []).append(t)
         for w in away:
             at = self._local(w, zone)
             if times.pop(at, None) is not None:
                 continue
-            days = set()
+            day = None
             if m.start.day:
-                days = {w.at.date()}
+                day = w.at.date()
                 if not w.day:  # midnight here, written in UTC
                     here = self._local(w, self.home)
-                    days = {here.date()} if here.time() == datetime.min.time() else days
+                    day = here.date() if here.time() == datetime.min.time() else day
             elif w.day or w.at.time() == datetime.min.time():  # only the day is meant
-                days = {w.at.date()}
-            for t in [t for t in times if t.date() in days]:
-                del times[t]
+                day = w.at.date()
+            for t in on_day.pop(day, ()) if day else ():
+                times.pop(t, None)
 
     def _leap(self, m: _Item, texts: list[str]) -> None:
         """A yearly 29 February: on the 28th in other years, for birthdays."""
@@ -688,9 +792,16 @@ class _Look:
         for year in range(max(self.first.year, s.at.year), self.last.year + 1):
             d = date(year, 2, 28)
             if self.first <= d <= self.last and (d + ONE_DAY).month == 3:
-                self.events.append(Event(self._title(m, None), d, d + ONE_DAY, "", m.uid, repeats=True, leap=True))
+                self._found(Event(self._title(m, None), d, d + ONE_DAY, "", m.uid, repeats=True, leap=True))
 
     # ---- one time it happens ----
+
+    def _found(self, made: Event) -> None:
+        if self.only_days and isinstance(made.start, datetime) and (made.start.hour, made.start.minute) != (0, 0):
+            return
+        if len(self.events) >= MOST_FOUND:
+            raise rules.TooMuch
+        self.events.append(made)
 
     def _title(self, it: _Item, parent: _Item | None) -> str:
         return it.title or (parent.title if parent else "")
@@ -707,10 +818,12 @@ class _Look:
             end, length = shape.end, shape.length
             if end is not None:
                 end = replace(end, at=end.at + (at - s.at))
-        title = self._title(it, parent)
-        place = text_of(_value(it.raw.get("LOCATION", "")))
-        place = _LINK.sub("", place).strip(" ,;:-")
-        private = not self.feed.all_private and (_private(it) or (parent is not None and _private(parent)))
+        key = (it.number, parent.number if parent else -1)
+        if self._texts is None or self._texts[0] != key:
+            place = _LINK.sub("", text_of(it.value(b"LOCATION"))).strip(" ,;:-")
+            private = not self.feed.all_private and (_private(it) or (parent is not None and _private(parent)))
+            self._texts = (key, self._title(it, parent), place, private)
+        _, title, place, private = self._texts
         made = Event(title, at, None, place, it.uid, private, repeats)
         if s.day:
             first = at.date()
@@ -720,7 +833,7 @@ class _Look:
                 last = first + timedelta(days=length[0] if length else 1)
             made.start, made.end = first, max(last, first + ONE_DAY)
             if made.start <= self.last and made.end > self.first:
-                self.events.append(made)
+                self._found(made)
             return
         own = self._zones(s)
         begins = _instant(at, own)
@@ -743,4 +856,4 @@ class _Look:
             return
         made.start = begins.astimezone(self.home)
         made.end = ends.astimezone(self.home) if ends else None
-        self.events.append(made)
+        self._found(made)

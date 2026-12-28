@@ -458,6 +458,15 @@ class Player:
                 cur = self._now()
             return (cur[1], cur[0].remaining) if cur else None
 
+    def for_sleeper_at(self, at: float, early: float) -> Entry | None:
+        """What for_sleeper() will most likely answer then, so that it can be made before. Changes nothing."""
+        with self._lock:
+            cur = self._now()
+            if cur is None or cur[0].remaining - (at - self._clock()) >= early:
+                return cur[1] if cur else None
+            entry = self._entry(self.cycle.peek_next() or "")
+            return entry if entry is not None and entry.status is Status.READY else None
+
     def page_photos(self) -> list[PagePhoto]:
         """What a morning page can have as its picture: the pictures in switched-on albums, of either shape, since the
         page has room of its own for one. On a special day with an album: that album's."""

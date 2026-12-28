@@ -1553,6 +1553,7 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
     b.disabled = false;
     if (devEditing !== x) return;
     if (d) devEditing = d.devices.find((y) => y.id === x.id);
+    if (d && x.cannot.morning_page && !devEditing.cannot.morning_page) openDevice(devEditing); // it can have the page now
     showBloomin8(devEditing);
     if (d) poll();
   });

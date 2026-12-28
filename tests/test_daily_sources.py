@@ -4,8 +4,12 @@ for the page's own day, birthdays and special days, and what is there when a sou
 import gzip
 import json
 import logging
+import socket
 import stat
+import subprocess
+import sys
 import threading
+import time
 from datetime import UTC, date, datetime, timedelta
 from email.utils import format_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -14,7 +18,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from fakes import make_config
 
-from chairframe.daily import birthdays, fetch, ics, met, rules, zones
+from chairframe.daily import birthdays, fetch, ics, met, rules, sources, zones
 from chairframe.daily.model import Plan
 from chairframe.daily.sources import Calendar, Sources
 from chairframe.occasions import Occasions
@@ -273,6 +277,101 @@ def test_a_hostile_calendar_is_given_up():
     good = vevent("DTSTART:20260610T080000Z", uid="good", title="Norsk")
     events, doubts = look(cal(many[0], good))  # one such event does not take the others with it
     assert [e.title for e in events] == ["Norsk"] and doubts == [ics.Doubt("repeat", "Trening")]
+
+
+def test_what_would_be_kept_has_limits():
+    series = "RRULE:FREQ=YEARLY;BYDAY=MO,TU,WE,TH,FR,SA,SU;BYHOUR={};BYMINUTE={}{}"
+    hours, minutes = (",".join(map(str, range(n))) for n in (24, 60))
+    each_second = series.format(hours, minutes, f";BYSECOND={minutes}")
+    each_minute = series.format(hours, minutes, "")
+    good = vevent("DTSTART:20260610T080000Z", uid="good", title="Norsk")
+    dates = ",".join(["20260610T080000Z"] * 100_000)
+    for lines in ([each_second], [each_minute], [f"RDATE:{dates}"], [f"RRULE:FREQ=DAILY\nEXDATE:{dates}"]):
+        events, doubts = look(cal(vevent("DTSTART:20260101T000000Z", *lines), good))
+        assert [e.title for e in events] == ["Norsk"] and [d.title for d in doubts] == ["Trening"]
+    # one minute in every hour of a day is still a calendar
+    assert len(look(cal(vevent("DTSTART:20260601T000000", f"RRULE:FREQ=DAILY;BYHOUR={hours};BYMINUTE=0,30")))[0]) == 48
+
+
+def test_a_stray_letter_after_the_beginning_of_an_event():
+    for stray in ("\x1d", "\xa0", " "):
+        text = cal(vevent("DTSTART:20260610T080000Z")).replace(b"BEGIN:VEVENT", f"BEGIN:VEVENT{stray}".encode())
+        assert [e.title for e in look(text)[0]] == ["Trening"]
+
+
+def test_a_zone_described_with_far_too_much():
+    part = "BEGIN:STANDARD\nDTSTART:19700101T000000\nTZOFFSETFROM:+0100\nTZOFFSETTO:+0200\n{}\nEND:STANDARD"
+    for lines in ("RRULE:FREQ=DAILY", "RRULE:FREQ=YEARLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=1,2,3,4,5,6,7,8",
+                  "RDATE:" + ",".join(["19800101T000000"] * 5000)):  # fmt: skip
+        zone = f"BEGIN:VTIMEZONE\nTZID:Ours\n{part.format(lines)}\nEND:VTIMEZONE"
+        events, doubts = look(cal(vevent("DTSTART;TZID=Ours:20260610T100000"), head=zone))
+        assert events == [] and [d.title for d in doubts] == ["Trening"]
+
+
+# Files of up to 10 MB that take a few kB on the way, each read by a server of its own.
+HOSTILE = {
+    "short lines": "b'BEGIN:VCALENDAR\\n' + b'ab:\\n' * 2_600_000",
+    "line ends": "b'BEGIN:VCALENDAR\\n' + b'\\r' * 10_000_000",
+    "empty events": "b'BEGIN:VCALENDAR\\n' + b'BEGIN:VEVENT\\n' * 800_000",
+    "calendars": "b'BEGIN:VCALENDAR\\n' * 600_000",
+    "one folded line": "b'BEGIN:VCALENDAR\\nBEGIN:VEVENT\\nSUMMARY:x' + b'\\n a' * 3_400_000",
+    "too big": "b'BEGIN:VCALENDAR\\n' + b'ab:\\n' * 8_000_000",
+    "events": "b'BEGIN:VCALENDAR\\n' + b''.join(b'BEGIN:VEVENT\\nUID:%d\\nSUMMARY:%d \\xf0\\x9f\\x98\\x80\\n"
+    "DTSTART:20261228T100000Z\\nRRULE:FREQ=YEARLY\\nATTENDEE:%d@a.example\\nEND:VEVENT\\n' % (i, i, i)"
+    " for i in range(49_000))",
+    "dates": "b'BEGIN:VCALENDAR\\nBEGIN:VEVENT\\nDTSTART:20260101T000000Z\\nRRULE:FREQ=HOURLY\\n'"
+    " + b'EXDATE:20261229T100000Z\\n' * 290_000 + b'END:VEVENT\\nEND:VCALENDAR\\n'",
+}
+CHILD = """
+import sys, tempfile, time
+from datetime import date
+from chairframe.daily import fetch, sources
+body = eval(sys.argv[1])
+began = time.monotonic()
+s = sources.Sources(tempfile.mkdtemp(), get=lambda *a, **k: fetch.Answer(200, body, {}))
+s.edition(date(2026, 12, 28), calendars=[sources.Calendar("Emma", "https://calendar.example/a.ics")])
+print(time.monotonic() - began, next(x.split()[1] for x in open("/proc/self/status") if x.startswith("VmHWM")))
+"""
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+@pytest.mark.parametrize("name", HOSTILE)
+def test_a_hostile_file_takes_little_memory_and_time(name):
+    done = subprocess.run([sys.executable, "-c", CHILD, HOSTILE[name]], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr[-500:]
+    seconds, kilobytes = done.stdout.split()
+    assert int(kilobytes) < 150 * 1024 and float(seconds) < 15
+
+
+def test_the_time_limit_is_for_reading_too():
+    with pytest.raises(rules.TooMuch):
+        ics.read(
+            cal(*[vevent("DTSTART:20260610T080000Z", uid=str(i)) for i in range(5000)]), work=rules.Work(seconds=0)
+        )
+
+
+def test_a_calendar_that_grew_too_big_leaves_the_last_good_one(tmp_path):
+    net = Net(emma=cal(vevent("DTSTART:20260610T150000Z")))
+    edition(net, tmp_path)
+    for body in (
+        b"BEGIN:VCALENDAR\n" * 60_000,
+        cal(*[vevent("DTSTART:20260610T150000Z", uid=str(i)) for i in range(26_000)]),
+    ):
+        net.now += timedelta(minutes=10)
+        net.pages["emma"] = body
+        e = edition(net, tmp_path)
+        assert len(e.plans) == 1 and e.trouble == [
+            "Kalenderen «Emma» er for stor til å leses. Planene er fra i dag kl. 05.00."
+        ]
+
+
+def test_a_day_with_thousands_of_plans_is_quick(tmp_path):
+    lines = [vevent("DTSTART:20260610T150000Z", f"DURATION:PT{i + 1}S", uid=str(i)) for i in range(6000)]
+    names = ["Emma " + "abcdefghij"[i % 10] * (i // 10 + 1) for i in range(900)]
+    lines += [vevent("DTSTART;VALUE=DATE:20260610", uid=n, title=f"{n}s bursdag") for n in names]
+    began = time.monotonic()
+    e = edition(Net(emma=cal(*lines)), tmp_path)
+    assert len(e.plans) >= 6000 and len(e.birthdays) <= 500 and time.monotonic() - began < 8
 
 
 def test_a_big_calendar_is_quick():
@@ -647,7 +746,7 @@ def test_fetching_with_limits(web):
         return fetch.get(f"{scheme}://{host}{path}", seconds=5, most=most).body
 
     assert get("/a") == b"hello" and seen[0]["User-Agent"].startswith("ChairFrame-Server/")
-    assert get("/a", "webcal") == b"hello"  # https first, then http
+    assert get("/a", "webcal") == b"hello"  # no https here, and it is in the house
     assert get("/packed") == b"x" * 5000
     assert get("/to?/a") == b"hello"
     assert (
@@ -672,8 +771,137 @@ def test_other_addresses_are_refused(url):
 
 
 def test_addresses_as_people_paste_them():
-    assert fetch.clean(" webcal://example.com/a b.ics\n") == ["https://example.com/ab.ics", "http://example.com/ab.ics"]
-    assert fetch.clean("example.com/blå.ics#x") == ["https://example.com/bl%C3%A5.ics"]
+    assert fetch.clean(" webcal://example.com/a b.ics\n") == "webcal://example.com/ab.ics"
+    assert fetch.clean("example.com/blå.ics#x") == "https://example.com/bl%C3%A5.ics"
+    assert fetch.clean("https://Emma@example.com:pw@Blåbær.example:8443/a?b=c") == (
+        "https://Emma%40example.com:pw@xn--blbr-roah.example:8443/a?b=c"
+    )
+    assert fetch.clean("http://[fd00::1]:5232/a.ics") == "http://[fd00::1]:5232/a.ics"
+    for url in ("webcal://example.com/a%20b.ics", "https://a_b.example.com/?x=%C3%A5"):
+        assert fetch.clean(fetch.clean(url)) == url
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["https://cal[1].example.com/secret.ics", "https://[secret", "https://ex℀mple.com/secret", "https://secret..com/x",
+     "https://" + "secret" * 20 + ".com/x", "https://example.com:secret/", "https://example.com:99999/secret",
+     "https://exa\x01mple.com/secret", "https://example.com/secret\ud800", "https://%73ecret.com/", "https://-/secret"],
+)  # fmt: skip
+def test_odd_addresses_get_a_plain_refusal(url, tmp_path, caplog):
+    with pytest.raises(fetch.Failed) as e:
+        fetch.clean(url)
+    assert str(e.value) == "address" and e.value.__context__ is None and e.value.__cause__ is None
+    e = Sources(tmp_path, zone=OSLO).edition(DAY, calendars=[Calendar("Emma", url)])
+    assert e.trouble == ["Adressen til kalenderen «Emma» er ikke gyldig. Planene mangler."]
+    assert "secret" not in caplog.text
+
+
+def test_a_secret_never_goes_over_the_internet_in_clear_text(web, monkeypatch):
+    host, seen = web
+    monkeypatch.setattr(fetch, "_at_home", lambda ip: False)  # as if this server were out there, without https
+    with pytest.raises(fetch.Failed, match="silent"):
+        fetch.get(f"webcal://{host}/private-abc123", seconds=5, most=99)
+    assert seen == []
+    assert fetch.get(f"http://{host}/a", seconds=5, most=99).status == 200  # people wrote http themselves
+
+
+def test_what_is_in_the_house():
+    assert all(
+        map(fetch._at_home, ("192.168.1.5", "10.0.0.2", "172.20.0.1", "127.0.0.1", "fd00::1", "::ffff:10.0.0.1"))
+    )
+    assert not any(map(fetch._at_home, ("8.8.8.8", "172.32.0.1", "100.64.0.1", "::ffff:8.8.8.8", "2001:4860::1", "x")))
+
+
+def dripping(first, stop):
+    """A server that never finishes: `first`, and then a letter now and then."""
+    server = socket.create_server(("127.0.0.1", 0))
+    ended = []
+
+    def serve(c):
+        try:
+            c.sendall(first)
+            while not stop.wait(0.05):
+                c.sendall(b"a")
+        except OSError:
+            ended.append(time.monotonic())
+        finally:
+            c.close()
+
+    def accept():
+        while not stop.is_set():
+            try:
+                threading.Thread(target=serve, args=(server.accept()[0],), daemon=True).start()
+            except OSError:
+                return
+
+    threading.Thread(target=accept, daemon=True).start()
+    return server, ended
+
+
+@pytest.mark.parametrize(
+    ("scheme", "first"),
+    [("http", b"HTTP/1.1 200 OK\r\nX-A: "), ("http", b"HTTP/1.1 200 OK\r\n\r\nBEGIN:VCALENDAR"), ("http", b""),
+     ("https", b""), ("https", b"\x16\x03\x03\x40\x00")],
+)  # fmt: skip
+def test_a_connection_is_cut_when_its_time_is_up(scheme, first):
+    stop = threading.Event()
+    server, ended = dripping(first, stop)
+    began = time.monotonic()
+    try:
+        with pytest.raises(fetch.Failed, match="silent"):
+            fetch.get(f"{scheme}://127.0.0.1:{server.getsockname()[1]}/a", seconds=0.5, most=10_000)
+        assert time.monotonic() - began < 1.5
+        for _ in range(40):
+            if ended:
+                break
+            time.sleep(0.05)
+        assert ended or first[:1] == b"\x16" or scheme == "https"  # the other side sees that it is over
+    finally:
+        stop.set()
+        server.close()
+
+
+def test_an_address_that_hangs_gets_one_thread(tmp_path, monkeypatch):
+    monkeypatch.setattr(sources, "GATHER", 0.2)
+    go, started = threading.Event(), []
+
+    def hang(url, **how):
+        started.append(url)
+        go.wait(20)
+        raise fetch.Failed("silent")
+
+    s = Sources(tmp_path, zone=OSLO, get=hang)
+    try:
+        for _ in range(4):
+            assert "svarte ikke" in s.edition(DAY, calendars=[Calendar("Emma", URL)]).trouble[0]
+        assert len(started) == 1
+    finally:
+        go.set()
+    for _ in range(100):
+        if not s._running:
+            break
+        time.sleep(0.02)
+    s.edition(DAY, calendars=[Calendar("Emma", URL)])
+    assert len(started) == 2  # it is asked again when the old one is over
+
+
+def test_two_pages_at_once_share_one_fetch(tmp_path):
+    net = Net(emma=cal(vevent("DTSTART:20260610T150000Z")))
+
+    def slow(url, **how):
+        time.sleep(0.3)
+        return net(url, **how)
+
+    s = Sources(tmp_path, net.clock, zone=OSLO, get=slow)
+    pages = []
+    both = [
+        threading.Thread(target=lambda: pages.append(s.edition(DAY, calendars=[Calendar("Emma", URL)]))) for _ in "ab"
+    ]
+    for t in both:
+        t.start()
+    for t in both:
+        t.join()
+    assert [len(p.plans) for p in pages] == [1, 1] and len(net.asked) == 1
 
 
 def test_no_way_from_the_internet_into_the_house(monkeypatch):

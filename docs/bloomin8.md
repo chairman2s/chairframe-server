@@ -96,12 +96,13 @@ kinds of dots the maker names, Floyd–Steinberg and JJN):
 So it is the halved colour resolution (4:2:0) that spoils type, not the quality. The maker says nothing about 4:4:4, and it is not
 yet tried on a real frame, so the server finds out for each frame:
 
-- The first page is sent as 4:4:4, and the frame is told to come back in 10 minutes, this once. If it reported that the page is
+- The first page is sent as 4:4:4, and the frame is told to come back in 10 minutes. If it reported that the page is
   on the panel, it sleeps until the next one, and gets 4:4:4 from then on.
-- A frame that reports a failure, or that fetched the page and did not report before it asks again (the maker's sign of
-  a picture that cannot be read), gets the same page as 4:2:0, and only that from then on. The log says so, and the test sheet in the settings.
-- When 4:4:4 has worked, one failure is taken for the network. After it the frame comes back once more in 10 minutes, and two
-  failures in a row mean 4:2:0.
+- A failure is one that the frame reports, or that it fetched the page and did not report before it asks again (the maker's sign of
+  a picture that cannot be read). One is taken for the network, since a download can be cut off after the server has sent it all: the
+  frame gets the same page again, and comes back once more in 10 minutes.
+- After two failures in a row it gets the page as 4:2:0, and only that from then on. The log says so, and the test sheet in the
+  settings. It is the same when 4:4:4 has worked before.
 - **Show now** gets no report from the frame, so it sends 4:4:4 only when that is known to work.
 - Connecting the frame again starts over.
 

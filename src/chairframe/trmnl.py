@@ -26,8 +26,12 @@ import logging
 import re
 import secrets
 import struct
+import threading
 import zlib
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass
+from functools import partial
 from typing import Any, Literal
 
 import numpy as np
@@ -42,6 +46,8 @@ RECIPE = 1  # bump when a photo in ink is made in another way
 MIN_SLEEP, MAX_SLEEP = 60, 99_000  # the Kindle's program takes six digits for a mistake
 MAX_DRIFT = 0.15  # a clock that is further off than this did not run undisturbed
 NOTHING_WAKE = 3600.0  # nothing to show yet
+MIN_SIDE, MAX_PIXELS = 100, 4_000_000  # of a panel: more takes gigabytes to draw on, and no such screen is known
+AHEAD = 1800.0  # a photo is put into dots this long before the screen wakes for it
 OLD_FIRMWARE = (1, 5, 2)  # the first one that was seen to read PNG
 
 ID = r"^[a-z0-9][a-z0-9-]{0,39}$"
@@ -124,6 +130,11 @@ def inks_of(model: str, clients_own: bool) -> Inks:
     return Inks.SIX if any(c in model for c in _COLOUR) else Inks.BW
 
 
+def makes_sense(size: tuple[int, int]) -> bool:
+    """Whether there can be a panel of this size."""
+    return min(size) >= MIN_SIDE and size[0] * size[1] <= MAX_PIXELS
+
+
 def most_bytes(pull: Pull) -> int | None:
     """How big a file this screen takes: it has to be smaller than this. None: no limit is known (e-readers).
 
@@ -162,7 +173,7 @@ def percent(charged: str | None, volts: str | None) -> int | None:
 
 
 def is_old(firmware: str) -> bool:
-    m = re.match(r"(\d+)\.(\d+)\.(\d+)", firmware)
+    m = re.match(r"(\d{1,4})\.(\d{1,4})\.(\d{1,4})", firmware)
     return bool(m) and tuple(map(int, m.groups())) < OLD_FIRMWARE  # type: ignore[union-attr]
 
 
@@ -274,6 +285,38 @@ def bmp(im: Image.Image) -> bytes:
     buf = io.BytesIO()
     im.convert("L").point(lambda v: 255 * (v > 127)).convert("1", dither=Image.Dither.NONE).save(buf, "BMP")
     return buf.getvalue()
+
+
+class Jobs:
+    """Pictures made in the background, so that no screen waits longer than it can: a photo in dots takes seconds,
+    and on a small computer far more. Each one once at a time, however many ask for it."""
+
+    def __init__(self, wait: float) -> None:
+        self.wait = wait  # how long a screen may wait for its picture
+        self._lock = threading.RLock()  # a job that is done at once calls _done() from start()
+        self._running: dict[str, Future[None]] = {}  # picture id -> its job
+        self.failed: dict[str, None] = {}  # the latest that could not be made
+        self._pool = ThreadPoolExecutor(1, thread_name_prefix="ink")  # a large one takes 300 MB while it is made
+
+    def start(self, id_: str, make: Callable[[], None]) -> Future[None]:
+        with self._lock:
+            job = self._running.get(id_)
+            if job is None:
+                job = self._running[id_] = self._pool.submit(make)
+                job.add_done_callback(partial(self._done, id_))
+            return job
+
+    def _done(self, id_: str, job: Future[None]) -> None:
+        with self._lock:
+            self._running.pop(id_, None)
+            self.failed.pop(id_, None)
+            if job.cancelled() or job.exception():
+                self.failed[id_] = None
+                while len(self.failed) > 100:
+                    del self.failed[next(iter(self.failed))]
+
+    def stop(self) -> None:
+        self._pool.shutdown(wait=False, cancel_futures=True)
 
 
 # ---- its log ----

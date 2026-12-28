@@ -15,7 +15,8 @@ import re
 import threading
 import time
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from concurrent.futures import Future, wait
+from contextlib import asynccontextmanager, suppress
 from datetime import date, datetime
 from functools import partial
 from importlib.resources import files
@@ -30,7 +31,7 @@ from pydantic import AwareDatetime, BaseModel, Field, model_validator
 from starlette.background import BackgroundTask
 
 from . import __version__, bloomin8, frame_agent, notify, overlay, qrcard, skycard, trmnl, uploads, weathercard
-from .catalog import Catalog, NotAPhoto, Status
+from .catalog import Catalog, Entry, NotAPhoto, Status
 from .config import Config
 from .daily import editions as morning
 from .daily import sheet
@@ -310,6 +311,7 @@ def create_app(
 
     now_is = clock or time.time
     editions = morning.Editions(config, devices, occasions, clock=now_is)
+    ink_jobs, closing = trmnl.Jobs(morning.WAIT), threading.Event()
 
     def chosen(device: str | None = None, orientation: Orientation = Orientation.PORTRAIT) -> Device:
         """The device a request is about: `device`, or (Home Assistant, older pages) one of the two by shape."""
@@ -332,7 +334,7 @@ def create_app(
             raise HTTPException(401, "wrong or missing key", headers={"WWW-Authenticate": "Bearer"})
 
     def status_of(d: Device) -> Response:
-        page = editions.view(d) if d.player.has("morning_page") else None
+        page = editions.view(d) if d.has("morning_page") else None
         return _json(d.player.status() | {"device": devices.view(d), "morning": page})
 
     @asynccontextmanager
@@ -347,10 +349,13 @@ def create_app(
             catalog.start()
             occasions.start()
             editions.start()
+            threading.Thread(target=keep_ahead, name="photos-in-ink", daemon=True).start()
         log.info("serving %s on port %d", config.photos_dir, config.port)
         try:
             yield
         finally:
+            closing.set()
+            ink_jobs.stop()
             editions.stop()
             occasions.stop()
             catalog.stop()  # joins the threads (if any) and saves the catalog
@@ -358,7 +363,7 @@ def create_app(
 
     app = FastAPI(title="ChairFrame-Server", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.catalog, app.state.player, app.state.devices = catalog, player, devices
-    app.state.editions = editions
+    app.state.editions, app.state.ink_jobs = editions, ink_jobs
     static = files("chairframe") / "static"
     play_page = (static / "play.html").read_bytes()
     play_version = hashlib.sha256(play_page).hexdigest()[:12]  # when it changes, open pages load the new one
@@ -492,7 +497,7 @@ def create_app(
         if (level := bloomin8.battery(battery)) is not None:
             link.battery = level
         link.came_back()
-        page = editions.offer(d, morning.WAIT_BLOOMIN8) if d.player.has("morning_page") else None
+        page = editions.offer(d, morning.WAIT_BLOOMIN8) if d.has("morning_page") else None
         if page and page.issue:
             on_it = link.shown.split("-", 1)[0] == page.issue.id  # either kind of file
             found = link.shown if on_it else page_jpeg(d, page.issue, link.full != "no"), 0.0
@@ -609,7 +614,7 @@ def create_app(
         """Show now: sends the frame what its show is at, as soon as it is awake. A morning page is made again, with
         what people changed since. A screen that nobody can call gets that when it asks next."""
         d = chosen(id_)
-        page = editions.again(d) if d.player.has("morning_page") and (d.pull or reachable(d)) else None
+        page = editions.again(d) if d.has("morning_page") and (d.pull or reachable(d)) else None
         if d.pull:
             if page is None:
                 raise HTTPException(409, "it shows the next picture by itself: wake it with its button")
@@ -655,26 +660,50 @@ def create_app(
         """What such a screen shows now: the picture's id (None: keep what is there), when to wake, and the day when it
         is a morning page."""
         assert d.pull is not None
-        now, page = now_is(), None
-        if d.player.has("morning_page"):
+        now, page, until = now_is(), None, time.monotonic() + ink_jobs.wait
+        if d.has("morning_page"):
             page = editions.offer(d)
         if d.pull.sheet:
-            d.pull.sheet = False
-            return own_picture(d, "sheet"), page.wake_at if page else now + bloomin8.DISPLAY_SECONDS, None
+            try:
+                id_ = the_sheet(d)
+                done = made(id_, partial(draw_sheet, d, id_), until)
+            except Exception:
+                log.exception("no test sheet for %s", d.name)
+                d.pull.sheet = False
+            else:
+                if not done:
+                    return None, now_is() + morning.SOON, None
+                d.pull.sheet = False
+                sheets.pop(d.id, None)
+                return id_, page.wake_at if page else now + bloomin8.DISPLAY_SECONDS, None
         if page and page.issue:
             return page.issue.id, page.wake_at, page.issue.day
         if page and (page.state == "late" or editions.find(d.pull.offered)):
             return None, page.wake_at, None
-        found = ink_photo(d)
+        found = ink_photo(d, until)
         if found:
+            if found[0] is None:
+                log.info("%s: its photo is not ready yet", d.name)
+                return None, now_is() + morning.SOON, None
             left = max(bloomin8.MIN_WAKE, found[1] + bloomin8.AFTER_CHANGE)
             return found[0], page.wake_at if page else now + left, None
-        return own_picture(d, "notice"), page.wake_at if page else now + trmnl.NOTHING_WAKE, None
+        return notice(d), page.wake_at if page else now + trmnl.NOTHING_WAKE, None
 
-    def ink_photo(d: Device) -> tuple[str, float] | None:
-        """The picture the show is at, in the panel's inks, and how many seconds it stays."""
-        from .daily.art import photo
+    def made(id_: str, make: Callable[[], None], until: float) -> bool:
+        """Whether this picture is there, or is before `until`, by time.monotonic(). Raises what went wrong. When
+        there is no time left it is still made, for the next time."""
+        if page_file(id_):
+            return True
+        job = ink_jobs.start(id_, make)
+        wait([job], max(0.0, until - time.monotonic()))
+        if not job.done():
+            return False
+        job.result()
+        return True
 
+    def ink_photo(d: Device, until: float) -> tuple[str | None, float] | None:
+        """The picture the show is at, in the panel's inks (None: it is still being made), and how many seconds it
+        stays."""
         panel = morning.panel_of(d)
         assert panel is not None
         for _ in range(5):  # past files that cannot be made into a picture
@@ -684,35 +713,79 @@ def create_app(
             entry, left = found
             assert entry.rendition is not None
             id_ = trmnl.picture_id(entry.key, trmnl.RECIPE, panel)
-            if page_file(id_):
-                return id_, left
-            for src in (catalog.original(entry), config.cache_dir / entry.rendition.file):
-                if src is None:
-                    continue
-                try:
-                    keep_page(id_, photo(src, (panel.width, panel.height), panel.inks, panel.ppi))
-                except Exception as e:  # a one-frame video, gone, damaged
-                    log.info("no picture in ink from %s: %r", src, e)
-                else:
-                    return id_, left
-            d.player.next()
+            try:
+                return id_ if made(id_, partial(draw_photo, id_, entry, panel), until) else None, left
+            except Exception as e:
+                log.info("%s: on to the next photo: %r", d.name, e)
+                d.player.next()
         return None
 
-    def own_picture(d: Device, what: Literal["sheet", "notice"]) -> str:
-        """A picture the server draws about itself."""
+    def draw_photo(id_: str, entry: Entry, panel: Panel) -> None:
+        from .daily.art import photo
+
+        assert entry.rendition is not None
+        if page_file(id_):  # made since it was asked for
+            return None
+        for src in (catalog.original(entry), config.cache_dir / entry.rendition.file):
+            if src is None:
+                continue
+            try:
+                im = photo(src, (panel.width, panel.height), panel.inks, panel.ppi)
+            except Exception as e:  # a one-frame video, gone, damaged
+                log.info("no picture in ink from %s: %r", src, e)
+            else:
+                return keep_page(id_, im)
+        raise ValueError("no picture in ink")
+
+    def photos_ahead() -> list[Future[None]]:
+        """Starts the photos that screens will soon wake for."""
+        now, out = now_is(), []
+        for d in devices.all():
+            panel = morning.panel_of(d)
+            if panel is None or d.pull is None or d.pull.wakes_at is None or d.has("morning_page"):
+                continue
+            if not -86_400 < d.pull.wakes_at - now <= trmnl.AHEAD:
+                continue
+            entry = d.player.for_sleeper_at(max(now, d.pull.wakes_at), bloomin8.early(d.player.cycle.display_seconds))
+            id_ = trmnl.picture_id(entry.key, trmnl.RECIPE, panel) if entry else ""
+            if entry and id_ not in ink_jobs.failed and not page_file(id_):
+                out.append(ink_jobs.start(id_, partial(draw_photo, id_, entry, panel)))
+        return out
+
+    app.state.photos_ahead = photos_ahead
+
+    def keep_ahead() -> None:
+        while not closing.wait(60.0):
+            try:
+                photos_ahead()
+            except Exception:
+                log.exception("photos in ink")
+
+    sheets: dict[str, tuple[Panel | None, str]] = {}  # device -> the test sheet it is to get
+
+    def the_sheet(d: Device) -> str:
+        """The id of the test sheet this screen waits for: the same one until it has it."""
+        panel = morning.panel_of(d)
+        if d.id not in sheets or sheets[d.id][0] != panel:
+            sheets[d.id] = panel, trmnl.picture_id("sheet", d.id, d.name, panel, now_is())
+        return sheets[d.id][1]
+
+    def draw_sheet(d: Device, id_: str) -> None:
         panel = morning.panel_of(d)
         assert panel is not None
         now = datetime.fromtimestamp(now_is())
-        id_ = trmnl.picture_id(what, d.id, d.name, panel, now if what == "sheet" else "")
+        keep_page(id_, sheet.test_sheet(panel, "exact inks", now, sheet_photo(d), exact=True))
+
+    def notice(d: Device) -> str:
+        """What a screen shows when there is nothing for it yet: what to do."""
+        panel = morning.panel_of(d)
+        assert panel is not None
+        id_ = trmnl.picture_id("notice", d.id, d.name, panel)
         if not page_file(id_):
-            if what == "sheet":
-                im = sheet.test_sheet(panel, "exact inks", now, sheet_photo(d), exact=True)
-            else:
-                host = reached_at.get(d.id, "")
-                where = f"http://{host}" if host else "ChairFrame's web page"
-                lines = [f"This screen is called {d.name}.", f"Open {where} and choose Devices to say what it shows."]
-                im = sheet.notice(panel, "Welcome to ChairFrame", lines)
-            keep_page(id_, im)
+            host = reached_at.get(d.id, "")
+            where = f"http://{host}" if host else "ChairFrame's web page"
+            lines = [f"This screen is called {d.name}.", f"Open {where} and choose Devices to say what it shows."]
+            keep_page(id_, sheet.notice(panel, "Welcome to ChairFrame", lines))
         return id_
 
     def sheet_photo(d: Device) -> Path | None:
@@ -728,8 +801,9 @@ def create_app(
         folder = config.cache_dir / "page"
         folder.mkdir(parents=True, exist_ok=True)
         for old in folder.glob("*"):  # earlier ones: the screen has long fetched them
-            if time.time() - old.stat().st_mtime > 3 * 86_400:
-                old.unlink(missing_ok=True)
+            with suppress(FileNotFoundError):  # another one was faster
+                if time.time() - old.stat().st_mtime > 3 * 86_400:
+                    old.unlink()
         tmp = folder / f"{id_}.{threading.get_ident()}.tmp"
         im.save(tmp, "PNG")
         os.replace(tmp, folder / f"{id_}.png")
@@ -757,6 +831,12 @@ def create_app(
             return trmnl.bmp(im), "image/bmp"
         return trmnl.fitted(im, Inks(m[2]), bool(m[4]), int(m[5]) if m[5] else None), "image/png"
 
+    def that_can_be(size: tuple[int, int]) -> tuple[int, int]:
+        if not trmnl.makes_sense(size):
+            limits = f"at least {trmnl.MIN_SIDE} a side, at most {trmnl.MAX_PIXELS // 1_000_000} million pixels"
+            raise HTTPException(422, f"no panel of {size[0]}x{size[1]}: {limits}")
+        return size
+
     def board(
         request: Request,
         device: str = Query(pattern=trmnl.ID),
@@ -770,12 +850,15 @@ def create_app(
     ) -> Device:
         """The board that asks, which is added when it is new."""
         w, h = (int(n) for n in size.split("x"))
+        that_can_be((w, h))
+        if 0 < ppi < 50:
+            raise HTTPException(422, "ppi: 50 to 600, or 0 when it is not known")
         says = trmnl.Pull("board", inks, ppi, battery=bloomin8.battery(battery))
-        reached_at[device] = request.headers.get("host", "")
         try:
             d = devices.pulling(device, (w, h), says, name, request.client.host if request.client else None)
         except BadDevice as e:
             raise HTTPException(409, str(e), headers={"X-Sleep-Seconds": str(round(trmnl.NOTHING_WAKE))}) from None
+        reached_at[d.id] = request.headers.get("host", "")
         if why == "timer" and d.pull:
             d.pull.learn(now_is(), slept)
         return d
@@ -842,14 +925,15 @@ def create_app(
         return f"trmnl-{who}", size, says, trmnl.name_of(model, client, who)
 
     def devices_size(width: str | None, height: str | None) -> tuple[int, int]:
-        if re.fullmatch(r"\d{2,4}", width or "") and re.fullmatch(r"\d{2,4}", height or ""):
-            return int(width or 0), int(height or 0)
+        if re.fullmatch(r"\d+", width or "") and re.fullmatch(r"\d+", height or ""):
+            return that_can_be((int((width or "")[:6]), int((height or "")[:6])))
         return 800, 480  # firmware from before it said its size, which was for one panel only
 
     def trmnl_device(request: Request, says: tuple[str, tuple[int, int], trmnl.Pull, str]) -> Device:
         key, size, pull, name = says
-        reached_at[key] = request.headers.get("host", "")
-        return devices.pulling(key, size, pull, name, request.client.host if request.client else None)
+        d = devices.pulling(key, size, pull, name, request.client.host if request.client else None)
+        reached_at[d.id] = request.headers.get("host", "")
+        return d
 
     @app.get("/api/setup")
     @app.get("/api/setup/")
@@ -897,11 +981,11 @@ def create_app(
             raise HTTPException(409, str(e)) from None
         assert d.pull is not None
         h = request.headers
-        if h.get("update-source") == "timer" and h.get("refresh-rate", "").isdecimal():
+        if h.get("update-source") == "timer" and re.fullmatch(r"\d{1,6}", h.get("refresh-rate", "")):
             d.pull.learn(now_is(), int(h["refresh-rate"]))
         id_, wake_at, _ = pulled(d)
         if id_ is None:  # it keeps what it has: the same name again
-            id_ = d.pull.offered if page_file(d.pull.offered) else own_picture(d, "notice")
+            id_ = d.pull.offered if page_file(d.pull.offered) else notice(d)
         d.pull.offered = d.pull.shown = id_
         sleep = d.pull.sleep_until(wake_at, now_is())
         devices.remember()
@@ -937,7 +1021,7 @@ def create_app(
 
     def printing(id_: str) -> Device:
         d = chosen(id_)
-        if why := why_not(d.player.kind, d.player.orientation, "morning_page"):
+        if why := d.cannot("morning_page"):
             raise HTTPException(409, why)
         return d
 
@@ -947,7 +1031,7 @@ def create_app(
         panel = morning.panel_of(d)
         return _json(
             {
-                "on": d.player.has("morning_page"),
+                "on": d.has("morning_page"),
                 **d.morning.view(),
                 "panel": {"width": panel.width, "height": panel.height, "inks": panel.inks.value} if panel else None,
                 "page": editions.view(d),
@@ -1031,7 +1115,9 @@ def create_app(
     def ui_sheet(d: Device = the_printing, like: Literal["full", "halved"] | None = None) -> Response:
         """The file itself, as the frame would get it."""
         if d.pull:
-            data, kind = page_bytes(page_name(d, own_picture(d, "sheet")))
+            id_ = trmnl.picture_id("sheet", d.id, d.name, morning.panel_of(d), now_is())
+            draw_sheet(d, id_)
+            data, kind = page_bytes(page_name(d, id_))
             return Response(data, media_type=kind, headers=_NO_STORE)
         return FileResponse(bloomin8_sheet(d, like), media_type="image/jpeg", headers=_NO_STORE)
 
@@ -1039,6 +1125,9 @@ def create_app(
     def ui_sheet_send(d: Device = the_printing, body: SheetPost | None = None) -> Response:
         """Puts it on the frame, until its next picture."""
         if d.pull:
+            sheets.pop(d.id, None)
+            id_ = the_sheet(d)
+            ink_jobs.start(id_, partial(draw_sheet, d, id_))
             d.pull.sheet = True
             devices.remember()
         else:
@@ -1519,6 +1608,8 @@ def create_app(
 
     @app.put("/api/ui/settings")
     def ui_settings(body: Settings, d: Device = the_chosen) -> Response:
+        if body.morning_page and (why := d.cannot("morning_page")):
+            raise HTTPException(409, why)
         d.player.set_settings(**body.model_dump())
         return status_of(d)
 

@@ -17,6 +17,7 @@ from test_devices import KEY, devices, serve, settings
 from chairframe import bloomin8, trmnl
 from chairframe.daily import editions, ink, sheet
 from chairframe.daily.model import Edition, Inks, Page, Panel
+from chairframe.devices import MAX_NEW
 
 HOUR, DAY = 3600, 86_400
 SECRET = "https://calendar.example/private-abc123/emma.ics"
@@ -184,6 +185,7 @@ def test_a_calendars_address_never_comes_back(env, caplog):
 def test_a_calendar_that_is_gone_is_forgotten(env):
     client, app, config, *_ = env
     a, b = bloomin(client), add(client)
+    app.state.devices.get(b).bloomin8 = bloomin8.Link(serial="S2")
     other = SECRET.replace("emma", "jonas")
     both = [{"name": "Emma", "ink": "red", "url": SECRET}, {"name": "Jonas", "ink": "blue", "url": other}]
     v = change(client, a, calendars=both)
@@ -200,6 +202,39 @@ def test_a_calendar_that_is_gone_is_forgotten(env):
     assert client.post(f"/api/ui/devices/{a}/morning/preview", json=draft).status_code == 200
     assert forgotten[2:] == ["ics " + SECRET + "?lisa"]  # it was only tried
     assert (config.data_dir / "devices.json").stat().st_mode & 0o077 == 0
+
+
+def test_an_address_that_is_none(env):
+    client, app, *_ = env
+    id_ = bloomin(client)
+    bad = "https://cal[1].example.com/x.ics"
+    where = f"/api/ui/devices/{id_}/morning"
+    for url in (bad, "https://[::1/x.ics", "https://a.example:port/x.ics"):
+        r = client.put(where, json={"calendars": [{"name": "Emma", "ink": "blue", "url": url}]})
+        assert r.status_code == 422 and "Emma" in r.json()["detail"], url
+    assert client.get(where).json()["calendars"] == []
+    d = app.state.devices.get(id_)  # one that was saved by an earlier version
+    d.morning = editions.Morning(calendars=(editions.CalendarLink("1", "Emma", bad),))
+    assert client.get(where).json()["calendars"] == [{"id": "1", "name": "Emma", "ink": "blue", "from": ""}]
+    assert client.get("/api/ui/devices").status_code == 200
+
+
+def test_only_frames_that_fetch_it_can_have_it(env):
+    client, app, *_ = env
+    new = add(client)
+    client.get("/api/frame/state?client=page&scr=1200x800&device=tab1")
+    client.put("/api/ui/devices/tab1", json={"type": "eink"})
+    for id_, why in ((new, "Connect the Bloomin8 frame first"), ("tab1", "web page")):
+        assert why in devices(client)[id_]["cannot"]["morning_page"]
+        r = client.put(f"/api/ui/devices/{id_}/morning", json={"on": True})
+        assert r.status_code == 409 and why in r.json()["detail"]
+        assert client.put(f"/api/ui/settings?device={id_}", json={"morning_page": True}).status_code == 409
+    app.state.devices.get("tab1").player.set_settings(morning_page=True)  # from an earlier version
+    ahead(app)
+    assert days(app) == [] and client.get("/api/ui/status?device=tab1").json()["morning"] is None
+    assert devices(client)["tab1"]["features"]["morning_page"] is False
+    connect(client, new)
+    assert "morning_page" not in devices(client)[new]["cannot"] and change(client, new, on=True)["on"]
 
 
 def test_a_server_that_does_not_know_its_time_zone_says_so(env, monkeypatch):
@@ -453,8 +488,9 @@ def test_a_frame_that_never_reports_gets_the_same_page_halved(env, caplog):
     client, app, config, clock, frame = env
     id_ = bloomin(client, full="")
     change(client, id_, on=True)
-    assert draws(client, frame, False) == ("4:4:4", clock() + 600)
-    clock.advance(600)
+    for _ in range(2):  # the first time it can be the network
+        assert draws(client, frame, False) == ("4:4:4", clock() + 600)
+        clock.advance(600)
     assert draws(client, frame, False) == ("4:2:0", at(NEXT))
     assert len(days(app)) == 1 and colour(client, id_) == "no" and "as 4:2:0 from now on" in caplog.text
     assert draws(client, frame, False)[0] == "nothing"
@@ -475,9 +511,25 @@ def test_a_frame_that_reports_a_failure_gets_the_same_page_halved(env):
     body = pull(client, frame, "p1")
     assert picture(client, body).layer[0][1] == 1 and wake(body) == clock() + 600
     shown(client, frame, "p1", success=0)
+    assert colour(client, id_) == "untried"
+    clock.advance(600)
+    assert wake(pull(client, frame, "p2")) == clock() + 600
+    shown(client, frame, "p2", success=0)
     assert colour(client, id_) == "no"
     clock.advance(600)
     assert draws(client, frame, False) == ("4:2:0", at(NEXT)) and len(days(app)) == 1
+
+
+def test_one_download_that_was_cut_does_not_decide(env):
+    client, _app, _, clock, frame = env
+    id_ = bloomin(client, full="")
+    change(client, id_, on=True)
+    assert draws(client, frame, False)[0] == "4:4:4"  # all of it was sent, and not all of it came
+    clock.advance(600)
+    assert draws(client, frame, True) == ("4:4:4", clock() + 600)
+    assert colour(client, id_) == "yes"
+    clock.advance(600)
+    assert draws(client, frame, True) == ("nothing", at(NEXT))
 
 
 def test_a_picture_it_never_fetched_says_nothing_about_full_colour(env):
@@ -535,6 +587,95 @@ def test_a_photo_that_fails_says_nothing_about_pages(env):
     shown(client, frame, "p1", success=0)
     pull(client, frame, "p2")
     assert app.state.devices.get(id_).bloomin8.full == ""
+
+
+# ---- the first page, and a frame that is removed ----
+
+
+@pytest.mark.parametrize(("now", "change_at", "sleeps_until"), [
+    ("2026-12-02T00:10", "05:30", "2026-12-02T05:30"), ("2026-12-02T10:00", "18:00", "2026-12-02T18:00"),
+    ("2026-12-02T10:00", "05:30", "2026-12-03T05:30"), ("2026-12-01T23:30", "00:10", "2026-12-03T00:10"),
+])  # fmt: skip
+def test_the_first_page_is_todays(env, now, change_at, sleeps_until):
+    client, app, _config, clock, _frame = env
+    clock.t = at(now)
+    board(client)
+    change(client, "kitchen-a1b2c3", on=True, time=change_at)
+    ahead(app)
+    r = board(client)
+    assert r.headers["x-page-day"] == "2026-12-02"
+    assert clock() + int(r.headers["x-sleep-seconds"]) == at(sleeps_until)
+    ahead(app)
+    tag = r.headers["etag"]
+    assert board(client, tag).status_code == 304 and len(days(app)) == 1  # and it stays
+
+
+def test_a_first_page_before_its_time_is_made_again_then(env):
+    client, app, _config, clock, _frame = env
+    clock.t = at("2026-12-02T10:00")
+    board(client)
+    change(client, "kitchen-a1b2c3", on=True, time="18:00")
+    first = board(client).headers["etag"]
+    clock.t = at("2026-12-02T16:56")
+    ahead(app)
+    assert len(days(app)) == 2 and board(client, first).headers["x-page-day"] == "2026-12-02"
+    clock.t = at("2026-12-02T18:00")
+    ahead(app)
+    r = board(client, first)
+    assert r.status_code == 200 and r.headers["x-page-day"] == "2026-12-02" and len(days(app)) == 2
+    assert clock() + int(r.headers["x-sleep-seconds"]) == at("2026-12-03T18:00")
+    clock.t = at("2026-12-03T17:30")
+    ahead(app)
+    assert board(client).headers["x-page-day"] == "2026-12-03"
+
+
+def test_show_now_is_todays_page_and_no_older_one_comes_back(env):
+    client, app, _config, clock, _frame = env
+    board(client)
+    change(client, "kitchen-a1b2c3", on=True, time="18:00")
+    for day in (1, 2):
+        clock.t = at(f"2026-12-0{day}T18:00")
+        ahead(app)
+        assert board(client).headers["x-page-day"] == f"2026-12-0{day}"
+    clock.t = at("2026-12-03T10:00")
+    assert board(client).headers["x-page-day"] == "2026-12-02"  # it has one: the day changes at 18:00
+    assert client.post("/api/ui/devices/kitchen-a1b2c3/show").status_code == 202
+    for t in ("10:00", "16:50", "16:56", "17:30", "18:00"):
+        clock.t = at(f"2026-12-03T{t}")
+        ahead(app)
+        r = board(client)
+        assert r.headers["x-page-day"] == "2026-12-03", t
+    assert clock() + int(r.headers["x-sleep-seconds"]) == at("2026-12-04T18:00")
+
+
+def test_a_frame_that_is_removed_while_its_page_is_made_leaves_nothing(env):
+    client, app, config, _clock, _frame = env
+    ed = app.state.editions
+    board(client)
+    change(client, "kitchen-a1b2c3", on=True, calendars=[{"name": "Emma", "ink": "blue", "url": SECRET}])
+    ed.render.slow = 0.5
+    jobs = ed.ahead()
+    time.sleep(0.1)
+    assert client.delete("/api/ui/devices/kitchen-a1b2c3").status_code == 200
+    ed.sources.forgotten.clear()  # what was fetched after this has to go, too
+    assert isinstance(jobs[0].exception(), editions.Gone)
+    assert ed._issues == {} and ed.sources.forgotten == ["ics " + SECRET]
+    assert not list((config.data_dir / "editions").glob("*.png"))
+
+
+def test_files_that_nobody_knows_are_deleted_at_the_start(env):
+    client, _app, config, clock, _frame = env
+    board(client)
+    change(client, "kitchen-a1b2c3", on=True)
+    assert board(client).status_code == 200
+    folder = config.data_dir / "editions"
+    mine = {p.name for p in folder.glob("*.png")}
+    (folder / "sources").mkdir(exist_ok=True)
+    left = [folder / f"{'0' * 20}.png", folder / f"{'1' * 20}.tmp", folder / "sources" / "ab.cd.tmp"]
+    for p in left:
+        p.write_bytes(b"x")
+    with TestClient(serve(config, clock)):
+        assert mine and {p.name for p in folder.glob("*.png")} == mine and not any(p.exists() for p in left)
 
 
 # ---- the picture for a Bloomin8 ----
@@ -768,6 +909,127 @@ def test_photos_when_the_page_is_off(env):
     assert board(client, r.headers["etag"]).status_code == 304
 
 
+class Dots:
+    """In place of art.photo()."""
+
+    def __init__(self, monkeypatch, seconds=0.0):
+        self.made, self.seconds = [], seconds
+        monkeypatch.setattr("chairframe.daily.art.photo", self)
+
+    def __call__(self, path, size, inks, ppi):
+        self.made.append(path.name)
+        time.sleep(self.seconds)
+        return Image.new("RGB", size, ink.RED)
+
+
+def album(app, config, *names):
+    for name in names:
+        photo(config, f"A/{name}_land.jpg", (1600, 1200))
+    app.state.fill()
+
+
+def test_a_photo_that_takes_long_is_made_once_and_comes_later(env, monkeypatch):
+    client, app, config, clock, _frame = env
+    album(app, config, "a")
+    dots = Dots(monkeypatch, 0.6)
+    app.state.ink_jobs.wait = 0.1
+    start = time.monotonic()
+    for _ in range(3):
+        r = board(client)
+        assert r.status_code == 503 and r.headers["x-sleep-seconds"] == "600"
+    assert board(client, device="hall-1").status_code == 503  # another screen of the same size
+    assert time.monotonic() - start < 0.55 and len(dots.made) == 1
+    t = Trmnl(client, "reterminal_e1002")
+    t.setup()
+    assert t.wakes()["refresh_rate"] == 600 and t.drawn == 1  # the welcome, until then
+    time.sleep(0.8)
+    clock.advance(600)
+    assert board(client).status_code == 200 and len(dots.made) == 1
+
+
+def test_a_screen_with_a_picture_keeps_it_until_the_photo_is_made(env, monkeypatch):
+    client, app, config, clock, _frame = env
+    album(app, config, "a", "b")
+    dots = Dots(monkeypatch)
+    tag = board(client).headers["etag"]
+    clock.advance(6 * HOUR)
+    dots.seconds, app.state.ink_jobs.wait = 0.4, 0.05
+    r = board(client, tag)
+    assert r.status_code == 304 and r.headers["etag"] == tag and r.headers["x-sleep-seconds"] == "600"
+    time.sleep(0.6)
+    clock.advance(600)
+    assert board(client, tag).status_code == 200
+
+
+def test_photos_are_made_before_screens_wake_for_them(env, monkeypatch):
+    client, app, config, clock, _frame = env
+    album(app, config, "a", "b", "c")
+    dots = Dots(monkeypatch)
+    tag = board(client).headers["etag"]
+    assert app.state.photos_ahead() == []  # there is time
+    for n in range(2, 5):
+        clock.advance(6 * HOUR + bloomin8.AFTER_CHANGE - 900)
+        for job in app.state.photos_ahead():
+            job.result()
+        assert len(dots.made) == min(n, 3) and app.state.photos_ahead() == []
+        clock.advance(900)
+        app.state.ink_jobs.wait = 0
+        r = board(client, tag, why="timer")
+        assert r.status_code == 200 and r.headers["etag"] != tag and len(dots.made) == min(n, 3)
+        tag = r.headers["etag"]
+
+
+def test_a_test_sheet_that_takes_long_comes_later(env, monkeypatch):
+    client, app, _config, _clock, _frame = env
+    board(client)
+    real, seen = sheet.test_sheet, []
+
+    def slow(*a, **k):
+        seen.append(1)
+        time.sleep(0.4)
+        return real(*a, **k)
+
+    monkeypatch.setattr(sheet, "test_sheet", slow)
+    app.state.ink_jobs.wait = 0.05
+    assert client.post("/api/ui/devices/kitchen-a1b2c3/test-sheet").status_code == 202
+    assert board(client).headers["x-sleep-seconds"] == "600"
+    end = time.monotonic() + 10
+    while (r := board(client)).status_code != 200:
+        assert time.monotonic() < end
+        time.sleep(0.1)
+    assert len(seen) == 1 and Image.open(io.BytesIO(r.content)).size == (800, 480)
+
+
+def test_numbers_that_cannot_be_are_refused_before_anything_is_kept(env):
+    client, _app, _config, _clock, _frame = env
+    before = list(devices(client))
+    for size in ("9999x9999", "4000x1001", "99x800", "800x50"):
+        r = board(client, size=size)
+        assert r.status_code == 422 and size in r.json()["detail"]
+        assert client.get(f"/api/page.json?device=kitchen-a1b2c3&size={size}").status_code == 422
+        t = Trmnl(client, size=size.split("x"))
+        assert t.setup().status_code == 422 and t.display().status_code == 422
+    assert board(client, ppi=1).status_code == board(client, ppi=601).status_code == 422
+    huge = Trmnl(client, size=("9" * 5000, "9" * 5000))
+    assert huge.setup().status_code == 422
+    assert list(devices(client)) == before
+    t = Trmnl(client, firmware="9" * 5000 + ".1.1")
+    t.setup()
+    t.slept = "9" * 5000
+    assert t.display().status_code == 200
+    assert board(client, size="2560x1440").status_code == 200
+
+
+def test_strangers_cannot_fill_the_list(env):
+    client, *_ = env
+    answers = [board(client, device=f"x-{n}").status_code for n in range(20)]
+    assert answers.count(200) == MAX_NEW and answers[-1] == 409
+    assert "save or remove" in board(client, device="x-19").json()["detail"]
+    assert board(client, device="x-0").status_code == 200  # those that are there go on
+    client.put("/api/ui/devices/x-0", json={"name": "Hall"})
+    assert board(client, device="x-19").status_code == 200
+
+
 def test_a_clock_that_is_wrong_is_learned(env):
     client, app, _config, clock, _frame = env
     board(client)
@@ -975,6 +1237,19 @@ def test_events_from_home_assistant(env):
     bad = {"title": "x", "start": "2026-12-01", "end": "2026-12-01T10:00:00+01:00"}
     assert send(client, events=[bad]).status_code == 422
     assert send(client, events=[{"title": "x", "start": "2026-12-01T10:00:00"}]).status_code == 422  # no offset
+
+
+def test_the_page_says_when_home_assistant_stopped(env):
+    client, app, _config, clock, _frame = env
+    board(client)
+    change(client, "kitchen-a1b2c3", on=True, language="en")
+    send(client, events=[{"title": "Dentist", "start": "2026-12-03T13:30:00+01:00"}])
+    for hours, says in ((2, False), (4, True), (47, True)):
+        clock.t = at("2026-12-01T12:00") + hours * HOUR
+        app.state.editions.again(app.state.devices.get("kitchen-a1b2c3"))()
+        assert len(app.state.editions.sources.asked[-1][1]["pushed_events"]) == 1  # they are still used
+        trouble = app.state.editions.render.made[-1].trouble
+        assert trouble == (["Home Assistant has sent no plans since 01.12. 12:00."] if says else []), hours
 
 
 def test_events_for_one_frame(env):

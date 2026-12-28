@@ -16,11 +16,11 @@ If-None-Match: "3f1c0a…"
 | | |
 |---|---|
 | `device` | Required. The board's own id, always the same: 1 to 40 of `a`–`z`, `0`–`9` and `-`, not starting with `-`. End it with part of the MAC address, so that two boards are not the same |
-| `size` | Required. The panel's own width and height in pixels, as the board draws it |
+| `size` | Required. The panel's own width and height in pixels, as the board draws it: at least 100 a side, and at most 4 million pixels |
 | `inks` | `six` (black, white, yellow, red, blue, green; the default), `bw` or `grey4` |
 | `name` | What people see on the Devices page until they change it. The id when left out |
 | `battery` | Percent, 0 to 100 |
-| `ppi` | Pixels per inch, if it is known. Otherwise the server guesses from the size |
+| `ppi` | Pixels per inch, 50 to 600, if it is known. Otherwise the server guesses from the size |
 | `why` | `timer` when the board woke because its time was up, `button` when someone woke it, `power` after a restart |
 | `slept` | The `X-Sleep-Seconds` it was last told and slept for. Only with `why=timer`: from this the server learns how wrong the board's clock is, and asks for a little more or less |
 | `If-None-Match` | A header: the `ETag` of the picture that **is on the panel**, with its quotes. Keep it only after the panel was drawn. Left out: the picture is always sent |
@@ -33,9 +33,9 @@ Every answer has `X-Sleep-Seconds`: sleep this long, then ask again. It is a who
 |---|---|
 | 200 | `Content-Type: image/png`, `Content-Length`, and an `ETag` (at most 40 characters). Draw it, then keep the `ETag` |
 | 304 | No body. The panel already shows the right picture: do **not** refresh it, just sleep |
-| 409 | The id belongs to a frame of another type. The body says so, for people: `{"detail": "…"}` |
+| 409 | The id belongs to a frame of another type, or too many new devices wait on the Devices page. The body says which, for people: `{"detail": "…"}` |
 | 422 | Something in the address is wrong. The body says what |
-| 503 | Nothing to show yet. Keep what is on the panel |
+| 503 | Nothing to show yet: there is nothing, or it is still being made. Keep what is on the panel |
 
 `X-Page-Day: 2026-12-29` comes with a morning page: the day it is for.
 

@@ -124,11 +124,14 @@ Changes:
   "shown"}`, with the kind `trmnl` or `board`; else `null`. Show now makes its morning page again, and the screen gets it when it
   asks next.
 
-422: a bad name, type or shape, or too many devices (40). 404: no such device.
+422: a bad name, type or shape, or too many devices (40). 404: no such device. Frames add themselves when they ask, but only
+until 12 new ones wait for somebody to save or remove them.
 
 ## The morning page
 
-For people: [`morning-page.md`](morning-page.md). For a device that is not e-ink, all of these answer 409 with the reason.
+For people: [`morning-page.md`](morning-page.md). For a device that cannot have it, all of these answer 409 with the
+reason, which is also under `cannot` in the list: one that is not e-ink, a Bloomin8 frame that is not connected yet, or a
+screen that shows the web page `/play`.
 
 `GET /api/ui/devices/{id}/morning`:
 
@@ -177,8 +180,8 @@ frame's page, or for one with `?device=`. Each part is optional, and replaces wh
 ```
 
 `weather` is as for `PUT /api/weather`; send 48 `hours`, so that tomorrow is whole. All-day events have dates, and the last one
-is not included. Send today and the next three days. Events are used for 48 hours; after that the page says that nothing
-came.
+is not included. Send today and the next three days. Send them every hour: after 3 hours without, the page says since
+when nothing came, and after 48 hours the events are not used any more.
 
 ## TRMNL-type screens
 

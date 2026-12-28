@@ -24,7 +24,7 @@ from .bloomin8 import DISPLAY_SECONDS, Link
 from .catalog import Catalog
 from .config import Config
 from .daily.editions import Morning
-from .features import FEATURES, TITLES, DeviceType, why_not
+from .features import FEATURES, TITLES, DeviceType, why_no_page, why_not
 from .models import Orientation
 from .occasions import Occasions
 from .player import Player
@@ -37,6 +37,8 @@ EO1, LANDSCAPE = "eo1", "landscape"  # the two that are always there
 DEVICE_ID = r"^[a-z0-9][a-z0-9-]{0,39}$"
 APP = "app-"  # how the Android app's own ids start (android/)
 MAX_DEVICES = 40  # anything on the network can ask, and each one new is remembered
+MAX_NEW = 12  # that came by themselves, until people have looked at them: any web page open at home can ask, too
+MAX_SCREEN = 16_384  # pixels on a side; more makes no sense
 MAX_NAME = 60
 
 
@@ -76,11 +78,22 @@ class Device:
     def builtin(self) -> bool:
         return self.id in (EO1, LANDSCAPE)
 
+    def cannot(self, feature: str) -> str | None:
+        """Why this device cannot do it; None when it can."""
+        why = why_not(self.player.kind, self.player.orientation, feature)
+        if why is None and feature == "morning_page" and not (self.bloomin8 or self.pull):
+            return why_no_page(self.screen)
+        return why
+
+    def has(self, feature: str) -> bool:
+        """Switched on, and this device can do it."""
+        return self.player.has(feature) and self.cannot(feature) is None
+
 
 def size_of(scr: str | None) -> tuple[int, int] | None:
     """From a frame's "WIDTHxHEIGHT". None when it is missing or makes no sense."""
     m = re.fullmatch(r"(\d{1,5})x(\d{1,5})", scr or "")
-    if not m or not int(m[1]) or not int(m[2]):
+    if not m or not all(1 <= int(n) <= MAX_SCREEN for n in m.groups()):
         return None
     return int(m[1]), int(m[2])
 
@@ -253,8 +266,8 @@ class Devices:
             first.key = key
             self._save()
             return first
-        if len(self._all) >= MAX_DEVICES:
-            log.warning("%d devices already: %s is not added", len(self._all), key)
+        if len(self._all) >= MAX_DEVICES or self._strangers() >= MAX_NEW:
+            log.warning("%d devices already, %d of them new: %s is not added", len(self._all), self._strangers(), key)
             return self.by_shape(orientation) if kind is DeviceType.LCD else None
         name = " ".join(name.split())[:MAX_NAME] or key
         log.info("a new device: %s (%s)", name, key)
@@ -263,6 +276,9 @@ class Devices:
         self._all[key] = d
         self._save()
         return d
+
+    def _strangers(self) -> int:
+        return sum(d.new for d in self._all.values())
 
     # ---- screens that fetch their pictures (trmnl.py) ----
 
@@ -279,6 +295,8 @@ class Devices:
                 shape = Orientation.LANDSCAPE if size[0] > size[1] else Orientation.PORTRAIT
                 d = self._arrived(key, shape, name, DeviceType.EINK)
                 if d is None:
+                    if self._strangers() >= MAX_NEW:
+                        raise BadDevice(f"{MAX_NEW} new devices wait on the Devices page: save or remove them first")
                     raise BadDevice(f"there are {MAX_DEVICES} devices already")
                 if d.player.cycle.display_seconds == self._config.default_display_seconds:
                     d.player.set_settings(display_seconds=DISPLAY_SECONDS)
@@ -460,6 +478,6 @@ class Devices:
             "pull": d.pull.view() if d.pull else None,
             "page": {"url": page.url, "tag": page.tag, "until": page.until} if page else None,
             "add_photos": why_not(p.kind, p.orientation, "notifications") is None,  # can show the QR code
-            "features": p.features(),
-            "cannot": {f: why for f in FEATURES if (why := why_not(p.kind, p.orientation, f))},
+            "features": {f: d.has(f) for f in FEATURES},
+            "cannot": {f: why for f in FEATURES if (why := d.cannot(f))},
         }

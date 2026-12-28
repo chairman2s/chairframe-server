@@ -19,7 +19,8 @@ It is off until you turn it on, for each frame by itself.
 5. Add the calendars: a name (it is printed beside the plans), a colour, and the calendar's address.
 6. The picture shows tomorrow's page as it would be now. Press **Save**.
 
-The frame gets its first page when it wakes. **Show now** makes the page at once, and sends it to a Bloomin8 frame.
+The frame gets its first page when it wakes: today's, also when that is before the time you chose. It is made again when
+the time comes. **Show now** makes today's page at once, and sends it to a Bloomin8 frame.
 
 ### A calendar's address
 
@@ -64,7 +65,8 @@ like the frames, not with real ones.
   now**.
 - **The page always says its day.** If something goes wrong, you can see that it is an old one.
 - **When something is missing**, the page is made without it and says so at the bottom ("The calendar “Emma” did not
-  answer"). Plans and the forecast from the last time are used for a while, with a note of how old they are.
+  answer"). Plans and the forecast from the last time are used for a while, with a note of how old they are. When Home
+  Assistant has sent nothing for three hours, the page says since when.
 - **When no page can be made**, the frame keeps the one it has, or shows a photo from its albums if it had none. The reason
   is in the server's log.
 - **The photo** comes from the albums that are switched on for the frame. The server picks one that suits the panel's inks

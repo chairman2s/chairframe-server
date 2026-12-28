@@ -23,9 +23,10 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from email.utils import parsedate_to_datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote
 
 from ..weathercard import Weather
 from . import birthdays, fetch, ics, met, rules, words, zones
@@ -40,7 +41,9 @@ GATHER = 25.0  # seconds for all the fetching; one source gets ONE
 ONE = 20.0
 READING = 20.0  # seconds to work out one calendar
 AT_ONCE = 8
-CALENDAR_BYTES, WEATHER_BYTES = 32 * 1024 * 1024, 4 * 1024 * 1024
+CALENDAR_BYTES, WEATHER_BYTES = ics.MOST_BYTES, 4 * 1024 * 1024
+MOST_PEOPLE = 500  # birthdays in two weeks, the nearest first
+LOOK_BACK = 20  # plans at the same time that are compared to find the same one twice
 JUST_NOW = 60.0  # several frames' pages in a row ask a calendar once
 OLD_PLANS = 7 * 86400.0  # a calendar that has not answered for this long is left out
 OLD_WEATHER = 36 * 3600.0
@@ -133,6 +136,8 @@ class Sources:
     ) -> None:
         self._clock, self._zone, self._get = clock, zone, get
         self.kept = fetch.Kept(Path(cache_dir), self._now)
+        self._running: dict[str, _Job] = {}  # what is being fetched, by address
+        self._lock = threading.Lock()
 
     def _now(self) -> float:
         now = self._clock()
@@ -175,6 +180,29 @@ class Sources:
                 g.say("all")
         return e
 
+    def together(self, jobs: dict[str, Callable[[], _Got]], seconds: float) -> dict[str, _Got]:
+        """Runs the jobs at the same time, and stops waiting after so many seconds. What another page is fetching just
+        now is waited for; what still runs long after its time is not asked for again."""
+        until, turn = time.monotonic() + seconds, threading.Semaphore(AT_ONCE)
+        mine: dict[str, _Job] = {}
+        with self._lock:
+            for key, work in jobs.items():
+                job = self._running.get(key)
+                if job is None:
+                    job = self._running[key] = _Job(turn, until, work, partial(self._ended, key))
+                    job.thread.start()
+                elif time.monotonic() > job.until:
+                    continue
+                mine[key] = job
+        for job in mine.values():
+            job.thread.join(max(0.0, until - time.monotonic()))
+        return {k: got for k, j in mine.items() if (got := j.got)}
+
+    def _ended(self, key: str) -> None:
+        """Lets go of a fetch: its answer can be big, and the next page is a day away."""
+        with self._lock:
+            self._running.pop(key, None)
+
 
 def _where(err: BaseException) -> str:
     """Where an error came from, without its text: that can hold what is in a calendar."""
@@ -184,28 +212,25 @@ def _where(err: BaseException) -> str:
     return f"{Path(tb.tb_frame.f_code.co_filename).name}:{tb.tb_lineno}" if tb else "?"
 
 
-def _together(jobs: dict[str, Callable[[], _Got]], seconds: float) -> dict[str, _Got]:
-    """Runs the jobs at the same time, and stops waiting after so many seconds. (Threads of our own: a pool would
-    wait for the slow ones when the server stops.)"""
-    out: dict[str, _Got] = {}
-    turn = threading.Semaphore(AT_ONCE)
+class _Job:
+    """One fetch, in a thread of its own. (A pool would wait for the slow ones when the server stops.)"""
 
-    def run(key: str, job: Callable[[], _Got]) -> None:
-        with turn:
-            try:
-                got = job()
-            except Exception as err:
-                log.error("the morning page: %s in %s", type(err).__name__, _where(err))
-                got = _Got(why="silent")
-        out[key] = got
+    def __init__(
+        self, turn: threading.Semaphore, until: float, work: Callable[[], _Got], ended: Callable[[], None]
+    ) -> None:
+        self.turn, self.until, self.work, self.ended = turn, until, work, ended
+        self.got: _Got | None = None
+        self.thread = threading.Thread(target=self._run, name="morning", daemon=True)
 
-    threads = [threading.Thread(target=run, args=item, name="morning", daemon=True) for item in jobs.items()]
-    until = time.monotonic() + seconds
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(max(0.0, until - time.monotonic()))
-    return dict(out)
+    def _run(self) -> None:
+        try:
+            with self.turn:
+                if time.monotonic() < self.until:  # otherwise nobody waits for it any more
+                    self.got = self.work()
+        except Exception as err:
+            log.error("the morning page: %s in %s", type(err).__name__, _where(err))
+        finally:
+            self.ended()
 
 
 class _Gathering:
@@ -254,7 +279,8 @@ class _Gathering:
                 w = self._from_home(pushed)
                 if w is None or not met.full(w.hours):
                     jobs["met"] = self._met
-        self.got = _together(jobs, GATHER)
+        got = self.s.together({self._key(j): work for j, work in jobs.items()}, GATHER)
+        self.got = {j: got[k] for j in jobs if (k := self._key(j)) in got}
         self.s.kept.tidy({self._key(j) for j in jobs})
 
     def _key(self, job: str) -> str:
@@ -384,35 +410,43 @@ class _Gathering:
         job = "ics " + c.url.strip()
         name = _short(c.name)
         got = self.got.get(job) or _Got(why="silent")
-        why, feed, work = got.why, None, rules.Work(READING)
+        if all(x.url.strip() != c.url.strip() for x in self.cals[i + 1 :]):
+            self.got.pop(job, None)  # it can be big, and there are more calendars
+        why, read = got.why, None
         if got.body is not None:
             why = ""
             try:
-                feed = ics.read(got.body, got.meta.get("charset") or "")
+                read = self._read(got.body, got.meta, c)
             except ics.NotACalendar:
                 why = "page" if got.body.lstrip()[:1] == b"<" else "silent"
-            if feed and not feed.whole:
+            except rules.TooMuch:
+                why = "big"
+            if read and not read[0].whole:
                 why = "cut"
-            elif feed and got.why == "new":
+            elif read and got.why == "new":
                 self.s.kept.write(job, got.meta, got.body)
         if why and (old := self._old(job)) and self.s._now() - old[0]["at"] < OLD_PLANS:
-            feed = ics.read(old[1], old[0].get("charset") or "")
+            try:
+                read = self._read(old[1], old[0], c)
+            except rules.TooMuch:  # kept by a server that took bigger files
+                old = None
+        else:
+            old = None
+        if old:
             self.e.trouble.append(
                 self._text("silent" if why == "cut" else why, n=name) + self._text("since", t=self._since(old[0]["at"]))
             )
         elif why:
             self.e.trouble.append(self._text(why, n=name) + ("" if why == "cut" else self._text("missing")))
-        if feed is None:
+        if read is None:
             return
+        feed, events, doubts, ahead = read
         self._place_says(feed.zone)
-        owner = _owner(c.url)
-        day = self.e.day
-        events, doubts = feed.between(day, day + ONE_DAY, self.home, work, owner)
         for ev in events:
             if not ev.leap:
                 self._add(ev, c, i)
         listed = birthdays.is_birthday_calendar(feed.name) or birthdays.is_birthday_calendar(c.name)
-        for ev in feed.between(day, day + timedelta(days=AHEAD), self.home, work, owner, True)[0]:
+        for ev in ahead:
             self._birthday(ev, listed)
         for kind in ("time", "repeat", "broken"):
             titles = [d.title for d in doubts if d.kind == kind]
@@ -420,6 +454,15 @@ class _Gathering:
                 q = "«{}»" if self.e.language == "nb" else "“{}”"
                 one = q.format(_short(titles[0], 32)) if titles[0] else self._text("one")
                 self.say(kind, n=name, what=one if len(titles) == 1 else self._text("many", n=len(titles)))
+
+    def _read(self, body: bytes, meta: dict[str, Any], c: Calendar
+              ) -> tuple[ics.Feed, list[ics.Event], list[ics.Doubt], list[ics.Event]]:  # fmt: skip
+        """A calendar, what is on its two days, and what may be a birthday in the next weeks: all within READING."""
+        work, day, owner = rules.Work(READING), self.e.day, _owner(c.url)
+        feed = ics.read(body, meta.get("charset") or "", work)
+        events, doubts = feed.between(day, day + ONE_DAY, self.home, work, owner)
+        ahead = feed.between(day, day + timedelta(days=AHEAD), self.home, work, owner, True)[0]
+        return feed, events, doubts, ahead
 
     def _place_says(self, zone: str) -> None:
         """Notes when a calendar is about another time zone than the server thinks it is in."""
@@ -488,7 +531,11 @@ class _Gathering:
     def _everyone(self) -> list[Birthday]:
         """Each person once: as people wrote it in Occasions, otherwise with the age and the longest name."""
         out: list[tuple[Birthday, bool]] = []
-        for b, own in sorted(self.people, key=lambda x: not x[1]):
+        mine = [x for x in self.people if x[1]]
+        others = [x for x in self.people if not x[1]]
+        if len(others) > MOST_PEOPLE:
+            others = sorted(others, key=lambda x: x[0].day)[:MOST_PEOPLE]
+        for b, own in mine + others:
             for i, (o, o_own) in enumerate(out):
                 if (o.day == b.day and birthdays.same(o.name, b.name)) or o.name.casefold() == b.name.casefold():
                     name = o.name if o_own or len(o.name) >= len(b.name) else b.name
@@ -557,11 +604,13 @@ class _Gathering:
             plans = _once(found)
             told = {_same_day(sp.name) for sp in e.special} if d == e.day else set()
             told |= {_same_day(words.special_name(sp, d, e.language)) for sp in e.special} if d == e.day else set()
-            kept = []
+            kept: list[Plan] = []
+            born, looks = [b.name for b in e.birthdays if b.day == d], 100_000
             for p in plans:
                 if p.start is None:
-                    who = birthdays.find(p.title, birthdays.is_birthday_calendar(p.who))
-                    if who and any(b.day == d and birthdays.same(b.name, who.name) for b in e.birthdays):
+                    who = birthdays.find(p.title, birthdays.is_birthday_calendar(p.who)) if born else None
+                    looks -= len(born) if who else 0
+                    if who and looks > 0 and any(birthdays.same(b, who.name) for b in born):
                         continue  # among the birthdays
                     if _same_day(p.title) in told:
                         continue  # on top of the page
@@ -578,7 +627,7 @@ def _short(text: str, most: int = 24) -> str:
 
 def _owner(url: str) -> str:
     """Whose calendar it is, when the address says so, as Google's do."""
-    m = re.search(r"/ical/([^/]+@[^/]+)/", unquote(urlsplit(url).path))
+    m = re.search(r"/ical/([^/]+@[^/]+)/", unquote(url.partition("?")[0]))
     return m[1].lower() if m else ""
 
 
@@ -593,23 +642,27 @@ def _same_day(name: str) -> str:
 def _once(found: list[_Found]) -> list[Plan]:
     """The plans in order, the same one from two calendars only once, with both names."""
     out: list[tuple[_Found, list[str]]] = []
-    at: dict[datetime | None, list[int]] = {}
+    at: dict[tuple[object, ...], list[int]] = {}  # by title, and by UID
     for f in found:
         p = f.plan
-        near = at.setdefault(p.start.astimezone(UTC) if p.start else None, [])
-        for i in near:
+        start, title = p.start.astimezone(UTC) if p.start else None, " ".join(p.title.casefold().split())
+        near = [at.setdefault((start, "title", title), [])]
+        if f.uid:
+            near.append(at.setdefault((start, "uid", f.uid), []))
+        for i in sorted({i for places in near for i in places[:LOOK_BACK]}):
             old, who = out[i]
             q = old.plan
-            title = " ".join(p.title.casefold().split()) == " ".join(q.title.casefold().split())
+            same_title = i in near[0][:LOOK_BACK]
             same_end = p.end is None or q.end is None or p.end == q.end
             uid = bool(f.uid) and f.uid == old.uid and f.calendar != old.calendar
-            if (title and same_end) or (uid and p.end == q.end):
+            if (same_title and same_end) or (uid and p.end == q.end):
                 if p.who and p.who not in who:
                     who.append(p.who)
                 out[i] = (replace(old, plan=replace(q, end=q.end or p.end, place=q.place or p.place)), who)
                 break
         else:
-            near.append(len(out))
+            for places in near:
+                places.append(len(out))
             out.append((f, [p.who] if p.who else []))
     plans = [replace(f.plan, who=", ".join(who)) for f, who in out]
     late = datetime.max.replace(tzinfo=UTC)

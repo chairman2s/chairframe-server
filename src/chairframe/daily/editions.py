@@ -5,6 +5,9 @@ hour before, made again ten minutes before if no frame has it yet, and then stay
 within that hour gets the new day's page, since a sleeping frame's clock is not exact.
 
 What people change is on the next page. Today's is only made again when they press Show now.
+
+A frame that has no page yet gets one of today's date at once, also when that is before today's page would go up. It is
+made again when its time comes.
 """
 
 from __future__ import annotations
@@ -27,8 +30,10 @@ from urllib.parse import urlsplit
 
 from PIL import Image
 
+from ..trmnl import makes_sense
 from ..weathercard import Day, Hour, Weather
 from . import ink
+from .fetch import Failed, clean
 from .model import Edition, Inks, Language, Page, Panel, Photo, Plan
 
 if TYPE_CHECKING:
@@ -50,6 +55,7 @@ KEEP = 3  # pages per frame
 REMEMBER = 60  # photos that were on a page lately
 LOOK_AT = 12  # photos compared for one page
 PUSHED_EVENTS_FOR = 48 * 3600.0  # how old weather may be is decided in sources.py
+PUSHES_STOPPED = 3 * 3600.0  # they come every hour: after this long without, the page says so
 MAX_CALENDARS = 10
 FORMAT = 1
 
@@ -61,6 +67,10 @@ PPI = {(1200, 1600): 150, (480, 800): 127, (758, 1024): 212, (1072, 1448): 300, 
 
 class BadMorning(ValueError):
     """For people: what is wrong with the settings."""
+
+
+class Gone(Exception):
+    """The frame was removed while its page was being made."""
 
 
 # ---- what people choose ----
@@ -76,7 +86,11 @@ class CalendarLink:
     ink: str = "blue"
 
     def view(self) -> dict[str, Any]:
-        return {"id": self.id, "name": self.name, "ink": self.ink, "from": urlsplit(self.url).hostname or ""}
+        try:
+            host = urlsplit(self.url).hostname or ""
+        except ValueError:  # one that was saved before addresses were looked at closely
+            host = ""
+        return {"id": self.id, "name": self.name, "ink": self.ink, "from": host}
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +147,10 @@ class Morning:
             url = old.url
         if not re.fullmatch(r"(https?|webcals?)://[^\s/]+\S*", url, re.IGNORECASE):
             raise BadMorning(f"{name}: paste the calendar's address, which starts with https://")
+        try:
+            clean(url)
+        except (Failed, ValueError):
+            raise BadMorning(f"{name}: that is not a whole address. Copy it from the calendar again") from None
         if c["ink"] not in COLOURS:
             raise BadMorning(f"{name}: no colour called {c['ink']!r}")
         return CalendarLink(old.id if old else secrets.token_hex(4), name, url, c["ink"])
@@ -166,11 +184,13 @@ def zone() -> dict[str, Any]:
 
 
 def panel_of(d: Device) -> Panel | None:
-    """The frame's panel as people read it. None: it never said its size."""
+    """The frame's panel as people read it. None: it never said its size, or one that cannot be."""
     m = re.fullmatch(r"(\d+)x(\d+)", d.screen)
     if m is None:
         return None
     short, long = sorted((int(m[1]), int(m[2])))
+    if not d.bloomin8 and not makes_sense((short, long)):  # a Bloomin8 frame was asked when it was connected
+        return None
     inks, ppi = (d.pull.inks, d.pull.ppi) if d.pull else (Inks.SIX, 0)
     ppi = ppi or (125 if (short, long) == (480, 800) and inks is not Inks.SIX else PPI.get((short, long), 150))
     return Panel(long, short, inks, ppi) if d.player.orientation == "landscape" else Panel(short, long, inks, ppi)
@@ -258,6 +278,7 @@ class Issue:
     inks: Inks
     settings: str  # what it was made from, to see that people changed something
     given: bool = False  # a frame has been offered it: from now on it stays
+    before: bool = False  # made before its time, since there was no other: made again when that comes
     trouble: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -273,6 +294,7 @@ class Issue:
             Inks(d["inks"]),
             str(d["settings"]),
             bool(d["given"]),
+            bool(d.get("before", False)),
             [str(t) for t in d["trouble"]],
         )
 
@@ -308,6 +330,7 @@ class Editions:
         self._photos: dict[str, list[str]] = {}  # device -> the photos on its latest pages
         self._pushed: dict[str, Pushed] = {}  # device, or "" for every frame
         self._jobs: dict[tuple[str, date], Future[Issue]] = {}
+        self._asked: set[tuple[str, date]] = set()  # the jobs of Show now
         self._failed: dict[tuple[str, date], float] = {}
         self._late: dict[str, date] = {}  # device -> the day it was told to come back for
         self._pool = ThreadPoolExecutor(2, thread_name_prefix="morning-page")
@@ -317,6 +340,14 @@ class Editions:
     # ---- saved ----
 
     def load(self) -> None:
+        self._read()
+        with self._lock:
+            known = {self.path(i) for issues in self._issues.values() for i in issues}
+        for left in [*self._dir.glob("*.png"), *self._dir.glob("*.tmp"), *(self._dir / "sources").glob("*.tmp")]:
+            if left not in known:  # the server was stopped in the middle, or the frame was removed
+                left.unlink(missing_ok=True)
+
+    def _read(self) -> None:
         try:
             data = json.loads((self._dir / "index.json").read_text(encoding="utf-8"))
             if data.get("format") != FORMAT:
@@ -368,12 +399,13 @@ class Editions:
         """For a frame that asks now. Answers within `wait` seconds, also while the page is being made. Then the frame
         is asked to come back once; if there is no page then either, it sleeps until the next one."""
         now = self._clock()
-        day = day_at(now, d.morning.time)
-        until = changes_at(day + timedelta(days=1), d.morning.time)
+        day, up = self._day(d, now)
+        until = changes_at(up + timedelta(days=1), d.morning.time)
         issue = self._ready(d, day)
+        again = issue is not None and ((issue.before and day <= up) or (not issue.given and self._changed(d, issue)))
         with self._lock:
             being_made = (d.id, day) in self._jobs  # again, for Show now
-        if issue is None or being_made or (not issue.given and issue.settings != self._settings(d)):
+        if issue is None or being_made or again:
             try:
                 issue = self._make(d, day).result(self._wait if wait is None else wait)
             except TimeoutError:
@@ -390,11 +422,29 @@ class Editions:
         self._give(issue)
         return Offer("page", until, issue)
 
+    def _day(self, d: Device, now: float, early: float = EARLY) -> tuple[date, date]:
+        """The day whose page a frame that asks now gets, and the day whose page is due. The first is later when it is
+        today's and has not gone up yet, but there is no other page, or it was made before its time."""
+        up, today = day_at(now, d.morning.time, early), datetime.fromtimestamp(now).date()
+        if today <= up:
+            return up, up
+        first = self._ready(d, today)
+        with self._lock:
+            on_it = (d.id, today) in self._asked or (first is not None and (first.before or first.given))
+        return (today if on_it or self._ready(d, up) is None else up), up
+
+    def _changed(self, d: Device, issue: Issue) -> bool:
+        return issue.settings != self._settings(d)
+
     def again(self, d: Device) -> Callable[[], Issue | None]:
         """Show now: starts making today's page again, with what people changed since. Answers how to wait for it: None
         when there is no page at all, and today's as it was when it cannot be made again."""
-        day = day_at(self._clock(), d.morning.time)
-        job = self._make(d, day, again=True)
+        now = self._clock()
+        day = max(day_at(now, d.morning.time), datetime.fromtimestamp(now).date())
+        with self._lock:
+            self._asked.add((d.id, day))
+            job = self._make(d, day, again=True)
+        job.add_done_callback(lambda _: self._asked.discard((d.id, day)))
 
         def wait() -> Issue | None:
             try:
@@ -451,7 +501,15 @@ class Editions:
                 del self._jobs[key]
 
     def _work(self, d: Device, day: date, again: bool) -> Issue:
+        links = d.morning.calendars
         try:
+            return self._print(d, day, again)
+        finally:
+            self.forget_calendars(links)  # if they, or the frame, were removed meanwhile
+
+    def _print(self, d: Device, day: date, again: bool) -> Issue:
+        try:
+            before = day_at(self._clock(), d.morning.time, self._lead()) < day
             panel, settings = panel_of(d), self._settings(d)
             if panel is None:
                 raise ValueError("the size of its panel is not known")
@@ -464,6 +522,7 @@ class Editions:
                 (panel.width, panel.height),
                 panel.inks,
                 settings,
+                before=before,
                 trouble=list(edition.trouble),
             )
             self._dir.mkdir(parents=True, exist_ok=True)
@@ -476,11 +535,16 @@ class Editions:
                 self._failed = {k: t for k, t in self._failed.items() if k[1] >= day} | {(d.id, day): self._clock()}
             raise
         with self._lock:
+            if not any(x is d for x in self._devices.all()):
+                self.path(issue).unlink(missing_ok=True)
+                raise Gone(d.id)
             issues = self._issues.setdefault(d.id, [])
             old = next((i for i in issues if i.day == day), None)
-            if old and old.given and old.fits(panel) and not again:  # a frame took it meanwhile: it stays
+            stays = old and old.given and old.fits(panel) and (before or not old.before)
+            if old and stays and not again:  # a frame took it meanwhile
                 self.path(issue).unlink(missing_ok=True)
                 return old
+            issue.given = old is not None and old.before and old.given  # a frame shows this day already: never go back
             kept = [i for i in issues if i.day != day][1 - KEEP :]
             for i in issues:
                 if i not in kept:
@@ -617,17 +681,17 @@ class Editions:
             self._save()
 
     def _sent(self, device: str) -> tuple[Weather | None, list[Plan] | None, float]:
-        """What was sent for this frame, else for every frame, without events that are too old. Last: since when events
-        that used to come have not, or 0."""
+        """What was sent for this frame, else for every frame, without events that are too old. Last: since when none
+        have come, though they come every hour, or 0."""
         with self._lock:
             sent = [p for p in (self._pushed.get(device), self._pushed.get("")) if p]
         weather = next((p.weather for p in sent if p.weather), None)
         at, events = next(((p.events_at, p.events) for p in sent if p.events is not None), (0.0, None))
         if events is None:
             return weather, None, 0.0
-        if self._clock() - at >= PUSHED_EVENTS_FOR:
-            return weather, None, at if events else 0.0
-        return weather, [e.plan() for e in events], 0.0
+        age = self._clock() - at
+        plans = [e.plan() for e in events] if age < PUSHED_EVENTS_FOR else None
+        return weather, plans, at if age > PUSHES_STOPPED else 0.0
 
     # ---- made ahead ----
 
@@ -656,19 +720,25 @@ class Editions:
             self._wake.wait(CHECK)
             self._wake.clear()
 
+    def _printing(self) -> list[Device]:
+        return [d for d in self._devices.all() if d.has("morning_page") and panel_of(d) is not None]
+
+    def _lead(self) -> float:
+        """How long before the change the pages are made."""
+        return EARLY + AHEAD + EACH * len(self._printing())
+
     def ahead(self) -> list[Future[Issue]]:
         """Starts the pages that are due."""
-        now, out = self._clock(), []
-        printing = [d for d in self._devices.all() if d.player.has("morning_page") and panel_of(d) is not None]
-        for d in printing:
-            day = day_at(now, d.morning.time, EARLY + AHEAD + EACH * len(printing))
+        now, lead, out = self._clock(), self._lead(), []
+        for d in self._printing():
+            day, up = self._day(d, now, lead)
             issue, last_call = self._ready(d, day), changes_at(day, d.morning.time) - FRESH
-            if issue is None:
+            if issue is None or (issue.before and day <= up):
                 due = True
             elif issue.given:
                 due = False
             else:
-                due = issue.settings != self._settings(d) or issue.made < last_call <= now
+                due = self._changed(d, issue) or issue.made < last_call <= now
             if due and now - self._failed.get((d.id, day), 0.0) >= TRY_AGAIN:
                 out.append(self._make(d, day))
         return out
