@@ -163,6 +163,8 @@ Details that matter when changing `sync.py`:
 - An event moved from one linked calendar to another is not a deletion. With `mirror` false only that calendar's own events are shared.
 - A meeting the family is only invited to cannot be changed in the service. An edit of it here stays on the wall, and `problem` says so.
 - An event that cannot be handled, even through a fault of ours, is set aside, counted in `problem` and tried again after 6 hours. The others go on.
+- An event that is copied in a service, our key and all, is an event of its own: the copy has another UID.
+- A changed date here keeps what only the hub has (people, a reminder, a countdown) when the rest of the change is taken back in a service.
 - Extra dates (`RDATE`) and rules finer than daily stay in the calendar's own text, but the wall shows only the rule's dates, or the first date.
 
 ### How often
@@ -197,6 +199,18 @@ A finished login answers `{login, calendars: [{id, name, color, writable}]}`. An
 
 - `new`: not read yet. `ok`: up to date at `synced_at`, except for what `problem` says.
 - `away`: no answer; it tries again by itself. `login`: a person must log in again. `check`: a person must answer.
+
+`problem` is in English. For a page in another language `code` says the same, with numbers in `code_args`; the texts of the states are the page's own:
+
+| `code` | `code_args` | Meaning |
+| --- | --- | --- |
+| `""` | | nothing is wrong |
+| `events` | `{n}` | `n` events are not up to date in the service; `problem` says why |
+| `away` | | no answer, or the service asked us to wait; it tries again by itself |
+| `fault` | | something went wrong in the server; it tries again by itself |
+| `login` | | a person must log in again |
+| `deleted_there`, `deleted_here` | `{n, of}` | `n` of `of` events were deleted in the service, or here: is that right? |
+| `check` | | another question for a person: an older backup was put back |
 
 Beside the fields above an account has `person`, `mirror`, `events` (how many are linked) and `wall_only` (how many the service cannot hold).
 Google needs `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` and, for logging in from a phone, `GOOGLE_RELAY_URL`; Outlook needs `MS_CLIENT_ID`.
@@ -263,5 +277,7 @@ Edits go into an outbox in `localStorage` first, and leave it when the server ha
    With `lines` from the server, a number the camera saw badly is never shown as sure.
    What is called off comes with the title `Avlyst: …` / `Cancelled: …`, the flag `cancelled` and `sure` 0.3 at most.
    The page passes `dateOrder` (`mdy` for the US, `dmy` for other countries) once the holidays' country is chosen, since 3/12 in English can be either.
-   `sure` is also under 0.75 when the name was taken from another line and might belong to another date (flag `name`).
+   `sure` is 0.75 or more only when all the evidence is there (`missing` in `notes.js`): day and month written together, the name in the
+   same sentence or row, one date in it, a weekday that agrees, soon, and no word of moving, calling off, the past or doubt.
+   Everything else is under 0.75 with the reason in `why`; the flag `doubt` means the line may say that it is off or moved.
 3. **The person sees each date beside the line it came from and confirms it. Nothing is saved before that**, however sure the reader is.

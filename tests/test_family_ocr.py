@@ -5,9 +5,11 @@ import shutil
 
 import numpy as np
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-from chairframe.family import ocr
+from chairframe.family import api, ocr
 
 needs_tesseract = pytest.mark.skipif(shutil.which("tesseract") is None, reason="needs tesseract")
 
@@ -107,6 +109,27 @@ def test_nothing_to_read():
     for lang, word in (("nb", "flatt"), ("", "flat")):
         with pytest.raises(ocr.Unreadable, match=word):
             ocr.read(jpeg(Image.new("L", (600, 400), 240)), lang)
+
+
+@needs_tesseract
+def test_the_server_says_what_to_do_about_it(tmp_path):
+    family = api.Family(tmp_path, durable=False)
+    app = FastAPI()
+    app.include_router(family.router)
+    with TestClient(app, base_url="http://192.168.1.13:8090") as c:
+        people = [{"name": "Ida", "color": "#d6336c", "child": False}]
+        setup = {
+            "name": "Hansen",
+            "tz": "Europe/Oslo",
+            "lang": "nb",
+            "week_start": 0,
+            "people": people,
+            "device": "wall",
+        }
+        assert c.post("/api/family/setup", json=setup).status_code == 200
+        blurred = jpeg(page().filter(ImageFilter.GaussianBlur(40)))
+        r = c.post("/api/family/notes?lang=nb", content=blurred, headers={"content-type": "image/jpeg"})
+    assert r.status_code == 422 and "flatt" in r.json()["detail"]
 
 
 def creased(im: Image.Image) -> Image.Image:

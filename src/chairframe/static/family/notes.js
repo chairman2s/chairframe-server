@@ -281,6 +281,10 @@ var Notes = (function () {
     scan(new RegExp('(?:at |from )?' + AP + TO + '(noon|midday|midnight)', 'gi'), function (m) {
       return { from: half(m[1], m[2], m[3]), to: /night/i.test(m[4]) ? 1440 : 720 };
     });
+    scan(new RegExp('(?:at |from )?(\\d{1,2})(?:[:.](\\d\\d))?\\s?' + '(?: ?' + DASH + ' ?|\\s?(?:to|until|till)\\s?)(?:12 )?(noon|midday|midnight)', 'gi'), function (m) {
+      var a = clock(m[1], m[2]), night = /night/i.test(m[3]);
+      return a < 0 ? null : { from: night && a < 720 ? a + 720 : a, to: night ? 1440 : 720 };
+    });
     scan(/(?:at |kl\.? )?(?:12 )?(?:noon|midday)/gi, function () { return { from: 720, to: null }; });
     var KL = '(?:k[lI1i|](?:okk[ae]n?)?\\s?[.:,]?\\s*)(?:ca\\.?\\s*)?';
     // the hour after "kl." must not be the day of a date: "5. kl. 14. januar"
@@ -673,7 +677,23 @@ var Notes = (function () {
 
   var MOVED = /(flytt[a-zæøå]{0,4}|forskyves|utsatt|utsett|utsette|utsetje|postpone|moved|rescheduled|postponed|changed)(?![a-zæøå])/i;
   var CANCELLED = /(avlys(?:t|e|es|ast|ing|ning|er)(?![a-zæøå])|må (?:vi )?(?:dessverre |diverre )?(?:utsette|utsetje)|(?:have|had) to postpone|ny dato (?:kommer|kjem)|new date (?:to|will) (?:follow|be)|(?:to|must|have) cancel(?![a-z])|(?:er |blir |vert |blitt )?innstilt|utgår|går ut(?![a-zæøå])|cancel(?:led|ed|lation)|called off|(?:postponed|utsatt|utsett) (?:until further|på ubestemt|til videre|inntil videre)|(?:blir|vert) (?:det )?(?:dessverre |diverre )?(?:ikke noe|ikkje noko) av|(?:blir|vert|kan|vil) (?:dessverre |diverre )?(?:ikke|ikkje) (?:bli |verte )?(?:gjennomfør|arranger|holdt|avholdt|noe av|noko av)[a-zæøå]*|(?:will not|won't|cannot|can't) (?:now |be )?(?:take place|taking place|go ahead|going ahead|be held|held|happen|run)|no longer (?:take|taking|be|going|happening|on)[a-z ]{0,14})/i;
-  var IF = /(?:^|[^a-zæøå])(?:hvis|dersom|om været|om vêret|ved (?:dårlig|dårleg|mye|mykje)|if|in case|in the event|unless|may be|might be|kan bli|risikerer)(?![a-zæøå])/i;
+  // the same without the usual word: "settes på vent", "faller bort", "is off", "we are unable to hold"
+  var DROPPED = /(på vent(?![a-zæøå])|på is(?![a-zæøå])|(?:faller|fell|går) (?:dessverre |diverre )?(?:bort|ut|vekk)(?![a-zæøå])|dropp(?:es|er|et|ast)|sløyf|stryk(?:es|er)|skrinl|står over|stå over|(?:får|klarer|greier|kan|kommer) (?:vi )?(?:dessverre |diverre )?(?:ikke|ikkje) (?:til(?![a-zæøå]| å)|å |holde|halde|arrangere|gjennomføre|ha |tilby|møtes)|(?:blir|vert) (?:det )?(?:dessverre |diverre )?(?:ingen|inga|ikke|ikkje)[^.!?]*(?:likevel|planlagt|allikevel)|(?:is|are|now|be) off(?![a-z])|scrapped|dropped|shelved|on hold|abandoned|(?:unable|not able) to (?:hold|host|run|offer|go|have|do|put)|(?:can|could) (?:not|no longer) (?:hold|host|run|offer|go|have)|(?:can't|cannot) (?:hold|host|run|offer|go|have)|not (?:be )?(?:going ahead|happening|running|taking place)|skulle (?:ha |egentlig |eigentleg )?(?:vært|vore|hatt|holdt|gått)|(?:was|were) (?:due|supposed|meant|planned|going|originally)|(?:opprinnelig|opphavleg|originally) |call(?:ed|ing)? (?:it |[a-z']+ )?off|(?:won't|will not) be (?:any|a|an|held|able)|(?:ikke|ikkje) (?:nok|mulig|mogleg|råd)|not enough|too few|for få|(?:må|have to|has to) (?:vi )?(?:dessverre )?(?:la |vente|wait|gå over)|en annen gang|ein annan gong|(?:some|an)other (?:time|day)|hopper? over|avblås|skipp(?:ed|ing)|no longer|(?:ikke|ikkje|not) (?:la(?:r|te)? seg |possible to )?(?:gjennomfør|arranger))/i;
+  // the words of a plain announcement, see `announced`
+  var SAYS = /^(?:er det|er vi|er skolen|er barnehagen|blir det|blir vi|vert det|har vi|har skolen|har klassen|skal vi|skal|kommer|kjem|starter|startar|begynner|byrjar|åpner|opnar|feirer|inviterer|arrangerer|holder vi|drar vi|reiser vi|går vi|we have|we are (?:having|going|holding|off to)|we will|we'll|there is|there will be|there's|is|the [a-z]+ (?:opens|starts|begins))(?![a-zæøå])/i;
+  var VERB = /(?:^| )(?:har|hadde|er|var|ble|blei|vart|blir|må|måtte|kan|kunne|skal|skulle|vil|får|fikk|fekk|går|gikk|gjekk|mangler|has|have|had|is|are|was|were|will|must|can|got|did|do|does|went|gets|be)(?![a-zæøå])/i;
+  var PLACE = /^(?:i|på|ved|hos|til|for|fra|frå|med|under|in|at|on|from|to|for|with|by|kl|the main|room|rom|\(|\d)(?![a-zæøå])/i;
+  var DONE = /(?:^| )(?:har|have|has|had|hadde|we've|we'd)(?: [a-zæøå]+ly)? (?:[a-zæøå]*(?:et|tt|dd|ed)|lost|run|been|no|null|mista|avtalt)(?![a-zæøå])/i;
+  // "is", "er": only at the end, or before what a day can be
+  var STATE = /(?:^| )(?:er|is|are|blir|vert)(?= (?!(?:på|den|det|the|on|i|in|at|from|fra|til|to|stengt|stengd|closed|open|åpen|åpent|ope|fri|due|back|holdt|held|scheduled|planned|planlagt|satt|invited|invitert|velkomm?en|velkomne|welcome|no|our|a|an|en|et|ei|vår|dugnad|having|going|holding|visiting|starting|coming|kommende|neste|next|first|første|last|siste)(?![a-zæøå])))/i;
+  var WITHDRAW = /(?:^|[^a-zæøå])(?:stryk|slett|fjern|ignore|delete|remove|cross out|scrap|forget|glem at|disregard)(?![a-zæøå])/i;
+  // a sentence with these says more than when: a reason, a contrast, a wait
+  var TROUBLE = /(?:^|[^a-zæøå])(men|but|however|derfor|difor|fordi|because|grunnet|på grunn av|pga|due to|owing to|dessverre|diverre|unfortunately|regret|sorry|beklager|sykdom|syk|sjuk|ill|illness|vente|wait|senere|seinare|later|måtte|had to|likevel|heller|rather|until further|tidligere|tidlegare|previously|endring|change|changes|changed|nei|usikker|avhengig|depends?|depending|nok|enough|klarte|managed)(?![a-zæøå])/i;
+  var DOUBT = /(?:^|[^a-zæøå])(kanskje|muligens|truleg|trolig|sannsynligvis|vurderer|vurderar|tentativ[a-z]*|foreløpig|førebels|forslag|foreslår|ikke bestemt|ikkje bestemt|håper|vonar|håpar|enten|anten|eller|maybe|perhaps|possibly|probably|may (?!\d)|might|could|provisional(?:ly)?|tbc|to be confirmed|proposed|hope|hoping|either|or|unsure|not (?:yet )?(?:decided|confirmed)|subject to)(?![a-zæøå])/i;
+  var NOT = /(?:^|[^a-zæøå])(ikke|ikkje|ingen|inga|not|no longer|never|aldri|unable|istedenfor|i stedet|i staden|instead|no(?! (?:school|class)))(?![a-zæøå])/i;
+  var CHANGES = /(framskynd|fremskynd|brought forward|put back|pushed (?:back|to)|now (?:on|be)|ny dato|nye datoen|new date|endret|endra|bytte|erstatt|i stedet|i staden|instead)/i;
+  var IS = /(?:^|[^a-zæøå])(er|blir|vert|holdes|haldast|avholdes|arrangeres|arrangerer|arrangerast|inviterer|velkomm?en|gjennomføres|skal|har|drar|går|reiser|feirer|starter|startar|begynner|byrjar|slutter|kommer|kjem|leveres?|is|are|will|starts?|begins?|ends?|reopens?|closes?|due|join|welcome|takes? place|have|return|needs?)(?![a-zæøå])/i;
+  var IF = /(?:^|[^a-zæøå])(?:hvis|dersom|såfremt|så sant|forutsatt|om været|om vêret|ved (?:dårlig|dårleg|mye|mykje)|if|in case|in the event|unless|may be|might be|kan bli|risikerer)(?![a-zæøå])/i;
   var REFERS = /(?:^|[^a-zæøå])(viser til|visar til|vises til|jf\.?|jmf\.?|ref\.|(?:resultat[a-zæøå]*|bilde[a-zæøå]*|bilete|referat|fotografier|results|photos|pictures|minutes|feedback) (?:fra|frå|from|of)|takk(?:er|ar)? for|(?:as|som) (?:we|vi) (?:wrote|said|told|informed|sent|skrev|skreiv|sendte|sa|informerte|meldte)|(?:we|vi) (?:wrote|informed|skrev|skreiv|sendte ut)|(?:skrev|skreiv|sendte) vi|(?:takk|thank you|thanks) (?:til|to) (?:alle|everyone|all)|with reference to|refer(?:s|ring)? to|further to|following (?:the|our|on)|thank you (?:all )?(?:so much |very much )?for|thanks (?:to .{0,40})?for|as (?:discussed|agreed|mentioned)|vedtatt|vedteke|siden|sidan|since|sist|sist oppdatert|last year|i fjor|forrige|førre|last (?:week|month)|earlier letter|brev (?:av|datert)|letter (?:of|dated)|dated|datert)(?![a-zæøå])/i;
   var PAST = /(^|[^a-zæøå])(var|vært|vore|been|ble|blei|vart|hadde|gikk|gjekk|was|were|had|went|took place|enjoyed|raised)(?![a-zæøå])/i;
   // told as something that has been: "vi besøkte", "we welcomed", "den fine turen vi hadde"
@@ -903,11 +923,13 @@ var Notes = (function () {
     // ----------------------------------------------------------------- the date the note was written, and its year
 
     var schoolYear = null, ref = today, refFrom = null;
-    m = /\b(20[2-4]\d)\s?[\/–-]\s?(?:20)?([2-4]\d)\b(?!\s?[-\/.]\d)/.exec(hidden);
-    if (m && +m[1] % 100 + 1 === +m[2]) { schoolYear = +m[1]; }
+    (hidden.match(/\b20[2-4]\d\s?[\/–-]\s?(?:20)?[2-4]\d\b(?!\s?[-\/.]\d)/g) || []).forEach(function (q) {
+      var y0 = +q.slice(0, 4);
+      if (y0 % 100 + 1 === +q.slice(-2) && dayOf(y0 + 1, 7, 31) >= today && schoolYear === null) { schoolYear = y0; } // not one that is over
+    });
     var springYear = null;
     m = /(?:våren|vår|vårhalvåret|spring(?: term)?|haust(?:en)?|høsten|høst|autumn(?: term)?|fall)\s(20[2-4]\d)/i.exec(hidden);
-    if (m) { springYear = +m[1]; }
+    if (m && +m[1] >= parts(today).y) { springYear = +m[1]; }
 
     function outside(x) { // the rest of the lines the mention is on
       return (hidden.slice(starts[x.line], x.i) + ' \u0002 ' + hidden.slice(x.e, starts[x.lastLine] + lines[x.lastLine].length));
@@ -1594,7 +1616,7 @@ var Notes = (function () {
         };
         n = nth(x.year ? x.year.y : parts(ref).y);
         if (!x.year && n < ref) { n = nth(parts(ref).y + 1); }
-        if (REFERS.test(left)) { return; }
+        if (REFERS.test(left) || s) { return; } // the stated date counts
         f = start(x);
         f.sure = 0.8;
         f.day = f.last = n;
@@ -1791,6 +1813,7 @@ var Notes = (function () {
     function off(x, same, at) {
       var a = x.sentence[0], b = x.sentence[1], whole = hidden.slice(a, b), part, next, n;
       if (IF.test(whole) || /(?:^|\s)(?:ikke|ikkje|not)(?: [a-zæøå]+)? (?:avlyst|cancelled|canceled)/i.test(whole)) { return false; }
+      if (same.length < 2 && DROPPED.test(whole)) { return true; }
       if (CANCELLED.test(whole)) {
         if (same.length < 2) { return true; }
         part = hidden.slice(x.e, same[at + 1] ? same[at + 1].i : b).split(/(?:^|[\s,;])(?:men|but|og|and|ny|new|i stedet|istedenfor|instead)\s/i)[0];
@@ -1801,10 +1824,19 @@ var Notes = (function () {
       }
       next = hidden.slice(b, blockEnd(x.e)).split(/[.!?](?:\s|$)/)[0];
       if (!/[A-Za-z]{3}/.test(next)) { n = blockLast(x.lastLine) + 1; next = lines[n] && !(used[n] || []).length ? lines[n] : ''; }
-      if (CANCELLED.test(next) && !IF.test(next) && next.length < 120 && /^\W*(?:den|det|dette|denne|it|this|møtet|turen|arrangementet|festen|the (?:event|trip|meeting|party)|er|is|avlyst|cancelled|canceled|dessverre|diverre|unfortunately|sorry|vi må|we have)(?![a-zæøå])/i.test(next)) { return true; }
+      if ((CANCELLED.test(next) || DROPPED.test(next)) && !IF.test(next) && next.length < 120 && /^\W*(?:den|det|dette|denne|it|this|møtet|turen|arrangementet|festen|the (?:event|trip|meeting|party)|er|is|avlyst|cancelled|canceled|dessverre|diverre|unfortunately|sorry|vi må|we have)(?![a-zæøå])/i.test(next)) { return true; }
       n = blockFirst(x.line) - 1;
       while (n >= 0 && !lines[n].trim()) { n--; }
       return n >= 0 && /^\W*(?:avlyst|avlysing|cancelled|canceled|cancellation|utgår)\W*$/i.test(lines[n]);
+    }
+
+    // "Moved from 14 to 21 January", "it should have been on the 14th, but will be on the 21st": is this the old date?
+    function old(x, same, at) {
+      var a = x.sentence[0], b = x.sentence[1], whole = hidden.slice(a, b), prev = at ? same[at - 1].e : a, before = hidden.slice(prev, x.i), changed = MOVED.test(whole) || CHANGES.test(whole) || DROPPED.test(whole);
+      if (!changed || IF.test(whole) || ARRANGED.test(whole) && same.length < 2 && !MOVED.test(whole)) { return false; }
+      var into = /(?:^|[^a-zæøå])(?:til|to|on|blir|er|is|på|ny dato|new date|instead|i stedet|now)(?: (?:den|the|er|is|på|on|i stedet|heller|now|nå|no|instead))*[\s:]*$/i.test(before);
+      if (same.length < 2) { return MOVED.test(whole) && !/(?:^|[^a-zæøå])(?:til|to|ny dato(?: er| blir)?|new date(?: is)?)[\s:]*(?:den |the )?$/i.test(before) && (MOVED.test(hidden.slice(x.e, b)) || /(?:fra|frå|from)\s*(?:den |the )?$/i.test(before)); }
+      return at < same.length - 1 && !(into && (MOVED.test(before) || CHANGES.test(before)));
     }
 
     function headFor(x) { // is it the first date below its heading?
@@ -1876,9 +1908,15 @@ var Notes = (function () {
         if (verb) { s += ' ' + verb[1]; }
       }
       if (BRING.test(s) && BRING.exec(s).index < 2 && /^(?:the )?(?:turen?|trip|festen?|party|møtet?|meeting|arrangementet?|event)$/i.test(left)) { s = left; }
+      if (!f.shifted && !off(x, same, at) && x.kind === 'dates' && x.items.length === 1 && same.indexOf(x) >= 0 && old(x, same.filter(function (y) { return y.kind === 'dates'; }), same.filter(function (y) { return y.kind === 'dates'; }).indexOf(x))) {
+        m = MOVED.exec(s) || CHANGES.exec(s) || DROPPED.exec(s);
+        if (m && m.index > 4 && good(clean(s.slice(0, m.index)))) { s = clean(s.slice(0, m.index)); }
+        note(f, 'cancelled', -0.3, 'Den gamle datoen: noe er flyttet.', 'The old date: something was moved.');
+        return tell('Flyttet: ', 'Moved: ') + big(s);
+      }
       if (!f.shifted && off(x, same, at)) {
         s = uncancel(s);
-        m = CANCELLED.exec(s);
+        m = CANCELLED.exec(s) || DROPPED.exec(s);
         if (m && m.index > 4 && good(clean(s.slice(0, m.index)))) { s = clean(s.slice(0, m.index)); }
         if (CANCELLED.test(s) && s.split(' ').length < 3 && new RegExp('[' + LET + ']{4}').test(left) && !CANCELLED.test(left)) { s = left; }
         s = s.replace(/^\W*(?:avlyst|cancelled|canceled|avlysing)\W+(?=\S)/i, '').replace(/ (?:er |blir |is |will be |has been )?(?:dessverre |diverre |unfortunately )?(?:avlyst|cancelled|canceled)$/i, '');
@@ -2039,7 +2077,7 @@ var Notes = (function () {
     var items = found.map(function (f) {
       f.before = before;
       var x = f.x, title = titleFor(x, f), c = timeFor(x, f), all = true, a = iso(f.day), b = iso(f.last + 1), n, ls = [], extra = bringFor(x);
-      if (f.flags.indexOf('deadline') < 0 && f.flags.indexOf('title') < 0 && !(before && weak(title.split(':')[0])) && f.flags.indexOf('told') < 0) { before = title.replace(/^(?:Avlyst|Cancelled): /, ''); }
+      if (f.flags.indexOf('deadline') < 0 && f.flags.indexOf('title') < 0 && !(before && weak(title.split(':')[0])) && f.flags.indexOf('told') < 0) { before = title.replace(/^(?:Avlyst|Cancelled|Flyttet|Moved): /, ''); }
       if (c && f.day === f.last) {
         all = false;
         if (c.guess) { note(f, 'clock', 0.8, 'Klokkeslettet er lest som ' + stamp(0, c.from).slice(11) + '.', 'The time was read as ' + stamp(0, c.from).slice(11) + '.'); }
@@ -2115,6 +2153,94 @@ var Notes = (function () {
       function lastOf(n) { while (n + 1 < lines.length && lines[n + 1].trim()) { n++; } return n; }
     })();
 
+    // Sure needs all of the evidence below. `sure` from before the gate only orders what is unsure.
+    // → '' when everything is there, or else what is missing
+    function missing(it, f) {
+      var x = f.x, d = x.items && x.items[0], a = x.sentence[0], b = x.sentence[1], said = hidden.slice(a, b), here = text.slice(a, b);
+      var row = hidden.slice(starts[x.line], starts[x.lastLine] + lines[x.lastLine].length), around = near(a, b), one = x.items && x.items.length === 1, span = x.items && x.items.length === 2 && x.items[1].range;
+      var dates = mentions.filter(function (y) { return y.kind === 'dates' && !y.written && !y.skip; });
+      var others = mentions.some(function (y) { return y !== x && y.i < b && y.e > a; });
+      // the date itself: day and month together, read without a guess
+      if (x.kind !== 'dates' || !(one || span) || x.weekOf || x.weekSpan || x.weekNo || x.maybeTime || x.maybeWritten) { return 'day'; }
+      if (x.items.some(function (e) { return e.fixed || e.monthFixed || e.spaced || e.broken || e.wdFixed || e.a && !known(e, f); })) { return 'day'; }
+      if (d.wd !== null && !f.fits) { return 'weekday'; }
+      if (f.flags.some(function (g) { return !/^(?:deadline|programme|order-by-weekday)$/.test(g); }) || it.flags.indexOf('name') >= 0) { return 'flag'; }
+      // the year: the next time this day comes, soon
+      if (f.day < today || f.day - today > 300 || !d.y && nearest(parts(f.day).m, parts(f.day).d, today).next !== f.day) { return 'year'; }
+      if (place(x.line).top < 3 && /(?:^|\n)\W*(?:til stede|tilstede|present|attendees|fraværende|referent|absent)\s*:/i.test(text)) { return 'told'; } // minutes
+      // one thing in the sentence, and its name there
+      if (/^(?:the )?(?:next one|next|neste|neste gang|next time|det|this)$/i.test(it.title)) { return 'name'; }
+      if (others) { return 'several'; }
+      if (!inside(it.title.replace(/^(?:Frist|Deadline): /, ''), here) && !under(x, dates)) { return 'name'; }
+      if (NOT.test(said) || TROUBLE.test(said)) { return 'doubt'; }
+      // it is announced: not told, doubted, denied, moved or called off, here or beside it
+      if (PAST.test(said) || TOLD.test(said) || REFERS.test(said) || IF.test(said) || DOUBT.test(said) || /\?/.test(said) || ISSUE.test(said) && !d.y && x.line < 2) { return 'told'; }
+      if ([said, around[0], around[1]].some(function (q) { return !IF.test(q) && !/(?:kan|may|might) (?:[a-zæøå]+ )?(?:bli|be)(?![a-z])/i.test(q) && (CANCELLED.test(q) || DROPPED.test(q) || MOVED.test(q) || CHANGES.test(q)); })) { return 'moved'; }
+      if (!announced(x, a, b)) { return 'doubt'; }
+      if (!(d.wd !== null || span || IS.test(said) || EVENTISH.test(it.title) || !it.all_day || rows(x))) { return 'told'; }
+      if (place(x.line).top < 2 && dates.length > 1 && it.all_day && !EVENTISH.test(it.title) && !IS.test(said) && !rows(x)) { return 'written'; } // the head of a letter?
+      if (place(x.line).top < 3 && /^\W*[A-ZÆØÅ][a-zæøå]+,\s*(?:den )?$/.test(hidden.slice(starts[x.line], x.i)) && it.all_day) { return 'written'; } // "Oslo, 3. januar"
+      // nothing in the way the note is laid out had to be interpreted
+      if (gridRows > 1 || /\|.*\||\S {3,}\S.* {3,}\S/.test(row) || weekAt[x.line] && weekAt[x.line].x !== x && weekAt[x.line].x.kind === 'week' || monthAt[x.line] && monthAt[x.line].m !== parts(f.day).m) { return 'layout'; }
+      if (/(?:^|[^a-zæøå])(?:hver|kvar|every|each|annenhver|ukentlig|weekly|monthly|månedlig|from now|week (?:commencing|beginning)|w\/c)(?![a-zæøå])/i.test(said) || one && /(?:fra og med|frå og med|f\.? ?o\.? ?m)/i.test(said)) { return 'repeats'; }
+      // and its time from the same sentence, or the only one there is
+      if (f.later && f.flags.indexOf('programme') < 0 && !(dates.length === 1 && times.length === 1)) { return 'time'; }
+      return '';
+    }
+    function known(e, f) { return lang === 'nb' || e.sep === '.' || e.a > 12 || e.b > 12 || e.a === e.b || orderSure || !!opt.dateOrder || f.flags.indexOf('order-by-weekday') >= 0; }
+    function inside(name, where) {
+      var there = ' ' + where.toLowerCase().replace(/[^a-zæøåéö0-9]+/g, ' ') + ' ';
+      return name.toLowerCase().replace(/[^a-zæøåéö0-9]+/g, ' ').trim().split(' ').every(function (q) { return there.indexOf(' ' + q + ' ') >= 0; });
+    }
+    // Do the words around the date have the shape of an announcement? "X, Thursday 14 January at 6 in the hall", "X is on …",
+    // "On … we have X". A verb that is not known here may say anything ("… fell through", "… ryker"), so the answer is no.
+    function announced(x, a, b) {
+      var i, whole = hidden.slice(a, b).split('');
+      times.forEach(function (t) { for (i = Math.max(t.i, a); i < Math.min(t.e, b); i++) { whole[i - a] = ' '; } });
+      whole = whole.join('').replace(/\u0002/g, ' ');
+      var before = whole.slice(0, x.i - a).replace(/^[^a-zæøå0-9]+/i, '').replace(/\s+/g, ' ').trim();
+      var after = whole.slice(x.e - a).replace(/\s+/g, ' ').replace(/^[ .]+/, '').replace(/[ .!]+$/, '');
+      var label = /^[,:;(–—|*-]/.test(after), rest = after.replace(/^[^a-zæøå0-9]+/i, '');
+      if (WITHDRAW.test(before)) { return false; }
+      if (/^(?:(?:on|på|den|the|husk|remember|reminder|påminnelse|dato|date|når|when|and|og)[ :,]*)*$/i.test(before)) { // the date comes first
+        return !rest || SAYS.test(rest) || !VERB.test(rest.split(' ').slice(0, 8).join(' '));
+      }
+      if (DONE.test(before) || STATE.test(before.replace(/^(?:det (?:er|blir|vert)|there (?:is|are)) /i, ''))) { return false; }
+      return !rest || (label ? !VERB.test(rest.split(' ').slice(0, 2).join(' ')) : PLACE.test(rest));
+    }
+    function near(a, b) { // the sentence before and the one after
+      var before = hidden.slice(0, a).trim().split(/[.!?]\s+|\n/), after = hidden.slice(b).trim().split(/[.!?]\s+|\n/);
+      return [before[before.length - 1], after[0]];
+    }
+    function rows(x) { // one of several lines of the same shape
+      return mentions.filter(function (y) { return y !== x && y.kind === 'dates' && y.line !== x.line && Math.abs(filled.indexOf(y.line) - filled.indexOf(x.line)) === 1 && /^\W*$/.test(hidden.slice(starts[y.line], y.i)) === /^\W*$/.test(hidden.slice(starts[x.line], x.i)); }).length > 0;
+    }
+    function under(x, dates) { // alone on its line, right below its name, and the only date in that paragraph or note
+      var n = blockFirst(x.line) - 1, top, end = x.lastLine;
+      if (mentions.length > 1) {
+        for (top = x.line; top > 0 && lines[top - 1].trim(); top--) { /* to the top of the paragraph */ }
+        while (end + 1 < lines.length && lines[end + 1].trim()) { end++; }
+        if (top !== n || mentions.some(function (y) { return y !== x && y.line >= top && y.line <= end; })) { return false; }
+      } else { while (n >= 0 && !lines[n].trim()) { n--; } }
+      return n >= 0 && !!lineTitle(n) && lines[n].trim().split(/\s+/).length < 8 && !/[.,;]\s*$/.test(lines[n]) && !(n && EVENTISH.test(clean(lines[n - 1]))) && !PLAN.test(lines[n]) && !IF.test(lines[n]) && !MOVED.test(lines[n]) && !good(clean(without(starts[x.line], starts[x.lastLine] + lines[x.lastLine].length)));
+    }
+    var REASON = {
+      day: ['Dagen er ikke skrevet helt ut.', 'The day is not written out in full.'], weekday: ['Sjekk ukedagen.', 'Check the weekday.'], flag: ['Sjekk datoen.', 'Check the date.'],
+      year: ['Sjekk året.', 'Check the year.'], several: ['Flere datoer er nevnt sammen.', 'Several dates are named together.'], name: ['Navnet er tatt fra en annen linje.', 'The name comes from another line.'],
+      doubt: ['Les linjen: noe kan være avlyst, flyttet eller avhengig av noe.', 'Read the line: something may be off, moved or depend on something.'],
+      told: ['Det er ikke sikkert dette er en ny avtale.', 'This may not be a new event.'], moved: ['Noe er flyttet eller avlyst i nærheten.', 'Something near it was moved or called off.'],
+      written: ['Dette kan være datoen notatet ble skrevet.', 'This may be the date the note was written.'], layout: ['Oppsettet på lappen måtte tolkes.', 'The layout of the note had to be interpreted.'],
+      repeats: ['Dette kan gjelde flere dager.', 'This may be about more than one day.'], time: ['Klokkeslettet står et annet sted.', 'The time is from another place in the note.']
+    };
+    items.forEach(function (it, k) {
+      var what = missing(it, found[k]);
+      it.gate = what;
+      if (what === 'doubt') { it.flags.push('doubt'); }
+      if (!what) { it.sure = found[k].fits ? 0.95 : 0.9; return; }
+      it.sure = Math.min(it.sure, 0.7);
+      if (!it.why.some(function (q) { return !/(lest som|read as|når det slutter|when it ends)/.test(q); })) { it.why.push(tell(REASON[what][0], REASON[what][1])); }
+    });
+
     // "14/1 eller 15/1": only one of them is right
     items.forEach(function (it, k) {
       var x = found[k].x, near = found.some(function (g) {
@@ -2131,11 +2257,13 @@ var Notes = (function () {
     // how clearly the photo showed the line, when the server says so
     if (opt.seen) {
       // a good photo gives 95 or more; under 92 words and digits at the edge are lost without a trace
-      var page = opt.seen.reduce(function (sum, l) { return sum + l.conf; }, 0) / opt.seen.length;
+      var confs = opt.seen.map(function (l) { return l.conf; }).sort(function (q, w5) { return q - w5; }), page = confs[confs.length >> 1]; // the middle line
       items.forEach(function (it, k) {
         var x = found[k].x, worst = 100;
         opt.seen.forEach(function (l) { if (l.n >= x.line && l.n <= x.lastLine) { worst = Math.min(worst, l.digits >= 0 ? l.digits : l.conf); } });
-        if (page < 92 && worst >= 80) {
+        // on a poor photo the end of a line is what gets lost: "January 1" was "January 15"
+        var end = x.items && x.items[x.items.length - 1], cut = !!end && !!(end.monthFirst || end.a) && /^\W*$/.test(hidden.slice(x.e, starts[x.lastLine] + lines[x.lastLine].length));
+        if (page < 92 && worst >= 80 && (page < 75 || worst < 85 || cut)) {
           it.sure = Math.min(it.sure, 0.7);
           it.flags.push('unclear');
           it.why.push(tell('Bildet er utydelig. Noe kan mangle.', 'The photo is not clear. Something may be missing.'));
@@ -2168,7 +2296,7 @@ var Notes = (function () {
       hit.sure = Math.max(hit.sure, Math.min(it.sure, 0.97));
       it.lines.forEach(function (n) { if (hit.lines.indexOf(n) < 0) { hit.lines.push(n); } });
     });
-    out.forEach(function (o) { delete o.last; });
+    out.forEach(function (o) { delete o.last; if (!opt.debug) { delete o.gate; } });
     return out;
   }
 
@@ -2179,6 +2307,7 @@ var Notes = (function () {
       today: /^\d{4}-\d\d-\d\d/.test(opt.today || '') ? opt.today : now.getFullYear() + '-' + two(now.getMonth() + 1) + '-' + two(now.getDate()),
       lang: opt.lang || '',
       dateOrder: opt.dateOrder || '',
+      debug: !!opt.debug,
       seen: opt.lines && opt.lines.length ? opt.lines : null
     });
   }
