@@ -132,8 +132,34 @@ def test_a_second_time_is_written_without_its_mark() -> None:
     assert stress.convert("2027-10-31T02:30*", "Europe/Oslo", "Europe/Oslo") == "2027-10-31T02:30*"
 
 
-def test_a_skipped_start_is_read_as_each_side_shows_it() -> None:
-    """docs/family.md: here the end moves with it, in a service's app it does not."""
-    e = stress.Ev("1", "#1", "", "", "2027-03-28T02:15", "2027-03-28T04:15", "Europe/Oslo", "FREQ=WEEKLY;COUNT=2")
-    assert [b - a for a, b, *_ in e.occurrences()] == [120, 120]
-    assert [b - a for a, b, *_ in e.occurrences(shown=True)] == [60, 120]
+def lengths(way: str, start: str, end: str, rule: str = "FREQ=WEEKLY;COUNT=3") -> tuple[list[int], list[int]]:
+    """Of each date, in minutes: here, and as the service may show it."""
+    e = stress.Ev("1", "#1", "", "", start, end, "Europe/Oslo", rule, way=way)
+    here, there = ([b - a for a, b, *_ in e.occurrences(shown)] for shown in (False, True))
+    return here, there
+
+
+def test_a_skipped_start_as_each_side_may_show_it() -> None:
+    """Of Google and Outlook nobody knows; of a calendar file RFC 5545 says it, in 3.3.5 and 3.8.5.3."""
+    middle, first = ("2027-03-21T02:15", "2027-03-21T04:15"), ("2027-03-28T02:15", "2027-03-28T04:15")
+    assert lengths("alone", *middle) == ([120, 120, 120], [120, 60, 120])
+    assert lengths("alone", *first) == ([120, 120, 120], [60, 120, 120])
+    assert lengths("exact", *middle) == ([120, 120, 120], [120, 120, 120])
+    assert lengths("exact", *first) == ([120, 120, 120], [60, 60, 60])
+
+
+def test_a_date_during_which_the_clocks_change() -> None:
+    assert lengths("alone", "2027-03-21T01:00", "2027-03-21T06:00") == ([300, 240, 300], [300, 240, 300])
+    assert lengths("exact", "2027-03-21T01:00", "2027-03-21T06:00") == ([300, 240, 300], [300, 300, 300])
+
+
+def test_an_invitation_to_a_series_has_the_date_it_starts_on(
+    house: stress.House, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Microsoft Graph: `startDate` must be the same as the event's `start`. 00:30 in Oslo is the day before in UTC."""
+    monkeypatch.setattr(house.maker, "span", lambda **_: ("2027-10-31T00:30", "2027-10-31T02:30*"))
+    monkeypatch.setattr(house.r, "random", lambda: 0.1)
+    monkeypatch.setattr(house.r, "sample", lambda *_: ["outlook"])
+    house.invite()
+    (e,) = house.outlook.events.values()
+    assert e.recurrence and e.recurrence["range"]["startDate"] == "2027-10-31" == e.start.date().isoformat()

@@ -175,15 +175,21 @@ def on_date(start: str, end: str, day: str) -> tuple[str, str]:
 
 
 @lru_cache(20_000)
-def spans(
-    rule: str, start: str, end: str, tz: str, first_counts: bool, shown: bool = False
-) -> dict[str, tuple[Any, Any]]:
-    """Each date of the pattern, and when it begins and ends in absolute time. `shown`: as the app of a calendar
-    service has it, which moves a start that is skipped without its end."""
+def spans(rule: str, start: str, end: str, tz: str, first_counts: bool, shown: str = "") -> dict[str, tuple[Any, Any]]:
+    """Each date of the pattern, and when it begins and ends in absolute time. Empty: as docs/family.md has it here.
+
+    `shown`: as a calendar service may have it. "alone": the start and the end of a date are each that time of day, so
+    a start that is skipped is later without its end. Neither Google nor Microsoft says so, or anything else.
+    "exact": a calendar file. DTSTART and DTEND are each a moment (RFC 5545, 3.3.5), and "the same exact duration will
+    apply to all the members" (3.8.5.3). A skipped start is a date like the others (3.3.10 with erratum 4271)."""
     out = {}
+    long = absolute(end, tz) - absolute(start, tz) if shown == "exact" and len(start) > 10 else -1
     for d in pattern(rule, start, tz, first_counts):
         a, b = on_date(start, end, d)
-        out[d] = span(settled(a, tz), settled(b, tz), tz) if shown else span(a, b, tz)
+        if long >= 0:
+            out[d] = absolute(a, tz), absolute(a, tz) + long
+        else:
+            out[d] = span(settled(a, tz), settled(b, tz), tz) if shown else span(a, b, tz)
     return out
 
 
@@ -252,6 +258,7 @@ class Ev:
     dates: dict[str, dict[str, str] | None] = field(default_factory=dict)
     strays: list[dict[str, str]] = field(default_factory=list)  # shown, at a date the pattern has not
     first_counts: bool = True
+    way: str = "alone"  # see `spans`: how the app it is in shows its dates, when it is a service's
 
     @property
     def mark(self) -> str:
@@ -259,7 +266,7 @@ class Ev:
         return m[0] if m else f"?{self.title[:20]}"
 
     def spans(self, shown: bool = False) -> dict[str, tuple[Any, Any]]:
-        return spans(self.rule, self.start, self.end, self.tz, self.first_counts, shown)
+        return spans(self.rule, self.start, self.end, self.tz, self.first_counts, self.way if shown else "")
 
     def occurrences(self, shown: bool = False) -> list[tuple[Any, ...]]:
         """(start, end, title, place, notes) of everything a person sees."""
@@ -534,7 +541,8 @@ def read_ics(i: str, text: str) -> Ev:
     start, tz = _ics_when(*m["DTSTART"][0])
     tz = tz or HOME
     start = start if "RRULE" in m or len(start) == 10 else settled(start, tz)
-    e = Ev(i, *texts(m), start, when(m, "DTEND", tz), tz, m["RRULE"][0][1] if "RRULE" in m else "")
+    e = Ev(i, *texts(m), start, when(m, "DTEND", tz), tz, m["RRULE"][0][1] if "RRULE" in m else "",
+           way="exact")  # fmt: skip
     if not e.rule:
         assert len(all_) == 1, text
         return e
@@ -1823,6 +1831,9 @@ class House:
         )
         if self.r.random() < 0.3:
             e.rule = "FREQ=WEEKLY;COUNT=5"
+            # A series has the times of its own zone. Graph wants its `startDate` to be the date of `start`, in the
+            # event's zone, and the second of two times could only be sent in UTC, where that can be the day before.
+            e.start, e.end = clean(start), clean(end)
         uid = f"{self.marks}-invite@example.org"
         self.oracle.shared.add(e.mark)
         self.counts["invitations"] += 1
@@ -2056,14 +2067,21 @@ class House:
                 out.append(("only here" if a else "only there", mark, f"not in {service if a else 'the hub'}"))
             elif (x := seen(a)) == (app := seen(b, True)):
                 pass
-            elif x == (y := seen(b)):  # the wall moves the end of a skipped start with it, this app does not
-                self.differ[f"{service}: a date of a series on a night that skips its start ends at another time"] += (
-                    app - x
-                ).total()
+            elif x == (y := seen(b)):  # the same series, of which the app may show a date longer or shorter
+                self.differ[f"{service}: {self.why(b)}"] += (app - x).total()
             else:
                 less, more = sorted((x - y).elements(), key=str)[:3], sorted((y - x).elements(), key=str)[:3]
                 out.append(("different", mark, f"{service}: the hub has {less}, {service} {more}"))
         return out
+
+    @staticmethod
+    def why(events: list[Ev]) -> str:
+        if events[0].way == "alone":
+            return "a date that is skipped may end an hour earlier than here (no rule is documented)"
+        for e in events:
+            if absolute(e.end, e.tz) - absolute(e.start, e.tz) != int(length(e.start, e.end).total_seconds()) // 60:
+                return "a series from a night the clocks change has another length on all its dates (RFC 5545, 3.8.5.3)"
+        return "a date during which the clocks change ends at another time (RFC 5545, 3.8.5.3)"
 
     def look_at_wall(self, hub: list[Ev]) -> list[tuple[str, str, str]]:
         """What the wall shows, against what is in the records, for some two months."""
@@ -2211,7 +2229,7 @@ def summary(families: list[dict[str, Any]]) -> dict[str, Any]:
         "counts": total("counts"),
         "did not fit (event-rounds)": total("unfit"),
         "lost or left by what a service does (limits)": total("limits"),
-        "not the same on a night the clocks change (event-rounds)": total("differ"),
+        "differ: dates another length there, by the clocks (counted each round)": total("differ"),
         "identical everywhere": not any(f["wrong"] or f.get("limits") or f.get("differ") for f in families),
         "requests": total("requests"),
         "seconds": sum(f["seconds"] for f in families),
