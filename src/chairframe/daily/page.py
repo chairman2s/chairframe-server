@@ -449,7 +449,7 @@ SETTINGS = (
 
 def _meta(s: Sheet, plan: Plan, width: int, px: int, lines: int = 1) -> list[list[tuple[Line, str]]]:
     """Whose plan, and where: "Emma  Bjølsen skole". With more lines a long place goes under the name."""
-    who = _wrap(plan.who, STRONG, px, width // 2)
+    who = _names(plan.who, px, width // 2)
     first = [(who[0], plan.ink)] if who else []
     room = width - (who[0].width + px // 2 if who else 0)
     place = _wrap(plan.place, SANS, px, room)
@@ -536,13 +536,26 @@ def _times(s: Sheet, plan: Plan) -> int:
     return s.count.get(plan, 1)
 
 
+def _names(who: str, px: int, width: int) -> list[Line]:
+    """Whose a plan is, on one line. Nobody who shares it is cut away: "Emma, Jonas", "E. J.", "Emma +1"."""
+    got = _wrap(who, STRONG, px, width)
+    people = [x for x in (x.strip() for x in _clean(who, STRONG)[0].split(",")) if x]
+    if len(people) < 2 or not got or not got[0].whole:
+        return got
+    short, rest = _initials(who), f" +{len(people) - 1}"
+    if len(set(short.split())) == len(people) and _wide(short, STRONG, px) <= width:
+        return [Line(short, STRONG, px)]
+    first = _wrap(people[0], STRONG, px, width - _wide(rest, STRONG, px))
+    return [replace(first[0], text=first[0].text + rest)] if first else got
+
+
 def _whose(s: Sheet, plan: Plan, px: int, room: int, names: str) -> Line | None:
     """The name at the end of a plan on one line; none when only a stump of it would fit."""
     if names in (LEGEND, NONE):
         return None
     if names == INITIAL:
         return Line(_initials(plan.who), STRONG, px) if _initials(plan.who) else None
-    name = next(iter(_wrap(plan.who, STRONG, px, room // 4)), None)
+    name = next(iter(_names(plan.who, px, room // 4)), None)
     return None if name and name.whole and len(name.text) < 6 else name
 
 
@@ -2039,6 +2052,8 @@ def _poster_wide(s: Sheet) -> None:
     need = _wide_enough(s, s.h)  # a photo that lies takes a wider place
     if n <= FEW and need > s.w * (0.5 if n <= 3 else 0.45):
         raise _WrongShape
+    if need > s.w * 0.45 and n > FEW:  # a panorama leaves no room for so many plans
+        return _timetable(s, look)
     for pw in (340,) if not n else (310 if n <= 3 else 290, 262) if n <= FEW else (262,):
         pw = max(need, min(u(pw), round(s.w * (0.4 if n else 0.44))))
         x0, x1 = pw + u(24), s.w - u(20)

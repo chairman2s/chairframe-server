@@ -472,6 +472,32 @@ def test_no_title_is_cut_while_there_are_free_lines(name, quick_pictures):
             assert max(map(len, gaps), default=0) < 2.3 * 1.36 * (y1 - y0), (n, p)
 
 
+@pytest.mark.parametrize("name", PANELS)
+def test_a_panorama_never_breaks_the_page(name, tmp_path, quick_pictures, caplog):
+    Image.effect_noise((1500, 200), 60).convert("RGB").save(tmp_path / "wide.png")
+    for n in (0, 1, 3, 5, 6, 7, 9, 13):
+        check(page.render(e := quiet(n, photo=Photo(tmp_path / "wide.png")), PANELS[name]), e, PANELS[name])
+    assert not caplog.records
+
+
+def test_nobody_is_cut_from_a_plan_they_share(quick_pictures):
+    def said(who: str, width: int) -> str:
+        return page._names(who, 20, width)[0].text
+
+    assert said("Emma, Jonas", 400) == "Emma, Jonas"
+    assert said("Emma, Jonas", 90) == "E. J."
+    assert said("Emma, Erik", 90) == "Emma +1"
+    assert said("Emma, Erik, Eva", 90) == "Emma +2"
+    assert said("Bartholomeus", 90).endswith("…")
+    for name, panel in PANELS.items():
+        e = quiet(7)
+        e.plans[2:3] = [replace(e.plans[2], who=w) for w in ("Bestemor Solveig", "Bestefar Trygve")]
+        made = page.render(e, panel)
+        check(made, e, panel)
+        cut = [p.text for p in made.placed if p.text.startswith("Bestemor") and p.text.endswith("…")]
+        assert not cut, (name, cut)
+
+
 def test_the_same_plan_is_told_once(quick_pictures):
     def titles(*plans, panel="bloomin8-13"):
         made = page.render(Edition(DAY, at(DAY, 5.5), plans=list(plans)), PANELS[panel])
