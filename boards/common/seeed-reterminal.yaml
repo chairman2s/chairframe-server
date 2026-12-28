@@ -1,0 +1,33 @@
+# What the reTerminal E1002 and E1004 have in common.
+packages:
+  button: !include button.yaml
+
+logger:
+  hardware_uart: UART0  # its USB goes through a serial chip
+
+spi:
+  clk_pin: GPIO7
+  mosi_pin: GPIO9
+
+switch:
+  - platform: gpio
+    id: battery_meter
+    pin: GPIO21
+    restore_mode: ALWAYS_OFF
+    internal: true
+
+sensor:
+  - platform: adc
+    id: battery_adc
+    pin: GPIO1
+    attenuation: 12db
+    update_interval: never
+    internal: true
+
+chairframe:
+  battery: !lambda |-
+    id(battery_meter).turn_on();
+    delay(10);
+    const float volts = id(battery_adc).sample() * 2;  // through a divider
+    id(battery_meter).turn_off();
+    return volts;

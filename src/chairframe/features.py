@@ -19,21 +19,33 @@ TITLES = {DeviceType.EO1: "EO1", DeviceType.LCD: "LCD frame", DeviceType.EINK: "
 USUAL_SIZE: dict[DeviceType, tuple[int, int]] = {DeviceType.EO1: (1080, 1920)}
 
 # What GET /api/ui/info says this server can do (docs/web-api.md). Add a name when a feature ships; never rename one.
-SERVER_FEATURES = ("sizes", "shape", "title")
+SERVER_FEATURES = ("sizes", "shape", "title", "morning_page")
 
 # In the order the web UI shows them. "dashboard" is an address; the others are on or off.
-FEATURES = ("videos", "living", "special_days", "notifications", "clock", "weather", "night", "dashboard")
+FEATURES = (
+    "videos",
+    "living",
+    "special_days",
+    "notifications",
+    "clock",
+    "weather",
+    "night",
+    "dashboard",
+    "morning_page",
+)
 
 _STILLS = "E-ink shows still pictures only."
 _CHANGES_RARELY = "E-ink changes too slowly for this."
+_FOR_INK = "It is printed for e-ink frames, which change once a day."
 _CANNOT: dict[DeviceType, dict[str, str]] = {
     DeviceType.EO1: {
         "clock": "The EO1's player cannot draw over the art.",
         "weather": "The EO1's player cannot draw over the art.",
         "night": "The EO1 has its own night hours, on its frame page.",
         "dashboard": "Needs the ChairFrame app, which is for Android.",
+        "morning_page": _FOR_INK,
     },
-    DeviceType.LCD: {},
+    DeviceType.LCD: {"morning_page": _FOR_INK},
     DeviceType.EINK: {
         "videos": _STILLS,
         "living": _STILLS,

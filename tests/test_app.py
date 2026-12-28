@@ -127,6 +127,7 @@ def test_settings(env):
         "living": True,
         "special_days": True,
         "notifications": True,
+        "morning_page": False,
     }
     st = client.get("/api/frame/state").json()
     assert st["transition"] == 1.5 and st["remaining_ms"] <= 60_000

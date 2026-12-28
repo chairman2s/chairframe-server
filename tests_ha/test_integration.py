@@ -6,9 +6,11 @@ from datetime import timedelta
 from unittest.mock import patch
 
 import pytest
+import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.exceptions import HomeAssistantError
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.chairframe.const import DOMAIN
@@ -240,6 +242,56 @@ async def test_update_weather_shows_nothing_on_the_eo1(hass: HomeAssistant, entr
     await hass.services.async_call(DOMAIN, "update_weather", {"entity_id": "weather.home"}, blocking=True)
     method, _, body, _ = next(c for c in aioclient_mock.mock_calls if str(c[1]).endswith("/api/weather"))
     assert method.upper() == "PUT" and (body["condition"], body["temperature"]) == ("snowy", -2.6)
+
+
+async def test_update_morning_page_sends_plans_and_weather(hass: HomeAssistant, entry, aioclient_mock):
+    from homeassistant.core import ServiceResponse, SupportsResponse
+    from homeassistant.util import dt as dt_util
+
+    aioclient_mock.put(f"{SERVER}/api/morning", json={"ok": True, "events": 3})
+    hass.states.async_set("weather.home", "rainy", {"temperature": 3.0})
+    hass.states.async_set("calendar.emma", "off", {"friendly_name": "Emma"})
+    hass.states.async_set("calendar.jonas", "off", {"friendly_name": "Jonas"})
+    asked = []
+    now = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
+
+    async def forecasts(call) -> ServiceResponse:
+        fc = [{"datetime": (now + timedelta(hours=i)).isoformat(), "condition": "snowy", "temperature": 1}
+              for i in range(1, 60)]  # fmt: skip
+        return {"weather.home": {"forecast": fc}}
+
+    async def events(call) -> ServiceResponse:
+        asked.append(call.data)
+        found = {
+            "calendar.emma": {"events": [
+                {"start": "2026-12-29T12:30:00+00:00", "end": "2026-12-29T13:00:00+00:00", "summary": "Dentist",
+                 "location": "Storgata 1"},
+                {"start": "2026-12-29", "end": "2026-12-30", "summary": "Gym clothes"}]},
+            "calendar.jonas": {"events": [
+                {"start": "2026-12-29T17:00:00+00:00", "end": "2026-12-29T18:00:00+00:00", "summary": ""}]},
+        }  # fmt: skip
+        return {k: v for k, v in found.items() if k in call.data["entity_id"]}
+
+    hass.services.async_register("weather", "get_forecasts", forecasts, supports_response=SupportsResponse.ONLY)
+    hass.services.async_register("calendar", "get_events", events, supports_response=SupportsResponse.ONLY)
+    both = {"calendars": ["calendar.emma", "calendar.jonas"], "weather": "weather.home"}
+    await hass.services.async_call(DOMAIN, "update_morning_page", both, blocking=True)
+    method, _, body, _ = next(c for c in aioclient_mock.mock_calls if str(c[1]).endswith("/api/morning"))
+    assert method.upper() == "PUT" and body["weather"]["condition"] == "rainy" and len(body["weather"]["hours"]) == 48
+    dentist, gym, third = body["events"]
+    assert (dentist["title"], dentist["calendar"], dentist["ink"]) == ("Dentist", "Emma", "blue")
+    assert dentist["place"] == "Storgata 1" and dt_util.parse_datetime(dentist["start"]).utcoffset() is not None
+    assert (gym["start"], gym["end"]) == ("2026-12-29", "2026-12-30")
+    assert (third["title"], third["ink"]) == ("Jonas", "red")
+    start, end = (dt_util.parse_datetime(asked[0][k]) for k in ("start_date_time", "end_date_time"))
+    assert end - start == timedelta(days=4)
+
+    sent = len(aioclient_mock.mock_calls)
+    with pytest.raises(HomeAssistantError, match=r"calendar\.gone did not answer"):
+        await hass.services.async_call(DOMAIN, "update_morning_page", {"calendars": ["calendar.gone"]}, blocking=True)
+    with pytest.raises(vol.Invalid):
+        await hass.services.async_call(DOMAIN, "update_morning_page", {}, blocking=True)
+    assert len(aioclient_mock.mock_calls) == sent
 
 
 async def test_show_sky_sends_where_and_when(hass: HomeAssistant, entry, aioclient_mock):

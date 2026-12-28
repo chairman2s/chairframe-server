@@ -1,0 +1,54 @@
+# Soldered Inkplate 6COLOR: 5.8", 600x448. Its panel has a seventh ink, orange, which ChairFrame does not use.
+substitutions:
+  board: inkplate-6color
+  board_name: Inkplate 6COLOR
+  ppi: "128"
+  title_size: "40"
+  text_size: "20"
+  button_text: Press WAKE to wake it.
+
+packages:
+  chairframe: !include common/chairframe.yaml
+  button: !include common/button.yaml
+  battery: !include common/inkplate-battery.yaml
+
+esp32:
+  variant: esp32
+  flash_size: 4MB
+  watchdog_timeout: 30s
+  framework:
+    type: esp-idf
+
+psram:
+  mode: quad
+  speed: 40MHz
+
+spi:
+  clk_pin: GPIO18
+  mosi_pin: GPIO23
+
+i2c:
+  sda: GPIO21
+  scl: GPIO22
+
+display:
+  - platform: epaper_spi
+    id: panel
+    model: inkplate6color
+    rotation: ${rotation}
+    auto_clear_enabled: false
+
+deep_sleep:
+  wakeup_pin: &wake {number: GPIO36, inverted: true, allow_other_uses: true}
+
+binary_sensor:
+  - id: !extend fetch_button
+    pin: *wake
+
+sensor:
+  - platform: adc
+    id: battery_adc
+    pin: GPIO35
+    attenuation: 12db
+    update_interval: never
+    internal: true

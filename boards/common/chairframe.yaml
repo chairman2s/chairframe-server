@@ -1,0 +1,104 @@
+# What every board does. The file for a board adds its panel, its battery and its button.
+# How to put this on a board: docs/boards.md.
+
+substitutions:
+  server: ""  # may be given when building; can always be changed on the board's own settings page
+  rotation: "0"  # 180 when the picture hangs upside down
+
+esphome:
+  name: chairframe  # becomes chairframe-a1b2c3, from the board's own network address
+  name_add_mac_suffix: true
+  friendly_name: ChairFrame
+  min_version: 2026.12.2
+  build_path: build/${board}
+
+external_components:
+  - source: {type: local, path: ../components}
+    components: [chairframe, chairframe_panels]
+
+logger:
+  level: DEBUG
+
+wifi:
+  # No password here: people choose their network on the hotspot of the board, or from the browser over USB.
+  ap:
+    ap_timeout: 90s  # longer than an ordinary wake lasts, so the hotspot only comes up when people are there
+  reboot_timeout: 0s
+
+captive_portal:
+
+improv_serial:
+
+web_server:
+  port: 80
+  version: 2
+  local: true  # nothing from the internet
+  log: false
+
+http_request:
+  id: http
+  useragent: ChairFrame-Board/1.0
+  timeout: 15s
+  follow_redirects: false
+  buffer_size_tx: 1024
+
+deep_sleep:
+  id: sleeping
+  wakeup_pin_mode: INVERT_WAKEUP  # a button that is stuck must not wake the board again and again
+
+text:
+  - platform: template
+    id: server_address
+    name: Server address
+    icon: mdi:server
+    mode: text
+    optimistic: true
+    restore_value: true
+    initial_value: ${server}
+    max_length: 100
+  - platform: template
+    id: frame_name
+    name: Name
+    icon: mdi:image-frame
+    mode: text
+    optimistic: true
+    restore_value: true
+    initial_value: ${board_name}
+    max_length: 40
+
+text_sensor:
+  - platform: template
+    id: status
+    name: Status
+
+button:
+  - platform: template
+    name: Fetch the picture now
+    on_press:
+      - lambda: id(frame).fetch_now();
+
+font:
+  - file: gfonts://Roboto@700
+    id: title_font
+    size: ${title_size}
+    glyphsets: [GF_Latin_Kernel]
+  - file: gfonts://Roboto@500
+    id: text_font
+    size: ${text_size}
+    glyphsets: [GF_Latin_Kernel]
+
+qr_code:
+  - id: hotspot_code
+    value: WIFI
+
+chairframe:
+  id: frame
+  panel: panel
+  server: server_address
+  name: frame_name
+  status: status
+  title_font: title_font
+  font: text_font
+  qr_code: hotspot_code
+  ppi: ${ppi}
+  button_text: ${button_text}

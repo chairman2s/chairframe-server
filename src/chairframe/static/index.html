@@ -163,6 +163,25 @@ input[type=time] { padding: 8px 10px; border: 1px solid var(--line); border-radi
 #devices { margin-top: 14px; }
 #devList .sub { margin-top: 6px; }
 #show { max-width: 14em; }
+#devMorning { padding: 14px 0 6px; margin-bottom: 14px; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+#devMorning h4 { margin: 0; font-size: .95rem; font-weight: 600; }
+.mhead { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 4px; max-width: 34em; }
+.mgrid { display: grid; gap: 18px; margin: 12px 0 18px; grid-template-columns: minmax(0, 1fr); }
+.mgrid > div { min-width: 0; }
+@media (min-width: 780px) { .mgrid { grid-template-columns: minmax(0, 1fr) minmax(0, 24em); } #mPic { position: sticky; top: 12px; align-self: start; } }
+#mPic figure { margin: 0; display: grid; gap: 8px; justify-items: start; }
+#mPic .paper { width: 100%; background: #c0c0c5; border: 8px solid #0b0d10; border-radius: 6px; display: grid; place-items: center; overflow: hidden; }
+#mPic .paper.wait img { opacity: .45; }
+#mPic img { width: 100%; height: 100%; display: block; }
+#mPic .paper span { color: #212a39; font-size: .85rem; text-align: center; padding: 16px; }
+.mwarn { padding: 10px 12px; border-radius: 10px; background: var(--warn-soft); color: var(--warn); max-width: 34em; }
+.cals { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; max-width: 34em; grid-template-columns: minmax(0, 1fr); }
+.cals > li { border: 1px solid var(--line); border-radius: 10px; padding: 10px; display: grid; gap: 8px; min-width: 0; grid-template-columns: minmax(0, 1fr); }
+.cals input[type=text], .cals input[type=url] { max-width: none; flex: 1 1 4em; width: auto; min-width: 0; }
+.cals .swatch { flex: none; width: 14px; height: 14px; border-radius: 4px; }
+.cals .field { flex-wrap: nowrap; }
+.cals .saved-url { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+#nowFrame.page { aspect-ratio: auto; background: #c0c0c5; } #nowFrame.page img { height: auto; }
 @media (max-width: 560px) { header { flex-wrap: wrap; } }
 input[type=number] {
   width: 7.5em; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); min-height: 42px;
@@ -226,7 +245,7 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
       <div class="row">
         <label for="devType">Type</label>
         <select id="devType"></select>
-        <div class="small muted" id="devEink" hidden>For Bloomin8 frames. Add it here first, then connect it.</div>
+        <div class="small muted" id="devEink" hidden>For a Bloomin8 frame: add it here first, then connect it. Screens with TRMNL's firmware and home-made ones appear here by themselves.</div>
       </div>
       <div class="row">
         <label for="devShape">Shape</label>
@@ -242,6 +261,69 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
         </div>
         <div class="small muted">Wake the frame with its button or the Bloomin8 app, type its IP address (the app shows it), and press Connect. It then gets its pictures from this server instead of Bloomin8's.</div>
       </div>
+      <section id="devMorning" aria-labelledby="mTitle" hidden>
+        <div class="mhead">
+          <h4 id="mTitle"><label for="mOn">Morning page</label></h4>
+          <span class="switch"><input type="checkbox" role="switch" id="mOn"><span></span></span>
+        </div>
+        <div class="small muted">One printed page a day instead of the album pictures: today's plans, the weather, birthdays and a photo. The frame changes once a day and sleeps the rest.</div>
+        <div class="mgrid" id="mMore" hidden>
+          <div>
+            <div class="row">
+              <label for="mTime">New page at</label>
+              <div class="field"><input id="mTime" type="time" required></div>
+              <div class="small muted" id="mNext"></div>
+              <div class="mwarn small" id="mZone" role="note" hidden></div>
+            </div>
+            <div class="row">
+              <label for="mLang">Language</label>
+              <select id="mLang"><option value="nb">Norsk</option><option value="en">English</option></select>
+            </div>
+            <div class="row">
+              <label for="mPlace">Place</label>
+              <input id="mPlace" type="text" maxlength="60" autocomplete="off" placeholder="Oslo">
+              <div class="small muted">Printed on the page.</div>
+            </div>
+            <div class="row">
+              <label for="mSpot">Position, for the weather</label>
+              <input id="mSpot" type="text" maxlength="60" autocomplete="off" placeholder="59.913, 10.752">
+              <div class="small muted">Latitude and longitude. In a map on your phone, press and hold the place to see them, and copy them here. The server asks MET Norway for the forecast there. Leave it empty if Home Assistant sends the weather.</div>
+            </div>
+            <fieldset class="row">
+              <legend>Calendars</legend>
+              <ul class="cals" id="mCals"></ul>
+              <div><button class="btn sm" type="button" id="mAdd">Add calendar…</button></div>
+              <details class="small muted">
+                <summary>Where do I find a calendar's address?</summary>
+                <p><b>Google:</b> on a computer, open the calendar's settings and copy “Secret address in iCal format”.<br>
+                <b>iCloud:</b> share the calendar as a public calendar and copy its link.<br>
+                <b>Outlook:</b> publish the calendar in its settings and copy the ICS link.</p>
+                <p>Anyone with the address can read the calendar. The server keeps it and never shows it again. With Home Assistant you need no addresses: it can send your calendars itself.</p>
+              </details>
+            </fieldset>
+            <label class="check"><input type="checkbox" id="mPhoto"> A photo from this frame's albums</label>
+          </div>
+          <div id="mPic">
+            <figure>
+              <div class="paper" id="mPaper"><span>Making a picture of the page…</span></div>
+              <figcaption class="small muted" id="mCap" role="status"></figcaption>
+              <button class="btn sm" type="button" id="mAgain">Update the picture</button>
+            </figure>
+          </div>
+        </div>
+        <div class="row" id="mSheetRow">
+          <details>
+            <summary>Test sheet</summary>
+            <p class="small muted" style="margin:.4em 0 .6em">A page with small type, pure colours and a photo, to see how sharp this frame prints. It stays until the next picture.</p>
+            <div class="field">
+              <select id="mSheetLike" aria-label="How it is sent"><option value="full">4:4:4, full colour (sharpest)</option><option value="halved">4:2:0, halved colour (safest)</option></select>
+              <button class="btn sm" type="button" id="mSheet">Show it on the frame</button>
+            </div>
+            <div class="small muted" id="mSheetNow"></div>
+            <div class="small" id="mSheetSaid" role="status"></div>
+          </details>
+        </div>
+      </section>
       <fieldset class="row" id="devFeatures">
         <legend>Features</legend>
         <ul class="list" id="devList"></ul>
@@ -599,8 +681,25 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
     img.alt = alt;
   }
 
+  function renderPage(p) { // a morning page is on the frame, not the show
+    const now = $("nowFrame"), bits = [el("span", "tag", "Morning page")];
+    now.classList.toggle("page", !!p.id);
+    if (p.id) setImg(now, `/api/ui/devices/${encodeURIComponent(device)}/morning/${p.id}.png`, `The page for ${dayName(p.day)}`);
+    else now.replaceChildren(el("span", "none", "No page yet"));
+    $("nowTitle").textContent = p.day ? dayName(p.day) : "The first page is being made";
+    if (p.failed) bits.push(el("span", "mark fail", "Could not make the latest page"));
+    bits.push(el("span", "small muted", `Next page: ${wakes(p.next_at)}`));
+    $("nowMeta").replaceChildren(...bits);
+    $("noteNow").hidden = !p.trouble.length; $("noteNow").textContent = p.trouble.join(" ");
+    $("countdown").textContent = $("countSr").textContent = "";
+    $("progress").hidden = $("nextUp").hidden = $("prev").hidden = $("next").hidden = true;
+    renderShowNow(status, true);
+  }
   function renderNow() {
     const n = status.now, nx = status.next;
+    $("c-set").hidden = !!status.morning; // one page a day: no display time
+    if (status.morning) { renderPage(status.morning); return; }
+    $("nowFrame").classList.remove("page"); $("prev").hidden = $("next").hidden = false;
     const has = !!n;
     if (has) {
       setImg($("nowFrame"), n.preview, `Now on the frame: ${n.title}`);
@@ -630,7 +729,7 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
   }
 
   function tick() {
-    if (!status || !status.now) { $("countdown").textContent = ""; $("countSr").textContent = ""; return; }
+    if (!status || !status.now || status.morning) { $("countdown").textContent = ""; $("countSr").textContent = ""; return; }
     const left = Math.max(0, (status.now.remaining_s || 0) - (performance.now() - fetchedAt) / 1000);
     const total = (status.settings && status.settings.display_seconds) || 1;
     $("countdown").textContent = clock(left);
@@ -1122,6 +1221,7 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
     ["weather", "Weather", "Beside the clock. It comes from Home Assistant."],
     ["night", "Screen off at night", "Needs the ChairFrame app on the frame."],
     ["dashboard", "Home Assistant dashboard", "Swipe left on the frame to see it. Needs the ChairFrame app."],
+    ["morning_page", "Morning page", ""], // where a frame can have it, it has a part of the form to itself
   ];
   let dev = null, devAt = 0, devEditing = null; // devEditing: the device in the form, {} for one to add, null: closed
   const typeTitle = (id) => { const t = dev && dev.types.find((x) => x.id === id); return t ? t.title : id; };
@@ -1129,14 +1229,16 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
   const wakes = (t) => (t * 1000 < Date.now() - 600000 ? "was due " : "") +
     new Date(t * 1000).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" });
   function renderShowNow(s, has) { // an e-ink frame sleeps: what plays here is not on it yet
-    const b = s.device && s.device.bloomin8, show = b && b.show;
+    const b = s.device && (s.device.bloomin8 || s.device.pull), show = b && b.show;
     $("showNow").hidden = $("showState").hidden = !b;
     if (!b) return;
     const busy = !!show && (show.state === "waking" || show.state === "sending");
     $("showNow").disabled = !has || busy || !!$("showNow").dataset.busy;
-    const there = has && b.shown === s.now.id;
+    const there = has && b.shown === (s.morning ? s.morning.id : s.now.id), pulls = !!s.device.pull;
+    if (pulls) $("showNow").hidden = !s.morning; // nobody can wake it from here
     $("showState").textContent = busy ? (show.state === "waking" ? "Waking the frame. This can take a minute…" : "Sending it…")
       : there ? (show && show.state === "sent" ? "Sent. The panel needs about half a minute." : "This is on the frame.")
+      : pulls ? `The screen gets it when it wakes: ${wakes(b.wakes_at)}, or when you press its button.`
       : show && show.state === "failed" ? `It is not on the frame: ${show.detail}.`
       : `The frame gets it when it wakes: ${wakes(b.wakes_at)}.`;
   }
@@ -1178,6 +1280,10 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
         if (x.bloomin8.battery != null) facts.push(`battery ${x.bloomin8.battery} %`);
         if (x.bloomin8.wakes_at) facts.push(`next picture ${wakes(x.bloomin8.wakes_at)}`);
       }
+      if (x.pull) {
+        if (x.pull.battery != null) facts.push(`battery ${x.pull.battery} %`);
+        if (x.pull.wakes_at) facts.push(`next picture ${wakes(x.pull.wakes_at)}`);
+      }
       body.append(top, el("div", "small muted", facts.join(" · ")));
       if (x.play) {
         const a = el("a", "path muted", location.origin + x.play);
@@ -1199,9 +1305,12 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
     if (had && had.startsWith("dev-") && $(had)) $(had).focus();
   }
   async function openDevice(x) {
-    let st = {};
+    let st = {}, page = null;
     if (x.id) {
-      try { st = (await api("GET", `/api/ui/status?device=${encodeURIComponent(x.id)}`)).settings; }
+      try {
+        st = (await api("GET", `/api/ui/status?device=${encodeURIComponent(x.id)}`)).settings;
+        if (!x.cannot.morning_page) page = await api("GET", `/api/ui/devices/${encodeURIComponent(x.id)}/morning`);
+      }
       catch (e) { banner(`Couldn't do that: ${e.message}`); return; }
     }
     devEditing = x;
@@ -1215,7 +1324,8 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
     $("devRemove").hidden = !x.id || x.builtin;
     $("devFeatures").hidden = !x.id;
     $("devSave").textContent = x.id ? "Save" : "Add";
-    $("devList").replaceChildren(...(x.id ? FEATURES.map((f) => featureRow(f, x, st)) : []));
+    $("devList").replaceChildren(...(x.id ? FEATURES.filter(([id]) => id !== "morning_page" || x.cannot[id]).map((f) => featureRow(f, x, st)) : []));
+    openMorning(x, page);
     $("devForm").hidden = false;
     $("devName").focus();
     $("devForm").scrollIntoView({ block: "nearest", behavior: "smooth" });
@@ -1245,7 +1355,7 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
   }
   function readFeatures(x) { // null: something is wrong, and the page says what
     const out = {};
-    for (const [id] of FEATURES) if (!x.cannot[id]) out[id] = $("f-" + id).checked;
+    for (const [id] of FEATURES) if (!x.cannot[id] && id !== "morning_page") out[id] = $("f-" + id).checked;
     if ("night" in out) {
       const a = $("f-night_from").value, b = $("f-night_to").value;
       if (out.night && (!a || !b || a === b)) { banner("Choose two different times for the night."); $("f-night_from").focus(); return null; }
@@ -1258,7 +1368,138 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
     }
     return out;
   }
-  function closeDevice() { devEditing = null; $("devForm").hidden = true; }
+  function closeDevice() { devEditing = null; morning = null; $("devForm").hidden = true; }
+
+  // ---- the morning page ----
+  const PEN = { blue: ["Blue", "#0757ad"], red: ["Red", "#a3212c"], green: ["Green", "#4e6b58"], black: ["Black", "#212a39"] };
+  const dayName = (iso) => new Date(iso + "T12:00").toLocaleDateString([], { weekday: "long", day: "numeric", month: "long" });
+  let morning = null, picTimer = 0, picAsked = 0, picUrl = "", calNo = 0; // morning: what is saved, for the device in the form
+  const morningUrl = () => `/api/ui/devices/${encodeURIComponent(devEditing.id)}/morning`;
+
+  function openMorning(x, v) {
+    morning = v;
+    $("devMorning").hidden = !v;
+    if (!v) return;
+    $("mOn").checked = v.on;
+    $("mTime").value = v.time; $("mLang").value = v.language; $("mPlace").value = v.place;
+    $("mSpot").value = v.latitude == null ? "" : `${v.latitude}, ${v.longitude}`;
+    $("mPhoto").checked = v.photo;
+    $("mCals").replaceChildren(...v.calendars.map(calendarRow));
+    const p = v.panel || (x.orientation === "landscape" ? { width: 4, height: 3 } : { width: 3, height: 4 });
+    $("mPaper").style.aspectRatio = `${p.width} / ${p.height}`;
+    $("mPaper").replaceChildren(el("span", "", "Making a picture of the page…"));
+    $("mCap").textContent = "";
+    $("mSheetRow").hidden = !x.bloomin8 && !x.pull;
+    $("mSheetLike").hidden = !x.bloomin8; $("mSheetLike").value = v.colour === "no" ? "halved" : "full"; $("mSheetSaid").textContent = "";
+    $("mSheetNow").textContent = { yes: "This frame shows 4:4:4, and gets its pages that way.", no: "This frame did not show a 4:4:4 page, and gets its pages as 4:2:0. Connect it again to try once more.",
+      untried: "The server does not know yet whether this frame can show 4:4:4. It finds out with the first page, and uses 4:2:0 if not." }[v.colour] || "";
+    openPage();
+  }
+  function openPage() {
+    const on = $("mOn").checked;
+    $("mMore").hidden = !on;
+    sayNext();
+    if (on) drawPage(0);
+  }
+  function sayNext() {
+    const x = devEditing, t = $("mTime").value;
+    if (!x || !morning) return;
+    const same = morning.on && t === morning.time, asleep = x.bloomin8 || x.pull, wake = asleep && asleep.wakes_at;
+    const here = new Date(morning.page.next_at * 1000), hm = `${String(here.getHours()).padStart(2, "0")}:${String(here.getMinutes()).padStart(2, "0")}`;
+    const zone = morning.zone, away = hm !== morning.time;
+    $("mZone").hidden = zone.known && !away;
+    $("mZone").textContent = (zone.known ? `The server's time zone is ${zone.name}, not this device's` : "The server does not know which time zone it is in, and uses UTC") +
+      (away ? `: ${morning.time} there is ${hm} here. ` : ". ") +
+      "Set TZ where the server is started, such as TZ=Europe/Oslo in docker-compose.yml, and start it again. Until then the page comes, and shows times, by the wrong clock.";
+    $("mNext").textContent = (same && !away ? `Next page: ${wakes(morning.page.next_at)}. ` : "") +
+      (same || !wake ? "" : `The frame gets it when it wakes: ${wakes(wake)}. Or press Show now after saving.`);
+  }
+  function calendarRow(c) {
+    const li = el("li"), n = ++calNo, top = el("div", "field"), low = el("div", "field");
+    const name = el("input"), pen = el("select"), swatch = el("span", "swatch"), url = el("input"), away = el("button", "btn sm", "Remove");
+    name.type = "text"; name.maxLength = 40; name.value = c.name || ""; name.placeholder = "Emma"; name.autocomplete = "off";
+    name.setAttribute("aria-label", "Whose calendar"); name.dataset.k = "name";
+    pen.setAttribute("aria-label", "Colour"); pen.dataset.k = "ink";
+    pen.replaceChildren(...Object.entries(PEN).map(([k, [word]]) => { const o = el("option", "", word); o.value = k; return o; }));
+    pen.value = c.ink || Object.keys(PEN).find((k) => ![...$("mCals").querySelectorAll("select")].some((q) => q.value === k)) || "blue";
+    const paint = () => { swatch.style.background = PEN[pen.value][1]; };
+    pen.addEventListener("change", paint); paint();
+    top.append(swatch, name, pen);
+    url.type = "url"; url.maxLength = 2000; url.placeholder = "https://…/basic.ics"; url.autocomplete = "off"; url.spellcheck = false;
+    url.setAttribute("aria-label", "The calendar's address"); url.dataset.k = "url"; url.id = `cal-${n}`;
+    away.type = "button"; away.addEventListener("click", () => { li.remove(); $("mAdd").focus(); drawPage(); });
+    if (c.id) {
+      li.dataset.id = c.id;
+      const said = el("span", "saved-url small muted", c.from ? `Address saved (${c.from})` : "Address saved"), change = el("button", "btn sm", "Replace");
+      change.type = "button";
+      change.addEventListener("click", () => { said.remove(); change.remove(); low.prepend(url); url.focus(); });
+      low.append(said, change, away);
+    } else low.append(url, away);
+    li.append(top, low);
+    return li;
+  }
+  function readSpot(text) { // "59.91, 10.75", also with ° and letters, or a decimal comma; null: not a position
+    const t = text.trim();
+    if (!t) return [null, null];
+    const m = t.replace(/(\d),(\d)/g, "$1.$2").match(/^(-?\d+(?:\.\d+)?)\s*°?\s*([NS])?[\s,;]+(-?\d+(?:\.\d+)?)\s*°?\s*([EWØV])?$/i);
+    if (!m) return null;
+    const lat = +m[1] * (/s/i.test(m[2] || "") ? -1 : 1), lon = +m[3] * (/[wv]/i.test(m[4] || "") ? -1 : 1);
+    return Math.abs(lat) <= 90 && Math.abs(lon) <= 180 ? [lat, lon] : null;
+  }
+  function readMorning(quiet) { // null: something is missing, and the page says what (unless quiet)
+    const bad = (msg, i) => { if (!quiet) { banner(msg); i.focus(); } return null; };
+    const spot = readSpot($("mSpot").value), calendars = [];
+    if (!$("mTime").value) return bad("Choose when the new page comes.", $("mTime"));
+    if (!spot) return bad("The position is two numbers, such as 59.913, 10.752.", $("mSpot"));
+    for (const li of $("mCals").children) {
+      const get = (k) => li.querySelector(`[data-k=${k}]`), name = get("name").value.trim(), u = get("url"), url = u ? u.value.trim() : "";
+      if (quiet && (!name || (!li.dataset.id && !url))) continue; // not written yet
+      if (!name) return bad("Give the calendar a name.", get("name"));
+      if (url ? !/^(https?|webcals?):\/\/[^\s/]+\S*$/i.test(url) : !li.dataset.id) {
+        if (quiet) continue;
+        return bad(`${name}: paste the calendar's address, which starts with https://.`, u);
+      }
+      calendars.push({ id: li.dataset.id || null, name, ink: get("ink").value, url: url || null });
+    }
+    return { time: $("mTime").value, language: $("mLang").value, place: $("mPlace").value.trim(), latitude: spot[0], longitude: spot[1], calendars, photo: $("mPhoto").checked };
+  }
+  function drawPage(wait = 1200) { // a picture of the next page, a moment after the last change
+    clearTimeout(picTimer);
+    if (!morning || !$("mOn").checked) return;
+    picTimer = setTimeout(async () => {
+      const draft = readMorning(true), mine = ++picAsked;
+      if (!draft) return;
+      $("mPaper").classList.add("wait"); $("mAgain").disabled = true; $("mCap").textContent = "Making a picture of the page…";
+      let said = "", img = null;
+      try {
+        const r = await fetch(`${morningUrl()}/preview`, { method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" }, body: JSON.stringify(draft), signal: AbortSignal.timeout(60000) });
+        if (!r.ok) throw new Error(((await r.json().catch(() => null)) || {}).detail || `${r.status}`);
+        const blob = await r.blob();
+        if (mine !== picAsked) return;
+        if (picUrl) URL.revokeObjectURL(picUrl);
+        picUrl = URL.createObjectURL(blob);
+        img = el("img"); img.src = picUrl; img.alt = "Tomorrow's page";
+        said = "Tomorrow's page, if it were printed now. The colours are roughly those of real e-ink.";
+      } catch (e) { said = `No picture of the page: ${typeof e.message === "string" && e.name === "Error" ? e.message : "the server did not answer in time"}.`; }
+      if (mine !== picAsked) return;
+      $("mPaper").classList.remove("wait"); $("mAgain").disabled = false; $("mCap").textContent = said;
+      $("mPaper").replaceChildren(img || el("span", "", "No picture"));
+    }, wait);
+  }
+  $("mOn").addEventListener("change", openPage);
+  $("mMore").addEventListener("change", () => { sayNext(); drawPage(); });
+  $("mAgain").addEventListener("click", () => drawPage(0));
+  $("mAdd").addEventListener("click", () => {
+    const li = calendarRow({});
+    $("mCals").append(li); li.querySelector("[data-k=name]").focus();
+  });
+  $("mSheet").addEventListener("click", async () => {
+    const x = devEditing, b = $("mSheet");
+    b.disabled = true;
+    const d = await devAct("POST", `/api/ui/devices/${encodeURIComponent(x.id)}/test-sheet`, x.bloomin8 ? { like: $("mSheetLike").value } : {});
+    b.disabled = false;
+    if (d) $("mSheetSaid").textContent = x.bloomin8 ? "Waking the frame. The sheet is there in a minute or two, and says which kind it is. If a 4:4:4 one never comes, the frame cannot show that." : "Wake the screen with its button to get it.";
+  });
   async function devAct(method, url, body) {
     $("devSave").disabled = true;
     try { const d = await api(method, url, body); setConn(true); if (d.devices) showDevices(d); return d; }
@@ -1278,7 +1519,14 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
     const features = readFeatures(x);
     if (!features) return;
     const url = encodeURIComponent(x.id);
+    let page = null;
+    if (morning) {
+      page = $("mOn").checked ? readMorning(false) : {}; // switched off: what was typed is not looked at
+      if (!page) return;
+      page.on = $("mOn").checked;
+    }
     if (!(await devAct("PUT", `/api/ui/settings?device=${url}`, features))) return;
+    if (page && !(await devAct("PUT", `/api/ui/devices/${url}/morning`, page))) return;
     const d = await devAct("PUT", `/api/ui/devices/${url}`, body);
     if (!d) return;
     const now = d.devices.find((y) => y.id === x.id);

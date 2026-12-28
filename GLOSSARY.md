@@ -6,8 +6,8 @@ is on screen and for how long.
 ## Language
 
 **Frame**:
-A screen that shows pictures: the EO1 running eo1bian, an Android frame running the ChairFrame app, or a Bloomin8
-e-ink frame. It shows whatever the server says is current; an e-ink frame sleeps in between, and asks when it wakes.
+A screen that shows pictures: the EO1 running eo1bian, an Android frame running the ChairFrame app, or an e-ink
+frame (Bloomin8, or a **pulling screen**). It shows whatever the server says is current; an e-ink frame sleeps in between, and asks when it wakes.
 _Avoid_: Display, screen, client
 
 **Device**:
@@ -15,6 +15,21 @@ A frame as the server knows it: a name, a type (EO1, LCD frame, E-ink frame), a 
 
 **Show**:
 What one device plays: its own cycle, album switches, timing and features.
+
+**Morning page**:
+One printed page a day on an e-ink frame, instead of its pictures: plans, weather, birthdays and a photo. It is for one
+day, says which, and stays the same all day.
+_Avoid_: Newspaper, dashboard, daily
+
+**Ink**:
+One of the few colours an e-ink panel can print: six, black and white, or four greys. Everything else is dots of these.
+
+**Pulling screen**:
+An e-ink frame that nobody can call: it wakes by itself and fetches its picture. One with TRMNL's firmware, an e-reader, or
+a **board** that somebody built.
+
+**Test sheet**:
+A page with small type, pure inks and a photo, to see how a frame prints.
 
 **Library**:
 The one folder of albums the server reads, curated for the frame; not the family photo archive that

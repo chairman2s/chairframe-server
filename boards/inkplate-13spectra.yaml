@@ -1,0 +1,61 @@
+# Soldered Inkplate 13SPECTRA: 13.3", 1200x1600, six inks.
+substitutions:
+  board: inkplate-13spectra
+  board_name: Inkplate 13SPECTRA
+  ppi: "150"
+  title_size: "84"
+  text_size: "44"
+  button_text: Press WAKE to wake it.
+
+packages:
+  chairframe: !include common/chairframe.yaml
+  chip: !include common/esp32-s3.yaml
+  flash: !include common/octal-flash.yaml
+  button: !include common/button.yaml
+  battery: !include common/inkplate-battery.yaml
+
+logger:
+  hardware_uart: UART0
+
+spi:
+  clk_pin: GPIO38
+  mosi_pin: GPIO40
+
+i2c:
+  sda: GPIO8
+  scl: GPIO9
+
+# Two pins tell the panel how it is wired.
+switch:
+  - platform: gpio
+    pin: GPIO6
+    id: bs0
+    restore_mode: ALWAYS_OFF
+    internal: true
+  - platform: gpio
+    pin: GPIO5
+    id: bs1
+    restore_mode: ALWAYS_ON
+    internal: true
+
+display:
+  - platform: chairframe_panels
+    id: panel
+    model: Inkplate-13SPECTRA
+    rotation: ${rotation}
+    auto_clear_enabled: false
+
+deep_sleep:
+  wakeup_pin: &wake {number: GPIO18, inverted: true, mode: {input: true, pullup: true}, allow_other_uses: true}
+
+binary_sensor:
+  - id: !extend fetch_button
+    pin: *wake
+
+sensor:
+  - platform: adc
+    id: battery_adc
+    pin: GPIO1
+    attenuation: 12db
+    update_interval: never
+    internal: true

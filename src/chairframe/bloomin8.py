@@ -39,6 +39,8 @@ EMPTY_WAKE = 3600.0  # nothing to show yet
 UNKNOWN_WAKE = 86_400.0  # a frame that was removed here: never "stop", which only its app can undo
 AFTER_CHANGE = 15.0  # wake just after the show changes, not just before
 DISPLAY_SECONDS = 6 * 3600  # how long a picture stays, until someone chooses
+PAGE_QUALITY = 98  # of a morning page
+PAGE_FULL, PAGE_HALVED = 10, 11  # RECIPE for a page as 4:4:4, and as 4:2:0
 MAX_CROP = 0.15  # crop up to this much to fill the panel; a picture that needs more is shown whole
 TIMEOUT = 6.0
 SHOW_FOR = 120.0  # Show now: how long to wait for the frame to wake
@@ -76,6 +78,38 @@ class Link:
     address: str = ""  # where it answered
     asked_from: str = ""  # where it last asked from: its new address, or that of something in between
     show: Show | None = None  # not saved
+    # Whether it reads a JPEG with full colour (4:4:4), which the maker says nothing about. "": not known yet.
+    full: Literal["", "yes", "no"] = ""
+    misses: int = 0  # 4:4:4 pages in a row that it did not show
+    fetched: bool = False  # it has downloaded what it was offered
+    tried: str = ""  # the page it was told to come back soon for, to see whether it was shown
+
+    def came_back(self) -> None:
+        """It asks again. A frame that cannot read a picture does not say so: it only never reports."""
+        if self.offered and self.fetched and is_full(self.offered[1]):
+            self.reported(False)
+            self.offered = None
+        self.fetched = False
+
+    def reported(self, success: bool) -> None:
+        """About a 4:4:4 page. One failure decides when it never showed one; else two in a row, since then it was
+        most likely the network."""
+        if success:
+            self.misses = 0
+            if not self.full:
+                self.full = "yes"
+            return
+        self.misses += 1
+        if self.full != "no" and (not self.full or self.misses > 1):
+            self.full = "no"
+            log.warning("the frame %s does not show 4:4:4 pages: it gets them as 4:2:0 from now on", self.serial)
+
+    def on_trial(self, page: str) -> bool:
+        """Whether it should come back soon after this page, so that it need not be without one all day. Once a page."""
+        if self.full == "no" or (self.full == "yes" and not self.misses) or self.tried == page:
+            return False
+        self.tried = page
+        return True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -87,6 +121,10 @@ class Link:
             "shown": self.shown,
             "address": self.address,
             "asked_from": self.asked_from,
+            "full": self.full,
+            "misses": self.misses,
+            "fetched": self.fetched,
+            "tried": self.tried,
         }
 
     @classmethod
@@ -103,6 +141,10 @@ class Link:
             str(d.get("shown", "")),
             str(d.get("address", "")),
             str(d.get("asked_from", "")),
+            full=full if (full := d.get("full")) in ("yes", "no") else "",
+            misses=int(d.get("misses", 0)),
+            fetched=bool(d.get("fetched")),
+            tried=str(d.get("tried", "")),
         )
 
     def view(self) -> dict[str, Any]:
@@ -283,10 +325,14 @@ def send(ip: str, path: Path) -> None:
 # ---- pictures for its panel ----
 
 
-def picture_name(key: str, size: tuple[int, int], orientation: Orientation) -> str:
+def is_full(name: str) -> bool:
+    return name.split("-")[1:2] == [str(PAGE_FULL)]
+
+
+def picture_name(key: str, size: tuple[int, int], orientation: Orientation, recipe: int = RECIPE) -> str:
     """The ending is how the frame knows which way up the picture goes."""
     end = "L" if orientation is Orientation.LANDSCAPE else "P"
-    return f"{key}-{RECIPE}-{size[0]}x{size[1]}_{end}.jpg"
+    return f"{key}-{recipe}-{size[0]}x{size[1]}_{end}.jpg"
 
 
 def make_picture(src: Path, dst: Path, size: tuple[int, int], orientation: Orientation) -> None:
@@ -300,6 +346,21 @@ def make_picture(src: Path, dst: Path, size: tuple[int, int], orientation: Orien
     # Baseline: the frame cannot read a progressive one. Full colour: it makes the dots for its six inks itself, and
     # dots made here would be smeared by the JPEG.
     out.save(buf, "JPEG", quality=92, subsampling=2, progressive=False)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with _temp(dst.parent, dst.stem, ".jpg") as tmp:
+        tmp.write_bytes(buf.getvalue())
+        os.replace(tmp, dst)
+
+
+def make_page(im: Image.Image, dst: Path, orientation: Orientation, full: bool) -> None:
+    """A morning page, which is in pure inks already. Hardly compressed, and with full colour (4:4:4) if the frame can
+    read it: what is left between a letter and the ink the frame looks for is what it makes stray dots from (measured
+    in docs/bloomin8.md)."""
+    out = im.convert("RGB")
+    if orientation is Orientation.LANDSCAPE:
+        out = out.transpose(Image.Transpose.ROTATE_270)
+    buf = io.BytesIO()
+    out.save(buf, "JPEG", quality=PAGE_QUALITY, subsampling=0 if full else 2, progressive=False)
     dst.parent.mkdir(parents=True, exist_ok=True)
     with _temp(dst.parent, dst.stem, ".jpg") as tmp:
         tmp.write_bytes(buf.getvalue())

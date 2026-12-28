@@ -1,0 +1,70 @@
+# Waveshare ESP32-S3 PhotoPainter: 7.3", 800x480, six inks.
+substitutions:
+  board: waveshare-photopainter-7
+  board_name: PhotoPainter
+  ppi: "128"
+  title_size: "44"
+  text_size: "24"
+  button_text: Press KEY to wake it.
+
+packages:
+  chairframe: !include common/chairframe.yaml
+  chip: !include common/esp32-s3.yaml
+  button: !include common/button.yaml
+
+logger:
+  hardware_uart: USB_SERIAL_JTAG
+
+spi:
+  clk_pin: GPIO10
+  mosi_pin: GPIO11
+
+i2c:
+  sda: GPIO47
+  scl: GPIO48
+
+# The power chip (AXP2101) gives the panel its 3.3 V, and knows the battery's voltage.
+i2c_device:
+  id: power_chip
+  address: 0x34
+
+esphome:
+  on_boot:
+    priority: 850  # before the panel is touched
+    then:
+      - lambda: |-
+          const uint8_t volts = 0x1C, on = 0x08;  // 3.3 V on ALDO4, and ALDO4 on
+          id(power_chip).write_register(0x95, &volts, 1);
+          id(power_chip).write_register(0x90, &on, 1);
+          delay(20);
+  on_shutdown:
+    priority: 0
+    then:
+      - lambda: |-
+          const uint8_t off = 0x00;
+          id(power_chip).write_register(0x90, &off, 1);
+
+display:
+  - platform: epaper_spi
+    id: panel
+    model: 7.3in-Spectra-E6
+    dc_pin: GPIO8
+    cs_pin: GPIO9
+    reset_pin: GPIO12
+    busy_pin: {number: GPIO13, inverted: true, mode: {input: true, pullup: true}}
+    rotation: ${rotation}
+    auto_clear_enabled: false
+
+deep_sleep:
+  wakeup_pin: &key {number: GPIO4, inverted: true, mode: {input: true, pullup: true}, allow_other_uses: true}
+
+binary_sensor:
+  - id: !extend fetch_button
+    pin: *key
+
+chairframe:
+  battery: !lambda |-
+    uint8_t raw[2];
+    if (id(power_chip).read_register(0x34, raw, 2) != i2c::ERROR_OK)
+      return NAN;
+    return (((raw[0] << 8) | raw[1]) & 0x3FFF) / 1000.0f;

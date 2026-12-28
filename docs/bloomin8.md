@@ -20,6 +20,7 @@ To stop, turn off the upstream in the app. Removing the device here only means t
 
 ## What to expect
 
+- It can show [a page with the day's plans and weather](morning-page.md) instead of pictures, once a day.
 - A picture stays for 6 hours, until you choose another time. The frame never wakes more often than every 10 minutes,
   and every wake uses battery.
 - A change in the web page (another album, next, a new photo) is seen when the frame wakes, or with **Show now**.
@@ -77,6 +78,38 @@ They are made from the original file when the frame asks:
 - Ordinary full colour. The frame makes the dots for its six inks itself.
 - Baseline JPEG, always stored upright. A landscape picture is turned 90° clockwise and its name ends in `_L.jpg`, and the
   frame turns it back; a portrait one ends in `_P.jpg`.
+
+### A morning page
+
+[The morning page](morning-page.md) is drawn in the panel's own six inks, so there is nothing left to mix. It is sent as JPEG, the
+only kind the frame reads, and JPEG smears hard edges. The frame then makes dots of what is not a pure ink any more. Measured
+on a page of type (the most any channel strays from the pure ink; and pixels that got another ink in a simulation of the two
+kinds of dots the maker names, Floyd–Steinberg and JJN):
+
+| JPEG | Strays at most | Wrong pixels | Size |
+|---|---|---|---|
+| 4:2:0, quality 92 (as photos are sent) | 206 of 255 | 0.25 % | 164 kB |
+| 4:2:0, quality 100 | 195 | 0.23 % | 275 kB |
+| 4:4:4, quality 92 | 32 | 0.01 % | 202 kB |
+| **4:4:4, quality 98** (as pages are sent) | 10 | none | 281 kB |
+
+So it is the halved colour resolution (4:2:0) that spoils type, not the quality. The maker says nothing about 4:4:4, and it is not
+yet tried on a real frame, so the server finds out for each frame:
+
+- The first page is sent as 4:4:4, and the frame is told to come back in 10 minutes, this once. If it reported that the page is
+  on the panel, it sleeps until the next one, and gets 4:4:4 from then on.
+- A frame that reports a failure, or that fetched the page and did not report before it asks again (the maker's sign of
+  a picture that cannot be read), gets the same page as 4:2:0, and only that from then on. The log says so, and the test sheet in the settings.
+- When 4:4:4 has worked, one failure is taken for the network. After it the frame comes back once more in 10 minutes, and two
+  failures in a row mean 4:2:0.
+- **Show now** gets no report from the frame, so it sends 4:4:4 only when that is known to work.
+- Connecting the frame again starts over.
+
+ The simulation takes the frame's inks for pure red, blue and so on, which is not known either. The [test
+sheet](morning-page.md#the-test-sheet) shows both.
+
+The maker's API has a way to send finished dots, `POST /image/dataUpload` ("pre-processed, dithered raw image data"), but does not
+describe the data, and it needs the frame awake. It is not used.
 
 ## What the frame asks
 

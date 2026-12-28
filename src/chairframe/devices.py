@@ -17,16 +17,18 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from .bloomin8 import Link
+from .bloomin8 import DISPLAY_SECONDS, Link
 from .catalog import Catalog
 from .config import Config
+from .daily.editions import Morning
 from .features import FEATURES, TITLES, DeviceType, why_not
 from .models import Orientation
 from .occasions import Occasions
 from .player import Player
+from .trmnl import Pull
 
 log = logging.getLogger(__name__)
 
@@ -67,6 +69,8 @@ class Device:
     page: Page | None = None
     seen: tuple[str, float] | None = None  # (address, when); not saved
     bloomin8: Link | None = None  # a Bloomin8 frame that was connected (bloomin8.py)
+    pull: Pull | None = None  # a screen that fetches its pictures (trmnl.py)
+    morning: Morning = field(default_factory=Morning)  # what is on its morning page (daily/editions.py)
 
     @property
     def builtin(self) -> bool:
@@ -139,7 +143,14 @@ class Devices:
             d.player.become(kind, orientation)
         d.name, d.key = str(r["name"])[:MAX_NAME], str(r.get("key", ""))
         d.new, d.screen = bool(r.get("new", False)), str(r.get("screen", ""))
-        d.player.set_screen(size_of(d.screen))
+        if pull := r.get("pull"):
+            d.pull = Pull.from_dict(pull)
+        self._fit(d)
+        if m := r.get("morning"):
+            try:
+                d.morning = Morning.from_dict(m)
+            except (KeyError, ValueError, TypeError) as e:
+                log.warning("%s: its morning page starts from scratch: %r", d.name, e)
         if p := r.get("page"):
             d.page = Page(str(p["id"]), str(p["url"]), str(p["tag"]), None if p["until"] is None else float(p["until"]))
         if link := r.get("bloomin8"):
@@ -160,6 +171,8 @@ class Devices:
                     "screen": d.screen,
                     "page": asdict(d.page) if d.page else None,
                     "bloomin8": d.bloomin8.to_dict() if d.bloomin8 else None,
+                    "pull": d.pull.to_dict() if d.pull else None,
+                    "morning": d.morning.to_dict() if d.morning != Morning() else None,
                 }
                 for d in self._all.values()
             ],
@@ -169,6 +182,8 @@ class Devices:
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            if any(d.morning.calendars for d in self._all.values()):
+                tmp.chmod(0o600)  # their addresses are secrets
             os.replace(tmp, path)
         except OSError as e:
             log.error("cannot save the devices: %s", e)
@@ -216,6 +231,7 @@ class Devices:
                 d = self.by_shape(shape or Orientation.PORTRAIT)
             else:
                 d = self._known(key) or self._arrived(key, shape or Orientation.LANDSCAPE, name)
+                assert d is not None  # an LCD frame always gets one
                 if shape is not None and d.screen != scr:
                     d.screen = str(scr)
                     d.player.set_screen(size_of(d.screen))
@@ -227,23 +243,68 @@ class Devices:
     def _known(self, key: str) -> Device | None:
         return next((d for d in self._all.values() if key in (d.id, d.key)), None)
 
-    def _arrived(self, key: str, orientation: Orientation, name: str) -> Device:
+    def _arrived(
+        self, key: str, orientation: Orientation, name: str, kind: DeviceType = DeviceType.LCD
+    ) -> Device | None:
+        """A new device for this frame. An e-ink one that finds no room gets None: no other device suits it."""
         first = self._all[LANDSCAPE]
-        if key.startswith(APP) and orientation is Orientation.LANDSCAPE and not first.key:
+        if key.startswith(APP) and orientation is Orientation.LANDSCAPE and not first.key and kind is DeviceType.LCD:
             # The app used to be only "a landscape screen". Now it says who it is, and keeps its settings.
             first.key = key
             self._save()
             return first
         if len(self._all) >= MAX_DEVICES:
             log.warning("%d devices already: %s is not added", len(self._all), key)
-            return self.by_shape(orientation)
+            return self.by_shape(orientation) if kind is DeviceType.LCD else None
         name = " ".join(name.split())[:MAX_NAME] or key
         log.info("a new device: %s (%s)", name, key)
-        d = Device(key, name, self._new_player(key, DeviceType.LCD, orientation), new=True)
+        d = Device(key, name, self._new_player(key, kind, orientation), new=True)
         d.player.load()  # nothing, unless an older state file is there
         self._all[key] = d
         self._save()
         return d
+
+    # ---- screens that fetch their pictures (trmnl.py) ----
+
+    def known(self, key: str) -> Device | None:
+        with self._lock:
+            return self._known(key)
+
+    def pulling(self, key: str, size: tuple[int, int], pull: Pull, name: str, address: str | None) -> Device:
+        """The device behind this screen, which is added when it is new. `pull`: what it says about itself; what the
+        server knows about it already is kept."""
+        with self._lock:
+            d = self._known(key)
+            if d is None:
+                shape = Orientation.LANDSCAPE if size[0] > size[1] else Orientation.PORTRAIT
+                d = self._arrived(key, shape, name, DeviceType.EINK)
+                if d is None:
+                    raise BadDevice(f"there are {MAX_DEVICES} devices already")
+                if d.player.cycle.display_seconds == self._config.default_display_seconds:
+                    d.player.set_settings(display_seconds=DISPLAY_SECONDS)
+            elif d.player.kind is not DeviceType.EINK or d.bloomin8:
+                raise BadDevice(f"{d.name} is another type of frame: give this one an id of its own")
+            if d.pull is None:
+                d.pull = pull
+            else:
+                p = d.pull
+                p.kind, p.inks, p.grey8 = pull.kind, pull.inks, pull.grey8
+                p.ppi, p.model, p.token = pull.ppi or p.ppi, pull.model or p.model, p.token or pull.token
+                p.battery = p.battery if pull.battery is None else pull.battery
+            d.screen = f"{size[0]}x{size[1]}"
+            self._fit(d)
+            if address:
+                d.seen = (address, self._clock())
+            self._save()
+            return d
+
+    @staticmethod
+    def _fit(d: Device) -> None:
+        """Tells the show how large the screen is. A pulling one says how its panel is made, not how it hangs."""
+        size = size_of(d.screen)
+        if size and d.pull and (size[0] > size[1]) != (d.player.orientation is Orientation.LANDSCAPE):
+            size = size[::-1]
+        d.player.set_screen(size)
 
     # ---- Bloomin8 frames (bloomin8.py) ----
 
@@ -261,7 +322,7 @@ class Devices:
             for other in self._all.values():
                 if other is not d and other.bloomin8 and other.bloomin8.serial == link.serial:
                     other.bloomin8 = None
-            d.bloomin8, d.new = link, False
+            d.bloomin8, d.new, d.pull = link, False, None
             d.screen = f"{size[0]}x{size[1]}"
             d.player.set_screen(size)
             self._save()
@@ -303,6 +364,8 @@ class Devices:
             if name is not None:
                 d.name = self._checked_name(name)
             d.player.become(kind or d.player.kind, orientation or d.player.orientation)
+            if d.pull:
+                self._fit(d)
             d.new = False
             self._save()
 
@@ -314,6 +377,14 @@ class Devices:
             del self._all[id_]
             self._save()
             d.player.forget()
+
+    def set_morning(self, id_: str, **new: Any) -> None:
+        """Raises BadMorning."""
+        with self._lock:
+            d = self.get(id_)
+            d.morning = d.morning.changed(**new)
+            d.new = False
+            self._save()
 
     # ---- a page instead of the pictures ----
 
@@ -384,8 +455,9 @@ class Devices:
             "display": "eink" if p.kind is DeviceType.EINK else "colour",
             "address": last[0] if last else None,
             "seen_at": last[1] if last else None,
-            "play": None if p.kind is DeviceType.EO1 or d.bloomin8 else f"/play?device={d.id}",
+            "play": None if p.kind is DeviceType.EO1 or d.bloomin8 or d.pull else f"/play?device={d.id}",
             "bloomin8": d.bloomin8.view() if d.bloomin8 else None,
+            "pull": d.pull.view() if d.pull else None,
             "page": {"url": page.url, "tag": page.tag, "until": page.until} if page else None,
             "add_photos": why_not(p.kind, p.orientation, "notifications") is None,  # can show the QR code
             "features": p.features(),

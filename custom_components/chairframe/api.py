@@ -92,6 +92,10 @@ class Server:
         """For the clock and weather on the player page; nothing shows on the EO1."""
         await self._call("PUT", "/api/weather", payload, auth=True)
 
+    async def update_morning_page(self, payload: dict[str, Any], device: str | None = None) -> None:
+        """Weather and events for the morning page on e-ink frames: every one's, or one frame's."""
+        await self._call("PUT", "/api/morning" + (_of(device) if device else ""), payload, auth=True)
+
     async def sky(self, payload: dict[str, Any], device: str = EO1) -> dict[str, Any]:
         return await self._call("POST", "/api/sky" + _of(device), payload, auth=True)
 
