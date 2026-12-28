@@ -210,7 +210,7 @@
     scope(function (which) {
       if (which === "only_this") {
         F.ops([{ coll: "overrides", key: e.event + "@" + e.date, set: { cancelled: true } }]);
-        undo = function () { F.ops([{ coll: "overrides", key: e.event + "@" + e.date, "delete": true }]); };
+        undo = function () { F.ops([{ coll: "overrides", key: e.event + "@" + e.date, set: { cancelled: false } }]); };
       } else if (which === "this_later") {
         F.ops([{ coll: "events", key: e.event, split: e.date, "delete": true }]);
         undo = null;

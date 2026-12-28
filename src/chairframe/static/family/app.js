@@ -42,7 +42,7 @@
     var first = !served;
     served = Date.now();
     F.draw();
-    if (first) F.toToday();
+    if (first) { F.toToday(); F.returned(); }
   };
   F.onlocked = function () { if (app.className !== "welcome") F.locked(); };
 
