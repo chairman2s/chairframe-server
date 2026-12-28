@@ -68,9 +68,10 @@ def available() -> bool:
 def read(jpeg: bytes, lang: str = "") -> dict:
     """The text in a photo.
 
-    → {"text": "…", "lines": [{"text", "x", "y", "w", "h", "conf", "digits", "n"}]}: the box as parts (0–1) of the
-    upright photo's width and height, `conf` 0–100, `digits` the same for the least clear number on the
+    → {"text": "…", "lines": [{"text", "x", "y", "w", "h", "conf", "digits", "n", "cells"}]}: the box as parts (0–1) of
+    the upright photo's width and height, `conf` 0–100, `digits` the same for the least clear number on the
     line (-1: no number), and `n` the line's place in `text`, which also has empty lines between paragraphs.
+    `cells` are the parts of the line that stand apart, as in a table: [place in "text", left, right] on the page.
     A photo that was hard to read also has "warning", a sentence for the person. None read at all raises `Unreadable`.
     """
     if not available():
@@ -416,9 +417,14 @@ def _result(lines: list[list[dict]], size: tuple[int, int], angle: float, scale:
             text.append("")
         bottom = y1
         words = group[0]["text"]
+        cells = [[0, x0, group[0]["x"] + group[0]["w"]]]
         for a, b in itertools.pairwise(group):
             gap = b["x"] - (a["x"] + a["w"])
-            words += ("   " if gap > 1.6 * tall else " ") + b["text"]
+            words += "   " if gap > 1.6 * tall else " "
+            if gap > 1.6 * tall:
+                cells.append([len(words), b["x"], 0])
+            cells[-1][2] = b["x"] + b["w"]
+            words += b["text"]
         # the box in the photo as it was taken: turn the corners back
         corners = [_back(x / scale, y / scale, level, (width, height), angle) for x in (x0, x1) for y in (y0, y1)]
         corners = [_quarter(x / width, y / height, turned) for x, y in corners]
@@ -436,6 +442,7 @@ def _result(lines: list[list[dict]], size: tuple[int, int], angle: float, scale:
                 "conf": round(statistics.fmean(w["conf"] for w in group)),
                 "digits": round(min(numbers)) if numbers else -1,
                 "n": len(text),
+                "cells": [[at, *(round(v / scale / level[0], 4) for v in ends)] for at, *ends in cells],
             }
         )
         text.append(words)
