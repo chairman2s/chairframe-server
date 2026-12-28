@@ -45,7 +45,7 @@ import time
 import zlib
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from ipaddress import IPv4Address, IPv4Network, ip_address
 from typing import Any, Protocol
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
@@ -69,6 +69,7 @@ LIST_SCOPE = "https://www.googleapis.com/auth/calendar.calendarlist.readonly"
 # Working locations, focus time and out-of-office are a job's, not a family's: they are not read at all.
 EVENT_TYPES = ("default", "birthday", "fromGmail")
 _KEY, _GENERATION, _WROTE, _DATES, _SINCE, _JOURNAL = "cfkey", "cfgen", "cfw", "cfd", "cfu", "cfj"
+_AHEAD = "cfa"  # see _ahead
 _CHUNK = 1000  # a property's value may have 1024 characters, longer ones are cut without a word
 _MAX_JOURNAL = 24_000  # all properties of an event: 32 kB
 _MAX_NOTES = 8192
@@ -198,6 +199,82 @@ def _clock(raw: Raw, tz: str) -> tuple[str, str, list[str]]:
     return _local(raw["start"], tz), _local(raw["end"], tz), [n for n in _ENDS if _second(raw[n], tz)]
 
 
+@dataclass
+class _Ahead:
+    """How a series is written whose first time the clocks skip."""
+
+    series: Series
+    out: list[str]  # its dates before the first one, which are left out
+    mark: str
+
+    def body(self) -> Raw:
+        s = self.series
+        rule = "RRULE:" + canonical.rule_for_ical(s.rrule, s.start, s.tz)
+        at = ",".join(re.sub("[-:]", "", d + s.start[10:]) + "00" for d in self.out)
+        return {**_when(s.start, s.end, s.tz), "recurrence": [rule, f"EXDATE;TZID={s.tz}:{at}"]}
+
+
+def _ahead(s: Series) -> _Ahead | None:
+    """A series at 02:30 whose first night has no 02:30 would be at 03:30 on all its dates in Google. So it begins on an
+    earlier date there, which is left out. None: there is no need to, or no way."""
+    if not s.rrule or s.all_day or canonical.on_the_clock(s.start, s.end, s.tz)[:2] == (s.start, s.end):
+        return None
+    first = date.fromisoformat(s.start[:10])
+    parts = dict(p.split("=", 1) for p in s.rrule.split(";"))
+    back = {"DAILY": 1, "WEEKLY": 7}.get(parts["FREQ"], 0) * int(parts.get("INTERVAL", 1)) or 1
+    new: dict[str, str | None] = {}
+    by = {p for p in parts if p.startswith("BY")}
+    if parts["FREQ"] == "MONTHLY" and not by:
+        new["BYMONTHDAY"] = str(first.day)
+    elif parts["FREQ"] == "YEARLY" and by <= {"BYMONTH"}:
+        new |= {"BYMONTH": parts.get("BYMONTH", str(first.month)), "BYMONTHDAY": str(first.day)}
+    if count := int(parts.get("COUNT", 0)):
+        days = _dates(s, first, count)
+        if len(days) < count:
+            return None
+        new |= {"COUNT": None, "UNTIL": f"{days[-1]:%Y%m%d}"}
+    before = (first - timedelta(days=back)).isoformat()
+    start, end = canonical.on_date(s.start, s.end, before)
+    ahead = replace(s, start=start, end=end, rrule=recur.written(s.rrule, **new), overrides={}, second=[])
+    if canonical.on_the_clock(start, end, s.tz)[:2] != (start, end):
+        return None
+    if _dates(ahead, first, 60) != _dates(s, first, 60):
+        return None
+    out = [d.isoformat() for d in recur.dates(ahead, date.fromisoformat(before), first)]
+    return _Ahead(ahead, out, json.dumps([s.start, s.end, s.rrule]))
+
+
+def _dates(s: Series, first: date, n: int) -> list[date]:
+    """The first n, or as many as there are."""
+    days, found = 400, []
+    while len(found) < n and first.toordinal() + days < date.max.toordinal():
+        found = recur.dates(s, first, first + timedelta(days=days))
+        days *= 4
+        if days > 400_000:
+            break
+    return found[:n]
+
+
+def _meant(master: Raw, s: Series) -> Series:
+    """What it is that begins on an earlier date there, unless a person has changed that."""
+    try:
+        start, end, rrule = json.loads(_private(master)[_AHEAD])
+        meant = replace(s, start=start, end=end, rrule=rrule)
+        ahead = _ahead(meant)
+    except (KeyError, ValueError, TypeError):
+        return s
+    if ahead is None:
+        return s
+    there = canonical.canon(ahead.series, s.tz)
+    same = there and (there.start, there.end, there.rrule) == (s.start, s.end, s.rrule)
+    return meant if same else s
+
+
+def _is_ahead(master: Raw, s: Series) -> bool:
+    """Whether it is read as something else than its start says."""
+    return bool(s.rrule) and _AHEAD in _private(master) and _local(master["start"], s.tz or "UTC") != s.start
+
+
 def _second(when: Raw, tz: str) -> bool:
     """Whether it is in the hour that is there twice, the second time."""
     if when.get("date"):
@@ -249,6 +326,11 @@ class _Group:
         for f, v in _texts(m).items():
             setattr(s, f, v)
         self.series = s = canonical.canon(s, self.home) or s
+        meant = _meant(m, s)
+        if meant is not s:  # unless someone has put back the date that is only there to begin on
+            out = {d for line in lines if line.upper().startswith("EXDATE") for d in self._exdates(line)}
+            if (ahead := _ahead(meant)) and out.issuperset(ahead.out):
+                self.series = s = meant
         if not s.rrule:
             return
         for line in lines:
@@ -288,8 +370,10 @@ class _Group:
         zone = ZoneInfo(self.series.tz)
         for day in (local.date(), local.date() - timedelta(days=1)):  # the day before: a time the clock change skips
             there = datetime.fromisoformat(day.isoformat() + self.series.start[10:])
-            # Which one of a time that is there twice, and where one that is skipped goes, is Google's affair
-            if at in [there.replace(tzinfo=zone, fold=f).astimezone(UTC) for f in (0, 1)]:
+            # Which one of a time that is there twice is Google's affair. One that is skipped is later, never earlier:
+            # an hour earlier is what is left of a series that was moved.
+            first, second = (there.replace(tzinfo=zone, fold=f).astimezone(UTC) for f in (0, 1))
+            if at == first or (at == second and second > first):
                 return day.isoformat()
         return None
 
@@ -490,6 +574,9 @@ class GoogleCalendar:
             }
             if want.rrule:
                 body["recurrence"] = ["RRULE:" + canonical.rule_for_ical(want.rrule, want.start, want.tz)]
+            if ahead := _ahead(want):
+                body |= ahead.body()
+                private[_AHEAD] = ahead.mark
             try:
                 made = self._call("POST", "", body=body, allow=(409,))
             except _Gone as e:
@@ -770,14 +857,16 @@ class GoogleCalendar:
             raise Refused(why)
         want = canonical.canon(series, self._home())
         assert want is not None  # fits() has looked
-        start, end, _ = canonical.on_the_clock(want.start, want.end, want.tz)
+        start, end = want.start, want.end
+        if want.rrule and _ahead(want) is None:  # a skipped first time that has no other form: Google has all like it
+            start, end, _ = canonical.on_the_clock(start, end, want.tz)
         rule, until = want.rrule, re.search(r"UNTIL=(\d{8})", want.rrule)
         if not rule:
             return want
         if until and until[1] < (first := start[:10].replace("-", "")):
             # Moved past its own end: the first date is what is left, and Google does not say that it keeps that
             rule = rule.replace(until[0], f"UNTIL={first}")
-        if (start, end, rule) != (want.start, want.end, want.rrule):  # a skipped first time: Google has all like it
+        if (start, end, rule) != (want.start, want.end, want.rrule):
             want = canonical.canon(replace(want, start=start, end=end, rrule=rule), self._home()) or want
         return want
 
@@ -800,6 +889,8 @@ class GoogleCalendar:
         private: dict[str, Any] = {_WROTE: _print(_fields(replace(want, overrides={})))}
         if group.singles or group.skipped or want.overrides:
             private |= self._journal_for(group, body, want)
+        if "recurrence" in body and (_AHEAD in _private(group.master) or _ahead(want)):
+            private[_AHEAD] = ahead.mark if (ahead := _ahead(want)) else None
         body["extendedProperties"] = {"private": private}
         mid = group.master["id"]
         made = self._call("PATCH", mid, body=body, etag=group.master.get("etag"))
@@ -838,6 +929,17 @@ class GoogleCalendar:
             want.rrule and not lines and not want.all_day
         ):  # a series must name its zone, a single event need not
             body |= _when(want.start, want.end, want.tz, want.second)
+        ahead = _ahead(want)
+        if ahead or _is_ahead(group.master, have):
+            if not moved and have.rrule == want.rrule and not group.skipped:
+                return body
+            keep = [x for x in lines if not x.upper().startswith(("RRULE", "EXRULE", "EXDATE"))]
+            if ahead:
+                now = ahead.body()
+                return body | now | {"recurrence": [*now["recurrence"], *keep]}
+            again = "RRULE:" + canonical.rule_for_ical(want.rrule, want.start, want.tz)
+            when = _when(want.start, want.end, want.tz, want.second)
+            return body | when | {"recurrence": [again, *keep] if want.rrule else []}
         # UNTIL is a moment there: with a new time of day it can mean another last date
         rule = canonical.rule(rules[0], want.start, want.tz) if rules else ""
         if have.all_day != want.all_day and "UNTIL" in rule:

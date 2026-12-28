@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Collection
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from functools import lru_cache
@@ -149,12 +150,16 @@ def canon(s: Series, home: str = "UTC") -> Series | None:
     end, all_day = moment(s.end), len(start) == 10
     if len(end) != len(start):
         end = ""
-    end = max(end, _next_day(start) if all_day else start)
+    if all_day or not end:
+        end = max(end, _next_day(start) if all_day else start)
     tz = "" if all_day else (s.tz or home)
     out = Series(text(s.title, "title"), start, end, all_day, tz, text(s.location, "location"), text(s.notes))
     out.rrule = rule(s.rrule, start, tz) if s.rrule else ""
     if not out.rrule:  # a series keeps its time of day: it is right on the other dates
-        out.start, out.end = _past_the_gap(start, end, tz)
+        out.start, out.end, out.second = on_the_clock(start, end, tz, s.second)
+    elif end < start:  # the night the clocks go back, or nonsense: as long as it is that night
+        a, b = recur.moments(datetime.fromisoformat(start), datetime.fromisoformat(end), _known(tz), s.second)
+        out.end = _later(start, b - a)
     for day, o in sorted(s.overrides.items()):
         if has_date(out, day) and (own := canon_override(out, day, o)):
             out.overrides[day] = own
@@ -174,38 +179,42 @@ def canon_override(s: Series, day: str, o: dict[str, Any]) -> dict[str, Any]:
     if o.get("all_day") is not None and bool(o["all_day"]) != (len(start) == 10):
         start = start[:10] if o["all_day"] else start + "T00:00"
     end = moment(o.get("end")) or (pattern[1] if start == pattern[0] else "")
-    if len(end) != len(start) or end < start:
+    second = o.get("second") or []
+    back = len(start) > 10 and len(end) == len(start) and ("end" in second or recur.twice(end, _known(s.tz)))
+    if len(end) != len(start) or (end < start and not back):
         end = _keep_length(start, pattern)
     if len(start) == 10 and end <= start:
         end = _next_day(start)
-    if (start, end) != pattern:
-        own["start"], own["end"] = _past_the_gap(start, end, s.tz)
+    when = on_the_clock(start, end, s.tz, second)
+    if when != on_the_clock(*pattern, s.tz):
+        own["start"], own["end"] = when[:2]
+        if when[2]:
+            own["second"] = when[2]
     return own
 
 
-def _past_the_gap(start: str, end: str, tz: str) -> tuple[str, str]:
-    """The night the clocks go forward has no 02:30. A start there is an hour later, and the end with it, or an event
-    until 03:00 would end before it starts. An end there is an hour later."""
+def on_the_clock(start: str, end: str, tz: str, second: Collection[str] = ()) -> tuple[str, str, list[str]]:
+    """The same moments as the clocks show them, and the `second` that says which: no time that is skipped, and none
+    that needs guessing. The rule is recur.moments, as it is for what the pages show."""
     if len(start) == 10 or not tz:
-        return start, end
-    if skipped := _skipped(start, tz):
-        return _later(start, skipped), _later(end, skipped)
-    return start, _later(end, _skipped(end, tz))
+        return start, end, []
+    zone = _known(tz)
+    a, b = recur.moments(datetime.fromisoformat(start), datetime.fromisoformat(end), zone, second)
+    there = [t.astimezone(recur.zone(zone)) for t in (a, b)]
+    texts = [recur.show(t.replace(tzinfo=None, fold=0), False) for t in there]
+    return texts[0], texts[1], [n for n, t in zip(("start", "end"), there, strict=True) if t.fold]
 
 
-def _skipped(at: str, tz: str) -> timedelta:
-    """How far the clocks go forward over this time of day; zero when it exists."""
+def _known(tz: str) -> str:
     try:
-        zone = recur.zone(tz)
+        recur.zone(tz)
     except ValueError:
-        return timedelta()
-    local = datetime.fromisoformat(at)
-    there = local.replace(tzinfo=zone).astimezone(UTC).astimezone(zone).replace(tzinfo=None)
-    return max(there - local, timedelta())
+        return "UTC"
+    return tz
 
 
 def _later(at: str, by: timedelta) -> str:
-    return (datetime.fromisoformat(at) + by).isoformat(timespec="minutes") if by else at
+    return (datetime.fromisoformat(at) + by).isoformat(timespec="minutes")
 
 
 def _next_day(day: str) -> str:

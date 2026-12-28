@@ -153,7 +153,8 @@ A `set` of a few fields of a record that is not here is refused as `missing`, wh
   "events": [{"id": "e1@2026-12-29", "event": "e1", "date": "2026-12-29", "repeats": true, "rrule": "FREQ=WEEKLY", "changed": false,
               "title": "Football", "start": "2026-12-29T17:00", "end": "2026-12-29T18:30", "all_day": false,
               "location": "", "notes": "", "people": ["p2"]}],
-  "chores": [{"key": "c1", "title": "Feed the cat", "person": "p2", "days": [], "stars": 1, "done": {"2026-12-28": "p2"}}],
+  "chores": [{"key": "c1", "title": "Feed the cat", "person": "p2", "days": [], "stars": 1, "done": {"2026-12-28": "p2"},
+              "gave": {}}],
   "rewards": [{"key": "r1", "title": "Film night", "cost": 10, "person": ""}],
   "meals": {"2026-12-28": {"title": "Fish soup", "notes": "", "shopping": []}},
   "lists": [{"key": "l1", "title": "Groceries", "items": [{"key": "i1", "text": "Milk", "done": false}]}],
@@ -174,11 +175,14 @@ An event is from one moment to another, and that is what counts. Its times are w
 
 1. **A time that comes twice is the first of the two**, unless the record's `second` names it: `["start"]`, `["end"]` or both. An end that would else be before the start is the second, also when nobody said so.
 2. **A start that is skipped** (02:30 in March) is as much later, and the end with it. An end alone that is skipped is as much later. The record keeps what was said.
-3. **The end shown is never before the start.** Where the clock would say so, the end is the start and the length: 02:30 to the second 02:00 shows as 02:30–03:00.
+   This is for what people say here. What comes from a calendar means what that calendar's own app shows. In a calendar file (Apple, feeds) a skipped time has the offset from before the change (RFC 5545, 3.3.5), start and
+   end each by itself: 02:00–03:30 comes in as 03:00–03:30. A series keeps its time of day, for its other dates.
+3. **The end shown is never before the start.** Where the clock would say so, the end is the start and the length: 02:30 to the second 02:00 shows as 02:30–03:00. 02:00 to the second 02:00 is not before it: that is 02:00–02:00, and `minutes` is 60.
 4. **The length shown is the real one.** Where the two times do not say it, the event has `minutes`: 01:00–06:00 in October is 360. Without `minutes`, it is what the times say.
 
 `second` goes when someone names another time, and is only kept for a time that does come twice. A series has none, since its times are for every date; its single dates can. Naming the times again just as they were
-shown changes nothing, so what a linked calendar said stays exactly as it was. A calendar's adapter has to hand over `second` from the offset it gets, and send a time with its offset, or in UTC, when `second` names it.
+shown changes nothing, so what a linked calendar said stays exactly as it was. Reading changes nothing either: a skipped time is compared with a calendar, and sent, as the later time it means, and the record is only written when the calendar has another
+time than that. A calendar's adapter has to hand over `second` from the offset it gets, and send a time with its offset, or in UTC, when `second` names it.
 
 ## Sync
 
@@ -188,7 +192,8 @@ service is merged with the hub, never with another service.
 - **A three-way merge.** For each event in each linked calendar the server keeps the *shadow*: what both sides agreed on last.
   Field by field: changed on one side only → that side; on both → the hub's value if it was changed after the service's `updated` time, else the service's.
 - **Never doubled.** The event's key travels with it (Google: the event id and `extendedProperties.private`; Graph: `transactionId` and an extended property;
-  CalDAV: the UID and file name). A create whose answer was lost finds itself again. Events with the same iCalendar UID are one.
+  CalDAV: the UID and file name). A create whose answer was lost finds itself again. An event that was deleted there is remembered for 400 days (`sync_past`): put back, it is the same event here,
+  and one we made in its place goes. Events with the same iCalendar UID are one.
 - **Never lost.** Every write is conditional (`If-Match`); on 412 it reads, merges and tries again. A delete on one side against an edit on the other: the edit wins.
 - **A lost sync token** (410) reads everything again and compares with the shadow. It never takes an empty answer for "all deleted" without the service saying so.
 - What a service cannot hold (`people`, or a rule Outlook has no form for) stays in the hub, and the account's `problem` says so in words.
@@ -386,7 +391,14 @@ that is changed there must be changed here too. What it does not know is shown a
 **With the server away** a page shows what it had with the edits on top (`guess.js`), says so, and asks every 2.5 s whether it is back. `tests/test_family_js.py` compares what the page guesses
 with what the server makes of the same edits. A reward's stars go at once, so it is not taken twice.
 
-**The time** (`clock.js`) is the server's, from the `Date` of its answers, in the household's zone; in between, the time that has passed is counted. So a wrong clock on a tablet, one that is put
+**What a page cannot know** of an edit without the server, such as whether a series had a date just outside the days shown, it shows with a dashed line (`unsure`), not wrongly or not at all.
+
+**Edits that are answered with 400, 413 or 422** are sent fewer at a time. One that fails alone is held for 1 s, then 2, 4 and so on to 5 min, while the others go on; the first edit
+that is taken frees all.
+
+**What the server refuses** is kept under "Not saved" with its text (`trouble.js`). When what it belongs to is gone (`gone`, `no_date`), the sheet offers it as a new event, dinner or thing on a list.
+
+**The time** (`clock.js`) is the server's, from `time` in `/view`, `/rev` and `/hello`, in the household's zone; in between, the time that has passed is counted. So a wrong clock on a tablet, one that is put
 right, and summer time change nothing. A device that slept with the server away goes by its own clock until there is an answer.
 
 `tests/test_family_pages.py` tries all this in a real browser, where there is one.
@@ -394,7 +406,7 @@ right, and summer time change nothing. A device that slept with the server away 
 ## A school note
 
 1. The phone sends the photo: `POST /api/family/notes` (the JPEG as the body) → `{"text": "…", "lines": [{"text", "x", "y", "w", "h", "conf", "digits", "n", "cells"}]}`
-   (the box as parts, 0–1, of the photo's width and height; `conf` 0–100, `digits` the same for the least clear number, -1 without one; `n` the line's index in `text`; `cells` its parts that stand apart: `[place in the line's text, left, right]`). Tesseract, on the
+   (the box as parts, 0–1, of the photo's width and height; `conf` 0–100, `digits` the same for the least clear number, -1 without one; `n` the line's index in `text`; `cells` its parts that stand apart: `[place in the line's text, left, right, middle from the top]`, as parts of the page's width). Tesseract, on the
    home server; the photo is not kept.
    A photo with no text that can be read gives 422 with a sentence for the person (take a flatter, sharper photo); one that was hard to read
    has the sentence in `warning`.
@@ -405,7 +417,9 @@ right, and summer time change nothing. A device that slept with the server away 
    `sure` is 0.75 or more only when all the evidence is there (`missing` in `notes.js`): day and month written together, the name in the
    same part of the sentence or row, a weekday that agrees, soon, the shape of an announcement, and no word of moving, calling off,
    the past or doubt. A date that opens the note or stands beside a place or a sender needs an event of its own.
-   A month drawn as a table is read by its columns (`cells` of the photo's lines) and is never sure (flag `grid`).
-   Left out: days just passed, case numbers, scores, numbered rules, menus and what is done every week.
+   A month drawn as a table is never sure (flag `grid`): in a photo all the numbers together show where the days stand (`cells`),
+   in text the columns do, or the order when there is one name for each day. A list with one thing for each day, like a rota, is
+   never sure, and neither is a date with a time of day beside it that was not understood.
+   Left out: what is past (past rows in a list of dates stay, never sure), what is full, a week number beside its dates, case numbers, scores, numbered rules, menus and what is done every week.
    Everything else is under 0.75 with the reason in `why`; the flag `doubt` means the line may say that it is off or moved.
 3. **The person sees each date beside the line it came from and confirms it. Nothing is saved before that**, however sure the reader is.

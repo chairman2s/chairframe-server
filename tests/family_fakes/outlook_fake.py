@@ -13,6 +13,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
+from email.utils import format_datetime
 from itertools import pairwise
 from typing import Any
 from urllib.parse import parse_qsl, quote, unquote, urlsplit
@@ -221,6 +222,7 @@ class OutlookFake:
             body = {"error": {"code": e.code, "message": e.message, "innerError": {"date": self._stamp(self._clock())}}}
         if fault:
             return None if fault.kind == "timeout" else self._failed(fault)
+        out = {"Date": format_datetime(self._clock(), usegmt=True), **out}
         return status, {"Content-Type": "application/json", **out}, b"" if body is None else json.dumps(body).encode()
 
     def _fault(self, method: str, path: str) -> Fault | None:

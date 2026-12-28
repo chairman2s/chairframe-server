@@ -72,7 +72,9 @@ screen ([device flow][device]) is not offered for calendars.
   same date of the moved series, and the one left behind to Google's bin. One whose date the series no longer has goes there too, and can be restored from it for some time; the hub does not show those either.
   Where Google has undone the changes itself, they are gone there, and so in the family calendar.
 - **The nights the clocks change.** Every time is sent with its offset, and which one of a time that comes twice is read from the offset (`second` in [family.md](family.md)).
-  Google keeps a moment, so a series whose *first* date begins or ends at a time the clocks skip is an hour later on all its dates.
+  Google keeps a moment, so a series whose *first* date begins or ends at a time the clocks skip would be an hour later on all its dates. It is written as a series that begins one step
+  earlier, with that date left out (`EXDATE`) and `COUNT` as the date it ends on; `cfa` in the private properties holds what was meant. Not tried with a real account. Where the rule has no such
+  form (every other month, first on the 1st), all its dates are an hour later, here as there.
 - **Half-written events** are finished by the next read; see the top of `google.py`.
 - **Ids.** We choose the event id from the key ([a-v and 0-9, never used twice][events]); a used one answers 409.
 - **Only what changed is sent** (PATCH, `If-Match`, `sendUpdates=none`), so guests, reminders, video links, colours, visibility, and formatted text in unchanged notes stay as they are.

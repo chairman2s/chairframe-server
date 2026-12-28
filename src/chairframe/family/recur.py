@@ -687,7 +687,7 @@ class Expanded:
         home = zone(self._zone)
         start = a.astimezone(home).replace(tzinfo=None, fold=0)
         end = b.astimezone(home).replace(tzinfo=None, fold=0)
-        if end < start or (end == start and b > a):
+        if end < start:
             end = start + (b - a)
         minutes = None if end - start == b - a else (b - a) // timedelta(minutes=1)
         return Occurrence(day, start, end, False, change, a, minutes)

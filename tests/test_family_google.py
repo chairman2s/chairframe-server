@@ -9,6 +9,7 @@ import random
 import re
 import shutil
 import subprocess
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
@@ -18,6 +19,8 @@ import pytest
 from family_fakes.google_fake import FakeGoogle
 
 from chairframe.family import google as g
+from chairframe.family import recur
+from chairframe.family import series as canonical
 from chairframe.family.model import Changed, Denied, Series, ServiceDown
 from chairframe.family.series import canon, outward
 
@@ -464,8 +467,7 @@ def test_the_night_the_clocks_change(fake, s, start, end):
         start,
         end,
     ]
-    assert see(fake)[0][:2] == (made.series.start, made.series.end)
-    assert see(fake) == shown(made.series)
+    assert see(fake) == [(*canonical.on_the_clock(*x[:2], "Europe/Oslo")[:2], *x[2:]) for x in shown(made.series)]
     assert same(cal.changes(None).items[0].series, made.series)
     writes = len([m for m, _ in fake.requests if m != "GET"])
     assert cal.update(made, made.series).etag == made.etag
@@ -483,6 +485,72 @@ def test_a_date_on_the_night_the_clocks_change(fake, day):
     s.overrides = {day: {"cancelled": True}}
     made = cal.update(made, s)
     assert same(made.series, s) and len(see(fake)) == 39
+
+
+@pytest.mark.parametrize("hours", [("02:30", "03:15"), ("01:30", "02:30"), ("02:00", "02:45")])
+@pytest.mark.parametrize(
+    "rrule",
+    ["FREQ=DAILY", "FREQ=DAILY;INTERVAL=3;COUNT=9", "FREQ=WEEKLY", "FREQ=WEEKLY;INTERVAL=2;BYDAY=TU,SU;WKST=SU",
+     "FREQ=WEEKLY;COUNT=5", "FREQ=WEEKLY;UNTIL=20270501", "FREQ=MONTHLY;COUNT=4", "FREQ=MONTHLY;INTERVAL=2;BYDAY=-1SU",
+     "FREQ=YEARLY", "FREQ=YEARLY;INTERVAL=2;BYMONTH=3;BYDAY=-1SU"],
+)  # fmt: skip
+def test_a_series_that_begins_at_a_skipped_time(fake, rrule, hours):
+    """Its first time is an hour later, and only that one: 02:30 on every other date."""
+    cal = link(fake)
+
+    def right(remote, want):
+        assert same(remote.series, want) and same(cal.get(remote.remote_id).series, want)
+        shown = fake.shown("2027-03-01", "2031-01-01")
+        days = recur.dates(want, date(2027, 3, 1), date(2031, 1, 1))
+        assert [x[0][:10] for x in shown] == [d.isoformat() for d in days]
+        for x, d in zip(shown, days, strict=True):
+            assert (
+                x[:2]
+                == canonical.on_the_clock(*canonical.on_date(want.start, want.end, d.isoformat()), "Europe/Oslo")[:2]
+            )
+
+    s = event(start=f"{GAP}T{hours[0]}", end=f"{GAP}T{hours[1]}", rrule=rrule)
+    made = cal.create("e1", s)
+    right(made, s)
+    writes = len([m for m, _ in fake.requests if m != "GET"])
+    assert cal.update(made, s).etag == made.etag
+    assert len([m for m, _ in fake.requests if m != "GET"]) == writes
+    made = cal.update(made, replace(s, title="Later"))
+    right(made, replace(s, title="Later"))
+    other = event(start=f"{GAP}T10:00", end=f"{GAP}T11:00", rrule=rrule)
+    made = cal.update(made, other)
+    right(made, other)
+    made = cal.update(made, s)
+    right(made, s)
+    s.overrides = {GAP: {"cancelled": True}, "2027-04-11": {"title": "Eleven"}}
+    assert same(cal.update(made, s).series, s)
+    s.overrides = {}
+    right(cal.update(cal.get(made.remote_id), s), s)
+
+
+def test_moved_to_a_skipped_time_with_a_date_of_its_own_an_hour_earlier(fake):
+    """The old changed date was at 01:00: that is not the 02:00 that the clocks skip, and it would show twice."""
+    cal = link(fake)
+    s = event(start=f"{GAP}T01:00", end=f"{GAP}T01:30", rrule="FREQ=WEEKLY;COUNT=5")
+    made = cal.create("e1", s)
+    s.overrides = {GAP: {"title": "Night", "end": f"{GAP}T03:00", "start": f"{GAP}T01:00"}}
+    made = cal.update(made, s)
+    s = replace(s, start=f"{GAP}T02:00", end=f"{GAP}T02:30")
+    made = cal.update(made, s)
+    s = replace(s, overrides={})
+    made = cal.update(made, s)
+    assert same(made.series, s) and same(cal.get(made.remote_id).series, s)
+    assert [x[0] for x in fake.shown("2027-03-01", "2027-04-05")] == [f"{GAP}T03:00", "2027-04-04T02:00"]
+
+
+def test_the_date_left_out_before_a_skipped_time_is_put_back(fake):
+    """Then Google shows it, and so do we."""
+    cal = link(fake)
+    s = event(start=f"{GAP}T02:00", end=f"{GAP}T02:15", rrule="FREQ=MONTHLY;INTERVAL=2;BYDAY=-1SU;COUNT=3")
+    made = cal.create("e1", s)
+    raw = fake.calendars["primary"].events[made.remote_id]
+    fake.person.edit(made.remote_id, recurrence=[x for x in raw["recurrence"] if not x.startswith("EXDATE")])
+    assert cal.get(made.remote_id).series.start == "2027-03-27T02:00"
 
 
 def test_a_first_date_that_is_not_on_the_rule(fake):

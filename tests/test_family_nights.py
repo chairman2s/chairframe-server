@@ -45,7 +45,7 @@ BACK, ON = "2027-10-31T", "2027-03-28T"
         ("UTC", BACK + "00:30", BACK + "01:00", [], ("02:30", "03:00", None)),
         (OSLO, BACK + "02:15", BACK + "02:45", ["end"], ("02:15", "02:45", 90)),
         (OSLO, BACK + "02:15", BACK + "02:45", ["start", "end"], ("02:15", "02:45", None)),
-        (OSLO, BACK + "02:15", BACK + "02:15", ["end"], ("02:15", "03:15", None)),
+        (OSLO, BACK + "02:15", BACK + "02:15", ["end"], ("02:15", "02:15", 60)),
         (OSLO, BACK + "01:00", BACK + "06:00", [], ("01:00", "06:00", 360)),
         ("UTC", "2027-10-30T23:00", BACK + "05:00", [], ("01:00", "06:00", 360)),
         (OSLO, ON + "02:30", ON + "03:00", [], ("03:30", "04:00", None)),
@@ -96,7 +96,7 @@ def test_any_moment_in_any_zone_is_kept():
         kept = fields.whole("events", {}, fields.clean("events", said), tz)
         assert (kept["start"], kept["end"], kept.get("second", [])) == (said["start"], said["end"], said["second"])
         occ = recur.Expanded(kept, {}, shown_in).once
-        assert occ.begins == a and occ.end >= occ.start and (occ.end > occ.start or a == b)
+        assert occ.begins == a and occ.end >= occ.start and (occ.end > occ.start or a == b or occ.minutes)
         long = timedelta(minutes=occ.minutes) if occ.minutes is not None else occ.end - occ.start
         assert long == b - a
         ordinary = kept | {"second": []}  # nobody said which: still never backwards

@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from family_fakes.caldav_fake import ics
+from family_fakes.nights import moments, nights
 
 from chairframe.family import ical
 from chairframe.family.model import Series
@@ -365,3 +366,65 @@ def test_an_hour_the_clocks_skip(start: str, end: str, want: tuple[str, str]) ->
     assert got and got.overrides == {"2027-03-08": {"start": day + want[0], "end": day + want[1]}} and canon(got) == got
     nightly = canon(Series("x", day + "02:30", day + "03:00", tz=oslo, rrule="FREQ=DAILY"))
     assert nightly and nightly.start == day + "02:30"
+
+
+@pytest.mark.parametrize("rrule", ["", "FREQ=WEEKLY"])
+def test_the_nights_the_clocks_change(rrule: str) -> None:
+    text = None
+    for s in nights(rrule):
+        want = canon(s, "Europe/Oslo")
+        assert want and moments(want) == moments(s)
+        for old in (None, text):
+            new = ical.write(outward(want), "u1", old, "Europe/Oslo", 0)
+            got = canon(ical.read(new, "Europe/Oslo").series, "Europe/Oslo")
+            assert got == want
+            assert ical.write(outward(want), "u1", new, "Europe/Oslo", 0) == new
+        text = new
+
+
+@pytest.mark.parametrize(
+    ("rrule", "start"),
+    [("FREQ=WEEKLY;BYDAY=TU", "2027-01-06"), ("FREQ=MONTHLY;BYMONTHDAY=5", "2027-01-06"),
+     ("FREQ=YEARLY;BYMONTH=1;BYMONTHDAY=5", "2027-02-05")],
+)  # fmt: skip
+def test_a_series_moved_to_another_day_repeats_on_that_day(rrule: str, start: str) -> None:
+    text = ics(
+        f"UID:x\nDTSTART;TZID=Europe/Oslo:20270105T170000\nDTEND;TZID=Europe/Oslo:20270105T180000\nRRULE:{rrule}"
+    )
+    was = canon(read(text), HOME)
+    assert was
+    now = canon(replace(was, start=f"{start}T17:00", end=f"{start}T18:00"), HOME)
+    assert now and now.rrule == was.rrule  # the day is left out: it is the one it starts on
+    assert canon(back(outward(now), text)[0], HOME) == now
+
+
+def _march(lines: str) -> str:
+    at = "\nDTEND;TZID=Europe/Oslo:20270328T"
+    return ics("UID:x\nSUMMARY:Night\n" + lines.replace(" - ", at).replace("AT ", "DTSTART;TZID=Europe/Oslo:20270328T"))
+
+
+@pytest.mark.parametrize(
+    ("said", "start", "end"),
+    [("020000 - 033000", "03:00", "03:30"), ("013000 - 023000", "01:30", "03:30"),
+     ("021500 - 024500", "03:15", "03:45"),
+     ("023000 - 030000", "03:30", "03:30"), ("020000\nDURATION:PT90M", "03:00", "04:30")],
+)  # fmt: skip
+def test_a_start_that_is_skipped_has_the_offset_from_before(said: str, start: str, end: str) -> None:
+    """RFC 5545, 3.3.5, and so what a phone shows of the same file."""
+    s = canon(read(_march(f"AT {said}")), HOME)
+    assert s and (s.start[11:], s.end[11:]) == (start, end)
+    again = write_again(s, _march(f"AT {said}"))
+    assert "T" + said[:6] in again and canon(read(again), HOME) == s
+
+
+def write_again(s: Series, text: str) -> str:
+    return ical.write(replace(outward(s), location="Hall"), "x", text, HOME, NOW).replace("LOCATION:Hall", "LOCATION:")
+
+
+def test_a_date_of_a_series_at_a_skipped_time() -> None:
+    s = Series(title="Night", start="2027-03-21T02:30", end="2027-03-21T03:15", tz=HOME, rrule="FREQ=WEEKLY")
+    s.overrides = {"2027-03-28": {"title": "Late"}}
+    now, text = back(s)
+    assert canon(now, HOME) == canon(s, HOME)
+    assert "DTSTART;TZID=Europe/Oslo:20270328T033000" in text and "DTEND;TZID=Europe/Oslo:20270328T041500" in text
+    assert ical.write(outward(now), "u1", text, HOME, NOW) == text

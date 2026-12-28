@@ -5,17 +5,20 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Collection
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from functools import lru_cache
 from typing import Any
 from zoneinfo import ZoneInfo, available_timezones
 
+from . import recur
 from . import series as forms
 from .model import Series
 from .winzones import TO_IANA, TO_WINDOWS
 
 PRODID = "-//ChairFrame//Family calendar//EN"
+ZONE = "X-CHAIRFRAME-TZ"  # the event's own zone, where we had to write its start in UTC
 OUR_UID = "@chairframe"  # ends the UID of every event we made: before it is the event's key
 _MAX_TEXT = 20 * 1024 * 1024
 
@@ -330,6 +333,17 @@ class _When:
     def all_day(self) -> bool:
         return not isinstance(self.at, datetime)
 
+    @property
+    def second(self) -> bool:
+        """Of a time that comes twice: a zone's own time is the first (RFC 5545, 3.3.5)."""
+        return isinstance(self.at, datetime) and bool(self.at.fold)
+
+    def there(self) -> _When:
+        """A time the clocks skip has the offset from before (RFC 5545, 3.3.5): 02:30 is 03:30."""
+        if self.all_day:
+            return self
+        return _When(_shift(_shift(self.at, self.tz, "UTC"), "UTC", self.tz), self.tz)
+
     def text(self) -> str:
         return self.at.strftime("%Y-%m-%dT%H:%M") if isinstance(self.at, datetime) else self.at.isoformat()
 
@@ -387,7 +401,20 @@ class _Reader:
                     out.add(w.to(tz).text()[:10])
         return out
 
-    def end(self, c: Component, start: _When) -> str:
+    def span(self, c: Component, start: _When, once: bool = True) -> tuple[str, str, list[str]]:
+        """Its start, its end and which of them are the second of a time that comes twice. A series keeps its time of
+        day though the clocks skip it on the first date."""
+        start = start.there() if once else start
+        end = self.end(c, start)
+        end = end.there() if once else end
+        if start.all_day:  # some write the last day itself
+            return start.text(), max(end.text(), (start.at + timedelta(days=1)).isoformat()), []
+        second = [n for n, w in (("start", start), ("end", end)) if w.second]
+        if end.text() < start.text() and not (end.second or recur.twice(end.text(), end.tz)):
+            end = start
+        return start.text(), end.text(), second
+
+    def end(self, c: Component, start: _When) -> _When:
         end = self.prop(c, "DTEND")
         if end is not None and end.all_day == start.all_day:
             end = end.to(start.tz)
@@ -397,10 +424,7 @@ class _Reader:
             end = None
         if end is None:
             end = _When(start.at + timedelta(days=1), "") if start.all_day else start
-        text = end.text()
-        if start.all_day:  # some write the last day itself
-            return max(text, (start.at + timedelta(days=1)).isoformat())
-        return max(text, start.text())
+        return end
 
 
 _DURATION = re.compile(r"([+-])?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$")
@@ -459,20 +483,24 @@ def read(text: str, home: str = "UTC") -> Resource:
     start = reader.prop(master, "DTSTART")
     if start is None:
         return res
+    if (p := master.get(ZONE)) and start.tz == "UTC" and (z := zone_name(unescape(p.value), home)):
+        start = start.to(z)  # one of ours, in UTC to say which of two times it is
     res.uid = master.text("UID")
     res.updated = max(_stamp(c) for c in (master, *singles))
     res.cancelled = _cancelled(master)
     if one := master.get("RECURRENCE-ID"):  # one date of someone's series: not the same event as the series
         res.uid += f"/{one.value}"
     rule = master.get("RRULE")
+    begin, end, second = reader.span(master, start, once=not master.get("RRULE"))
     s = Series(
         title=_clean(master.text("SUMMARY")),
-        start=start.text(),
-        end=reader.end(master, start),
+        start=begin,
+        end=end,
         all_day=start.all_day,
         tz=start.tz,
         location=_clean(master.text("LOCATION")),
         notes=_clean(master.text("DESCRIPTION")),
+        second=second,
     )
     s.rrule = forms.rule(rule.value, s.start, s.tz) if rule and not master.get("RECURRENCE-ID") else ""
     res.series = s
@@ -508,9 +536,12 @@ def _single(reader: _Reader, c: Component, s: Series, d: str) -> dict[str, Any]:
             own[f] = v
     if start := reader.prop(c, "DTSTART"):
         start = start.to(s.tz)
-        when = start.text(), reader.end(c, start)
-        if when != forms.on_date(s.start, s.end, d):
+        *when, second = reader.span(c, start)
+        pattern = forms.on_date(s.start, s.end, d)
+        if (*when, second) not in ((*pattern, []), forms.on_the_clock(*pattern, s.tz)):
             own["start"], own["end"] = when
+            if second:
+                own["second"] = second
     return own
 
 
@@ -536,11 +567,17 @@ def write(series: Series, uid: str, raw: str | None = None, home: str = "UTC", n
         dates = {id(c): _single_date(reader, c, old.tz) for c in singles}
     one_date = master.get("RECURRENCE-ID") is not None  # an invitation to one date of someone's series
 
-    moved = (old.start, old.end, old.all_day, old.tz) != (series.start, series.end, series.all_day, series.tz)
+    moved = _moment(old) != _moment(series)
     if moved:
-        _put_when(reader, master, series.start, series.end, series)
+        _put_when(reader, master, series.start, series.end, series, second=series.second)
+        if "start" in series.second and series.tz != "UTC":
+            master.put(ZONE, escape(series.tz))
+        else:
+            master.drop(ZONE)
     _put_texts(master, old, series.title, series.location, series.notes)
-    if old.rrule != series.rrule and not one_date:
+    # A part that the old start said as well is left out of ours, and may say something else with the new one
+    there = "" if raw is None else forms.rule(master.text("RRULE"), series.start, series.tz)
+    if there != series.rrule and not one_date:
         if series.rrule:
             master.put("RRULE", forms.rule_for_ical(series.rrule, series.start, series.tz))
         else:
@@ -574,17 +611,18 @@ def write(series: Series, uid: str, raw: str | None = None, home: str = "UTC", n
         if own.get("cancelled") or d in kept:
             continue
         c = master.copy()
-        c.drop("RRULE", "RDATE", "EXDATE", "RECURRENCE-ID")
+        c.drop("RRULE", "RDATE", "EXDATE", "RECURRENCE-ID", ZONE)
         kept[d] = c
         calendar.children.append(c)
     for d, c in kept.items():
         own = live.get(d) or {}
         pattern = forms.on_date(series.start, series.end, d)
-        start, end = own.get("start", pattern[0]), own.get("end", pattern[1])
-        has = _full(reader, c)
+        start, end, second = own.get("start"), own.get("end"), own.get("second") or []
+        if not start:  # on a night that skips it, the time it is then: other programs would keep a skipped end
+            start, end, second = forms.on_the_clock(*pattern, series.tz)
+        has = _full(reader, c, series.tz)
         want = (
-            start,
-            end,
+            (start, end, second),
             own.get("title", series.title),
             own.get("location", series.location),
             own.get("notes", series.notes),
@@ -595,21 +633,28 @@ def write(series: Series, uid: str, raw: str | None = None, home: str = "UTC", n
         if new or rid.to(series.tz).text() != right or rid.all_day != series.all_day:
             c.props.insert(1, Prop("RECURRENCE-ID", "")) if new else None
             c.put("RECURRENCE-ID", *_when(reader, master, right, series))
-        if has[:2] != want[:2] or (moved and has[5] != series.tz):
-            _put_when(reader, c, start, end, series, master)
-        if has[2:5] != want[2:]:
-            _put_texts(c, Series(title=has[2], location=has[3], notes=has[4]), *want[2:])
-        if new or has[:5] != want:
+        if has[0] != want[0] or (moved and not second and has[4] != series.tz):
+            _put_when(reader, c, start, end, series, master, second)
+        if has[1:4] != want[1:]:
+            _put_texts(c, Series(title=has[1], location=has[2], notes=has[3]), *want[1:])
+        if new or has[:4] != want:
             c.put("LAST-MODIFIED", at)
             c.put("DTSTAMP", at)
     _put_zones(calendar, series)
     return serialise(calendar)
 
 
-def _full(reader: _Reader, c: Component) -> tuple[str, str, str, str, str, str]:
+def _moment(s: Series) -> tuple[Any, ...]:
+    if s.rrule:
+        return s.start, s.end, s.second, s.all_day, s.tz
+    return *forms.on_the_clock(s.start, s.end, s.tz, s.second), s.all_day, s.tz
+
+
+def _full(reader: _Reader, c: Component, tz: str) -> tuple[tuple[str, str, list[str]], str, str, str, str]:
+    """When it is, its texts, and the zone it is written in."""
     start = reader.prop(c, "DTSTART")
     texts = _clean(c.text("SUMMARY")), _clean(c.text("LOCATION")), _clean(c.text("DESCRIPTION"))
-    return (start.text(), reader.end(c, start), *texts, start.tz) if start else ("", "", *texts, "")
+    return (reader.span(c, start.to(tz)), *texts, start.tz) if start else (("", "", []), *texts, "")
 
 
 def _put_texts(c: Component, old: Series, title: str, location: str, notes: str) -> None:
@@ -624,10 +669,16 @@ def _put_texts(c: Component, old: Series, title: str, location: str, notes: str)
         c.put("DESCRIPTION", escape(notes)) if notes else c.drop("DESCRIPTION")
 
 
-def _when(reader: _Reader, like: Component, text: str, series: Series) -> tuple[str, dict[str, str]]:
-    """The value and parameters of a time, with the zone's name as this resource already writes it."""
+def _when(
+    reader: _Reader, like: Component, text: str, series: Series, second: bool = False
+) -> tuple[str, dict[str, str]]:
+    """The value and parameters of a time, with the zone's name as this resource already writes it. The second of a
+    time that comes twice has no other form than UTC."""
     if len(text) == 10:
         return text.replace("-", ""), {"VALUE": "DATE"}
+    if second:
+        at = datetime.fromisoformat(text).replace(tzinfo=ZoneInfo(series.tz), fold=1).astimezone(UTC)
+        return at.strftime("%Y%m%dT%H%M%SZ"), {}
     value = text.replace("-", "").replace(":", "") + "00"
     if series.tz == "UTC":
         return value + "Z", {}
@@ -638,10 +689,17 @@ def _when(reader: _Reader, like: Component, text: str, series: Series) -> tuple[
 
 
 def _put_when(
-    reader: _Reader, c: Component, start: str, end: str, series: Series, like: Component | None = None
+    reader: _Reader,
+    c: Component,
+    start: str,
+    end: str,
+    series: Series,
+    like: Component | None = None,
+    second: Collection[str] = (),
 ) -> None:
-    value = _when(reader, like or c, start, series)
-    c.put("DTEND" if c.get("DTEND") or not c.get("DURATION") else "DURATION", *_when(reader, like or c, end, series))
+    value = _when(reader, like or c, start, series, "start" in second)
+    last = _when(reader, like or c, end, series, "end" in second)
+    c.put("DTEND" if c.get("DTEND") or not c.get("DURATION") else "DURATION", *last)
     if d := c.get("DURATION"):
         d.name = "DTEND"
     c.put("DTSTART", *value)

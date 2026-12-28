@@ -4,21 +4,25 @@ Microsoft's service, beyond its documentation, is listed in docs/family-outlook.
 from __future__ import annotations
 
 import itertools
+import json
 import random
 import sys
 from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
 
+import httpx
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+from family_fakes.nights import moments, nights
 from family_fakes.outlook_fake import Fault, Oops, OutlookFake
 
 from chairframe.family import outlook, recur
 from chairframe.family.model import Changed, Denied, Series, ServiceDown
 from chairframe.family.outlook import OutlookCalendar, Tokens, login_poll, login_start
+from chairframe.family.series import canon, outward
 
 OSLO = "Europe/Oslo"
 WEEKLY = Series(
@@ -434,6 +438,62 @@ def test_a_lost_answer_does_not_make_two(fake):
     assert len(fake.live()) == 4
 
 
+def test_a_create_that_arrives_late_does_not_make_two(fake):
+    sent = []
+
+    def lost(request):
+        sent.append(request)
+        raise httpx.ReadTimeout("no answer", request=request)
+
+    o = link(fake)
+    real, o._client = o._client, httpx.Client(
+        transport=httpx.MockTransport(lambda r: lost(r) if r.method == "POST" else real.send(r))
+    )  # fmt: skip
+    with pytest.raises(ServiceDown):
+        o.create("late", WEEKLY)
+    now = replace(WEEKLY, title="Changed since")
+    link(fake).create("late", now)  # another run of the server
+    for r in sent:
+        real.send(r)
+    assert [e.data["subject"] for e in fake.live()] == ["Changed since"]
+
+
+def test_a_create_that_arrives_just_before_the_next_is_given_back_as_it_is(fake):
+    """The hub merges: a person may have changed it already."""
+    now = replace(WEEKLY, title="Changed since", overrides={"2027-01-12": {"cancelled": True}})
+    old, o = link(fake), link(fake)
+    find, o._find = o._find, lambda key: None if old.create(key, WEEKLY) else find(key)
+    r = o.create("late", now)
+    assert r.series == WEEKLY and len(fake.live()) == 1
+    assert o.update(r, now).series == now
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_made_again_after_it_was_deleted(fake, conflict):
+    """Whether Outlook answers with the deleted one or says that there is one: another is made, and only one."""
+    handle = fake.handle
+
+    def strict(method, url, headers, content):
+        answer = handle(method, url, headers, content)
+        if method == "POST" and answer[0] == 201 and fake.events[json.loads(answer[2])["id"]].calendar == "deleted":
+            text = {"error": {"code": "ErrorDuplicateTransactionId", "message": "x"}}
+            return 409, {}, json.dumps(text).encode()
+        return answer
+
+    if conflict:
+        fake.handle = strict
+    o = link(fake)
+    for _ in range(3):
+        for _ in range(5):
+            try:
+                r = o.create("again", WEEKLY)
+                break
+            except ServiceDown:
+                assert conflict
+        assert [e.id for e in fake.live()] == [r.remote_id]
+        fake.person_deletes(r.remote_id)
+
+
 # -- news
 
 
@@ -552,7 +612,7 @@ def test_a_persons_event(fake):
         "",
         "Hi all\n- wine\n- menu (https://x.example/menu)",
     )
-    assert abs(r.updated - (fake.time + fake.skew)) < 60
+    assert abs(r.updated - fake.time) < 5
     body = fake.events[e.id].data["body"]
     o.update(r, replace(r.series, title="Supper"))
     data = fake.events[e.id].data
@@ -901,6 +961,51 @@ def test_a_series_that_starts_or_ends_in_a_skipped_hour(fake, start, end, ours):
     assert (o.get(i).series.start, o.get(i).series.end) == ("2027-03-28T03:30", "2027-03-28T04:30")
 
 
+def test_a_date_of_its_own_that_ends_an_hour_too_early_in_the_spring(fake):
+    """02:00-11:00 on the other dates, which is 03:00-12:00 on this one. 03:00-11:00 is something else."""
+    o = link(fake)
+    day, zone = "2027-03-28", "W. Europe Standard Time"
+    s = replace(WEEKLY, start="2027-03-14T02:00", end="2027-03-14T11:00", rrule="FREQ=WEEKLY;COUNT=12", overrides={})
+    r = o.create("e1", s)
+    when = {n: {"dateTime": f"{day}T{h}:00:00", "timeZone": zone} for n, h in (("start", "03"), ("end", 11))}
+    fake.person_edits(r.remote_id, day, **when)
+    r = o.get(r.remote_id)
+    assert (r.series.overrides[day].get("start"), r.series.overrides[day]["end"]) == (f"{day}T03:00", f"{day}T11:00")
+    r = o.update(r, s)
+    assert r.series == s and o.get(r.remote_id).series == s
+    ends = [x.end.hour for x in fake.events[r.remote_id].singles.values()]
+    assert ends in ([], [12])
+
+
+def test_which_edit_is_newer_goes_by_one_clock(fake):
+    """Outlook's clock is behind here (fake.skew)."""
+    o = link(fake)
+    r = o.create("e1", WEEKLY)
+    fake.time += 100
+    fake.person_edits(r.remote_id, subject="Theirs")
+    assert abs(o.get(r.remote_id).updated - fake.time) < 5
+
+
+def test_a_date_changed_between_two_of_our_requests_is_the_persons(fake):
+    """We write the series; before we look again a person gives one date notes of its own."""
+    o = link(fake)
+    r = o.create("e1", replace(WEEKLY, overrides={}))
+    want = replace(r.series, notes="All dates")
+    really, there = fake._patch, []
+
+    def patch(e, day, body):
+        out = really(e, day, body)
+        if not there:
+            there.append(1)
+            fake.person_edits(r.remote_id, "2027-01-19", body={"contentType": "text", "content": "Only this one"})
+        return out
+
+    fake._patch = patch
+    with pytest.raises(Changed):
+        o.update(r, want)
+    assert o.get(r.remote_id).series.overrides["2027-01-19"]["notes"] == "Only this one"
+
+
 def test_one_date_only_and_in_a_skipped_hour(fake):
     """No other date to ask: then what we wrote."""
     o = link(fake)
@@ -1074,3 +1179,20 @@ def test_a_time_on_one_date_of_an_all_day_series_of_another_zone(fake, home, zon
     want = replace(r.series, overrides=dates)
     assert o.update(r, want).series == want
     assert link(fake, tz=home).get(e.id).series == want
+
+
+@pytest.mark.parametrize("rrule", ["", "FREQ=WEEKLY"])
+def test_the_nights_the_clocks_change(fake, rrule):
+    o = link(fake)
+    r = None
+    for i, s in enumerate(nights(rrule)):
+        want = canon(s, "Europe/Oslo")
+        assert want and moments(want) == moments(s)
+        r = o.update(r, outward(want)) if r else o.create("moved", outward(want))
+        new = o.create(f"n{i}", outward(want)) if i % 5 == 0 else r
+        for x in (r, new):
+            assert canon(x.series, "Europe/Oslo") == want
+            assert canon(o.get(x.remote_id).series, "Europe/Oslo") == want
+        requests = len(fake.requests)
+        o.update(r, outward(want))
+        assert not any(m != "GET" for m, _ in fake.requests[requests:])

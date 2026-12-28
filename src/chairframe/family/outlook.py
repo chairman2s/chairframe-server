@@ -14,7 +14,8 @@ other times or another rule than the marker says, a person changed the series af
 forget anything need no marker: cut off in the middle, each part is either as before or as the hub has it.
 
 **Never doubled.** The event's key is in a second extended property (`ChairFrameKey`), which `create` looks for first.
-`transactionId` only covers a repeat of the very same request within one call.
+`transactionId` is made from the key, so a create that arrives after all, however late, makes no second event. When the
+event with that id has been deleted, the next one has the next id of the key.
 
 **What Outlook rewrites** (text into HTML, zones into Windows names, rules into its own form) is compared in one normal
 form. The property also holds what we wrote, and as long as Outlook's version still means the same, ours is reported.
@@ -32,9 +33,10 @@ import threading
 import time
 import uuid
 import zlib
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from itertools import islice, pairwise
 from typing import Any
@@ -44,6 +46,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from .model import Changed, Changes, Denied, Remote, Series, ServiceDown
+from .series import on_the_clock
 from .winzones import TO_IANA, TO_WINDOWS
 
 GRAPH = "https://graph.microsoft.com/v1.0"
@@ -51,6 +54,7 @@ LOGIN = "https://login.microsoftonline.com/common/oauth2/v2.0"
 SCOPES = "Calendars.ReadWrite offline_access User.Read"
 
 _SET = "{7c3f0f3e-6d0b-4c58-9a57-2f1d8f6f4b1e}"  # ours alone: made for this
+_OURS = uuid.UUID("7c3f0f3e-6d0b-4c58-9a57-2f1d8f6f4b1e")
 KEY_PROP = f"String {_SET} Name ChairFrameKey"
 STATE_PROP = f"String {_SET} Name ChairFrameState"
 _PROPS = f"singleValueExtendedProperties($filter=id eq '{KEY_PROP}' or id eq '{STATE_PROP}')"
@@ -476,6 +480,10 @@ def _zone(name: str | None) -> str | None:
     return TO_IANA.get(name) or (name if name in TO_WINDOWS else None)
 
 
+# A start, an end, and "start" and "end" when they are the second of a time that comes twice
+_When = tuple[str, ...]
+
+
 def _naive(value: str) -> datetime:
     return datetime.fromisoformat(value[:19])
 
@@ -485,6 +493,17 @@ def _in(value: dict[str, Any], tz: str) -> datetime:
     there = _zone(value.get("timeZone")) or "UTC"
     at = _naive(value["dateTime"])
     return at if there == tz else at.replace(tzinfo=ZoneInfo(there)).astimezone(ZoneInfo(tz)).replace(tzinfo=None)
+
+
+def _span_of(raw: dict[str, Any], zone: str) -> _When:
+    out, second = [], []
+    for name in ("start", "end"):
+        there = _zone(raw[name].get("timeZone")) or "UTC"
+        at = _naive(raw[name]["dateTime"]).replace(tzinfo=ZoneInfo(there)).astimezone(ZoneInfo(zone))
+        out.append(_text_of(at.replace(tzinfo=None)))
+        if at.fold:
+            second.append(name)
+    return (*out, *second)
 
 
 def _day(value: dict[str, Any], zone: str) -> str:
@@ -531,7 +550,7 @@ def _span(o: dict[str, Any], pattern: tuple[str, str]) -> tuple[str, str]:
         end = start
     if len(start) == 10 and end <= start:
         end = (date.fromisoformat(start) + timedelta(days=1)).isoformat()
-    return start, max(start, end)
+    return start, end if "end" in (o.get("second") or ()) else max(start, end)
 
 
 # -- texts -------------------------------------------------------------------------------------------------------------
@@ -639,8 +658,7 @@ class _Seen:
 
     raw: dict[str, Any]  # empty when cancelled
     own: dict[str, Any]  # what differs from the series; {"cancelled": True}
-    start: str = ""
-    end: str = ""
+    when: _When = ()
 
 
 @dataclass(slots=True)
@@ -664,7 +682,13 @@ def _first(s: Series, rule: Rule | None) -> tuple[str, str]:
 
 
 def _when_key(s: Series, rule: Rule | None) -> tuple[Any, ...]:
-    return *_first(s, rule), s.all_day, "" if s.all_day else TO_WINDOWS.get(s.tz, s.tz), rule
+    return (
+        *_first(s, rule),
+        s.all_day,
+        "" if s.all_day else TO_WINDOWS.get(s.tz, s.tz),
+        rule,
+        () if rule else tuple(s.second),
+    )
 
 
 def _prop(raw: dict[str, Any], name: str) -> str | None:
@@ -744,6 +768,10 @@ class OutlookCalendar:
         self._now, self._sleep = now, sleep
         self._copies: set[str] = set()  # events a person copied in Outlook, our key and all
         self._filters = True  # Outlook looks for events by their UID
+        self._made: dict[str, tuple[int, int]] = {}  # key → which transactionId is next, how often it was in the way
+        self._given: set[str] = set()  # ids of the events we made
+        self._server_time = 0.0  # as the last answer had it
+        self._ahead = 0.0  # how far our clock is ahead of Outlook's
         self._refused: dict[str, str] = {}  # what it did not accept, and its words: not asked for again
         self._clocks: dict[str, tuple[str, tuple[str, str] | None]] = {}  # _clock's answers
 
@@ -783,6 +811,11 @@ class OutlookCalendar:
                 self._sleep(wait or 1)
                 continue
             break
+        if there := _http_date(r):  # which of two edits is the newer: by one clock, ours
+            ahead = round(self._now() - there)
+            if abs(ahead - self._ahead) > 2:
+                self._ahead = float(ahead)
+        self._server_time = there or self._now()
         return self._answer(r)
 
     def _answer(self, r: httpx.Response) -> dict[str, Any]:
@@ -881,8 +914,11 @@ class OutlookCalendar:
             if own and TO_WINDOWS.get(own) == TO_WINDOWS.get(zone):
                 zone = own
                 break
+        if ours.get("second") and not recurrence and zone == "UTC" and _zone(ours.get("tz")):
+            zone = ours["tz"]  # it was written in UTC to say which of two times it is
         s = Series(all_day=bool(raw.get("isAllDay")), tz="" if raw.get("isAllDay") else zone)
-        s.start, s.end = self._times(raw, zone)
+        s.start, s.end, *second = self._times(raw, zone)
+        s.second = [] if recurrence else second
         if recurrence and not s.all_day and (_after_gap(s.start, zone) or _after_gap(s.end, zone)):
             s.start, s.end = self._clock(raw, s, zone, ours)
         s.title, s.location, s.notes = self._texts(raw)
@@ -917,12 +953,12 @@ class OutlookCalendar:
         self._unfinished(view)
         return view
 
-    def _times(self, raw: dict[str, Any], zone: str, s: Series | None = None) -> tuple[str, str]:
+    def _times(self, raw: dict[str, Any], zone: str, s: Series | None = None) -> _When:
         """`s`: the series it is a date of. A date of an all-day series that has a time has it in the home's zone."""
         if raw.get("isAllDay"):
             return _day(raw["start"], zone), _day(raw["end"], zone)
         zone = self._tz if s and s.all_day else zone
-        return _text_of(_in(raw["start"], zone)), _text_of(_in(raw["end"], zone))
+        return _span_of(raw, zone)
 
     def _clock(self, raw: dict[str, Any], s: Series, zone: str, ours: dict[str, Any]) -> tuple[str, str]:
         """The times of a series whose first date starts or ends in the hour that the clocks skip, or right after it:
@@ -933,7 +969,7 @@ class OutlookCalendar:
             days = (d for d in rule_from_graph(raw["recurrence"], first).dates(first) if d > first)
             for d in islice(days, 5):
                 for e in self._day_of(raw["id"], d):
-                    when = self._times(e, zone)
+                    when = self._times(e, zone)[:2]
                     if e.get("type") != "occurrence" or when[0][:10] != d.isoformat():
                         continue
                     if not any(_after_gap(t, zone) for t in when):
@@ -1001,19 +1037,28 @@ class OutlookCalendar:
                 own[f] = v
         when = self._when_of(e, s, day, zone)
         if when != _shift(s.start, s.end, day):
-            own["start"], own["end"] = when
-        return _Seen(e, own, *when)
+            own["start"], own["end"], *second = when
+            if second:
+                own["second"] = second
+        return _Seen(e, own, when)
 
-    def _when_of(self, e: dict[str, Any], s: Series, day: str, zone: str) -> tuple[str, str]:
+    def _when_of(self, e: dict[str, Any], s: Series, day: str, zone: str) -> _When:
         """The times of one date. When the clocks change the same event may end at another time of day, or start at
         one that does not exist: that is still the pattern."""
         when, pattern = self._times(e, zone, s), _shift(s.start, s.end, day)
         if when == pattern or e.get("isAllDay") or s.all_day:
             return when
+        if e.get("type") == "exception":  # its times are its own, and as Outlook shows them
+            return pattern if when == self._on_the_clock(*pattern, zone) else when
         at = datetime.fromisoformat(pattern[0]).replace(tzinfo=ZoneInfo(zone)).astimezone(UTC).replace(tzinfo=None)
         length = datetime.fromisoformat(s.end) - datetime.fromisoformat(s.start)
         start, end = _in(e["start"], "UTC"), _in(e["end"], "UTC")
-        return pattern if start == at and (end - start == length or when[1] == pattern[1]) else when
+        return pattern if start == at and (end - start == length or when[1:] == pattern[1:]) else when
+
+    @staticmethod
+    def _on_the_clock(start: str, end: str, tz: str, second: Collection[str] = ()) -> _When:
+        start, end, names = on_the_clock(start, end, tz, second)
+        return (start, end, *names)
 
     def _unfinished(self, view: _View) -> None:
         """Reports what was meant where a change was cut off."""
@@ -1046,7 +1091,7 @@ class OutlookCalendar:
             etag=_etag(raw),
             key=None if copy else (_prop(raw, KEY_PROP) or None),
             uid=_uid(raw),
-            updated=_stamp(raw),
+            updated=_stamp(raw) + self._ahead,
             series=view.series,
             raw={"read_only": _read_only(raw), "meeting": _meeting(raw)},
         )
@@ -1195,28 +1240,26 @@ class OutlookCalendar:
             "body": {"contentType": "text", "content": want.notes},
             "location": {"displayName": _short(want.location)},
             **self._when(want, rule),
-            "transactionId": str(uuid.uuid4()),
             "singleValueExtendedProperties": [{"id": KEY_PROP, "value": key}, self._state(_ours(want), todo)],
         }
         if rule is None:
             del body["recurrence"]
-        try:
-            try:
-                got = self._call("POST", f"{self._calendar}/events", body=body)
-            except Refused as e:
-                self._remember(series, e)
-                raise
-            except ServiceDown as e:
-                if e.retry_after:
-                    raise
-                # The answer was lost, perhaps: the same transactionId does not make another one
-                got = self._call("POST", f"{self._calendar}/events", body=body)
-        except _Conflict:
-            if raw := self._find(key):
-                return self._remote(raw)
-            raise ServiceDown("Outlook says the event is there already, but not where") from None
-        except _Gone:
-            raise ServiceDown("The calendar is no longer in Outlook. Choose another") from None
+        asked = self._server_time  # when it was not there yet
+        for _ in range(5):
+            got = self._post(key, body, series)
+            if got is None:  # it is there
+                if raw := self._find(key):
+                    return self._remote(raw)
+                raise ServiceDown("Outlook says the event is there already, but not where")
+            if (other := self._not_new(got, body, want, rule, asked)) is None:
+                self._given.add(got["id"])
+                break
+            if other:  # as it is: a person may have changed it since, and the hub merges the two
+                view = self._view(other)
+                return self._remote(self._finish(other, view) if view.state.get("todo") else other)
+            self._next(key)
+        else:
+            raise ServiceDown("Outlook gives us the deleted event instead of a new one")
         raw = {**got, "singleValueExtendedProperties": body["singleValueExtendedProperties"]}
         if todo:
             try:
@@ -1225,6 +1268,48 @@ class OutlookCalendar:
                 self._remember(series, e)
                 raise
         return self._remote(raw)
+
+    def _post(self, key: str, body: dict[str, Any], series: Series) -> dict[str, Any] | None:
+        """None: Outlook says it is there already."""
+        n, in_the_way = self._made.get(key, (0, 0))
+        body = {**body, "transactionId": str(uuid.uuid5(_OURS, f"{key} {n}"))}
+        try:
+            try:
+                return self._call("POST", f"{self._calendar}/events", body=body)
+            except Refused as e:
+                self._remember(series, e)
+                raise
+            except ServiceDown as e:
+                if e.retry_after:
+                    raise
+                # The answer was lost, perhaps: the same transactionId does not make another one
+                return self._call("POST", f"{self._calendar}/events", body=body)
+        except _Conflict:
+            self._made[key] = (n, in_the_way + 1)
+            if in_the_way >= 2:  # not found time after time: it is a deleted one
+                self._next(key)
+            return None
+        except _Gone:
+            raise ServiceDown("The calendar is no longer in Outlook. Choose another") from None
+
+    def _next(self, key: str) -> None:
+        if len(self._made) > 5000:
+            self._made.clear()
+        self._made[key] = (self._made.get(key, (0, 0))[0] + 1, 0)
+
+    def _not_new(self, got: dict[str, Any], body: dict[str, Any], want: Series, rule: Rule | None, asked: float) -> Any:
+        """None: this was made of what we sent just now. Else it is what an earlier request made, that arrived late: as
+        it is now, or {} when it is no longer in this calendar."""
+        try:
+            made = datetime.fromisoformat(got["createdDateTime"][:19]).replace(tzinfo=UTC).timestamp()
+        except (KeyError, TypeError, ValueError):
+            made = 0.0
+        if made >= asked - 1 and got["id"] not in self._given:
+            raw = {**got, "singleValueExtendedProperties": body["singleValueExtendedProperties"]}
+            if not self._differences(raw, self._view(raw), want, rule)[0]:
+                return None
+        raw = self._read(got["id"])
+        return raw if raw and self._here(raw) else {}
 
     def _find(self, key: str) -> dict[str, Any] | None:
         """The event that carries the key: the first one, should a person have copied it."""
@@ -1290,7 +1375,7 @@ class OutlookCalendar:
             or bool(view.kept)
             or meant not in (None, _as_json(want))
         )
-        old = {d: {"own": x.own, "when": (x.start, x.end)} for d, x in view.seen.items()}
+        old = {d: {"own": x.own, "when": x.when} for d, x in view.seen.items()}
         old |= view.kept
         if marked and view.unfinished:  # what it was before the change that was cut off
             old |= _kept(before := view.state["todo"]["old"], view, before.keys())
@@ -1307,8 +1392,10 @@ class OutlookCalendar:
         if rule is None:
             return {**raw, "exceptionOccurrences": [], "cancelledOccurrences": []}
         if patch:
-            raw = self._again(raw)
+            raw, before = self._again(raw), view.seen.keys()
             view = self._view(raw)
+            if view.seen.keys() - before:  # a write of the series makes none of these
+                raise Changed("A date was changed in Outlook meanwhile")
 
         refused: dict[str, str] = {}
         back = {d for d, x in view.seen.items() if not x.raw and not want.overrides.get(d, {}).get("cancelled")}
@@ -1393,7 +1480,7 @@ class OutlookCalendar:
             if d in wrote:
                 if wrote[d]:
                     mine = self._exception(wrote[d], new.series, d, zone)
-                    ok = x is not None and bool(x.raw) and (x.own, x.start, x.end) == (mine.own, mine.start, mine.end)
+                    ok = x is not None and bool(x.raw) and (x.own, x.when) == (mine.own, mine.when)
                 else:
                     ok = x is not None and not x.raw
             elif d not in nothing:
@@ -1436,8 +1523,12 @@ class OutlookCalendar:
         if _norm(v := own.get("notes", s.notes)) != notes:
             body["body"] = self._body(now, v)
         start, end = _span(own, _shift(s.start, s.end, day))
-        if self._when_of(now, s, day, zone) != (start, end) or bool(now.get("isAllDay")) != (len(start) == 10):
-            body |= self._span_json(start, end, self._tz if s.all_day and len(start) > 10 else zone)
+        second = own.get("second") or ()
+        tz = self._tz if s.all_day and len(start) > 10 else zone
+        meant = self._on_the_clock(start, end, tz, second)
+        if self._times(now, zone, s) != meant or bool(now.get("isAllDay")) != (len(start) == 10):
+            start, end, *second = meant
+            body |= self._span_json(start, end, tz, second)
         return body
 
     def _patch_master(self, raw: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
@@ -1494,10 +1585,16 @@ class OutlookCalendar:
 
     def _when(self, s: Series, rule: Rule | None) -> dict[str, Any]:
         start = date.fromisoformat(s.start[:10])
-        when = self._span_json(s.start, s.end, s.tz or self._tz)
+        when = self._span_json(s.start, s.end, s.tz or self._tz, () if rule else s.second)
         return {**when, "recurrence": rule_to_graph(rule, start) if rule else None}
 
-    def _span_json(self, start: str, end: str, tz: str) -> dict[str, Any]:
+    def _span_json(self, start: str, end: str, tz: str, second: Collection[str] = ()) -> dict[str, Any]:
+        """A time in a zone is the first of two: to name the second there is only UTC, for both."""
+        if second:
+            at = zip((start, end), ("start", "end"), strict=True)
+            both = [datetime.fromisoformat(t).replace(tzinfo=ZoneInfo(tz), fold=int(n in second)) for t, n in at]
+            start, end = (_text_of(t.astimezone(UTC)) for t in both)
+            tz = "UTC"
         zone = TO_WINDOWS.get(tz, "UTC")
         all_day = len(start) == 10
         clock = "T00:00:00" if all_day else ":00"
@@ -1541,8 +1638,10 @@ class OutlookCalendar:
                 continue
             own = {f: o[f] for f in _TEXTS if o.get(f) is not None and _PLAIN[f](o[f]) != _PLAIN[f](getattr(s, f))}
             pattern = _shift(s.start, s.end, d)
-            if (span := _span(o, pattern)) != pattern:
+            if (span := _span(o, pattern)) != pattern or o.get("second"):
                 own["start"], own["end"] = span
+                if o.get("second"):
+                    own["second"] = list(o["second"])
             if own:
                 s.overrides[d] = own
         return s, rule
@@ -1556,7 +1655,7 @@ class OutlookCalendar:
             start, end = datetime.fromisoformat(s.start), datetime.fromisoformat(s.end)
         except ValueError:
             return "The event has no start and end"
-        if end < start or (s.all_day and end <= start):
+        if (end < start and "end" not in s.second) or (s.all_day and end <= start):
             return "The event ends before it starts"
         if end - start > timedelta(days=5 * 365):
             return "Outlook keeps events of at most five years"
@@ -1632,6 +1731,8 @@ def _ours(s: Series) -> dict[str, Any]:
         out["notes"] = s.notes
     if s.rrule:
         out |= {"rrule": s.rrule, "start": s.start, "end": s.end}
+    elif s.second:
+        out["second"] = s.second
     return out
 
 
@@ -1643,7 +1744,7 @@ def _what(s: Series) -> str:
 
 
 def _as_json(s: Series) -> dict[str, Any]:
-    names = ("start", "end", "all_day", "tz", "rrule", "overrides")
+    names = ("start", "end", "all_day", "tz", "rrule", "overrides", "second")
     return {n: getattr(s, n) for n in names}
 
 
@@ -1663,7 +1764,7 @@ def _as_before(x: _Seen, before: dict[str, Any], pattern: tuple[str, str]) -> bo
     return (
         bool(was.get("cancelled")) == (not x.raw)
         and all(was.get(f) == x.own.get(f) for f in _TEXTS)
-        and (not x.raw or (x.start, x.end) in (tuple(before["when"]), pattern))
+        and (not x.raw or x.when in (tuple(before["when"]), pattern))
     )
 
 
@@ -1701,6 +1802,13 @@ def _unpack(token: str | None) -> dict[str, Any] | None:
         return json.loads(zlib.decompress(base64.urlsafe_b64decode(token[1:]))) if token and token[0] == "1" else None
     except (ValueError, zlib.error):
         return None
+
+
+def _http_date(r: httpx.Response) -> float:
+    try:
+        return parsedate_to_datetime(r.headers["Date"]).timestamp()
+    except (KeyError, ValueError, TypeError):
+        return 0.0
 
 
 def _retry_after(r: httpx.Response) -> float | None:

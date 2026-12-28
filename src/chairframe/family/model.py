@@ -26,8 +26,8 @@ class Changed(Exception):
         self.gone = gone
 
 
-FIELDS = ("title", "start", "end", "all_day", "tz", "location", "notes", "rrule")
-OVERRIDE_FIELDS = ("title", "start", "end", "location", "notes")
+FIELDS = ("title", "start", "end", "all_day", "tz", "location", "notes", "rrule", "second")
+OVERRIDE_FIELDS = ("title", "start", "end", "second", "location", "notes")
 
 
 @dataclass(slots=True)
@@ -46,6 +46,9 @@ class Series:
     notes: str = ""
     rrule: str = ""
     overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Of "start" and "end" those that are the second of a time that comes twice. A single date has its own `second`, a
+    # series none (docs/family.md, The nights the clocks change)
+    second: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)

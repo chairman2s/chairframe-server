@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -80,7 +82,7 @@ class House:
         out = {}
         for key, e in self.store.all("events").items():
             s = Series(**{f: e.get(f) or "" for f in ("title", "start", "end", "tz", "location", "notes", "rrule")})
-            s.overrides = self.store.overrides(key)
+            s.overrides, s.second = self.store.overrides(key), e.get("second") or []
             c = canon(s, HOME)
             assert c
             out[key] = c
@@ -624,6 +626,254 @@ def test_a_delete_that_got_no_answer_and_is_undone_here(house: House) -> None:
     assert [s.title for s in house.same()] == ["Football"]
 
 
+def test_an_event_that_does_not_fit_is_deleted_there_and_put_back(tmp_path: Path) -> None:
+    """The one that is back is the event it was, though the calendar cannot hold what that has become."""
+    from test_family_converge import Outlook
+
+    house = House(tmp_path)
+    there = Outlook(house.clock)
+    house.sync.services["outlook"] = lambda _: there.service()
+    a = house.sync.add_account("outlook", "", "Outlook")
+    dav, b = house.link()
+    dav.put(ics("UID:same\nSUMMARY:Dinner\nDTSTART:20270107T090000Z\nDTEND:20270107T100000Z"))
+
+    def rounds() -> None:
+        for _ in range(3):
+            house.now += 90
+            assert house.step(b).state == "ok" and house.step(a).state == "ok"
+
+    rounds()
+    (key,) = house.hub()
+    (event,) = there.o.live()
+    event.props.clear()  # some program took our mark away
+    there.o._touch(event)
+    rounds()
+    house.edit("events", key, rrule="FREQ=MONTHLY;INTERVAL=2;BYDAY=-1SU")
+    rounds()
+    assert "not up to date there" in house.sync.accounts()[0]["problem"]
+    there.o.person_deletes(event.id)
+    rounds()
+    assert not there.o.live()
+    event.calendar = "cal-main"
+    there.o.events[event.id] = event
+    there.o._touch(event)
+    rounds()
+    assert list(house.hub()) == [key] and len(house.there()) == 1
+
+
+@pytest.mark.parametrize("ours", [False, True])
+def test_the_first_one_is_put_back_after_we_made_it_again(house: House, ours: bool) -> None:
+    """Deleted there and changed here, so it was made anew; then that is undone there. It is one event, with all that
+    was said since."""
+    dav, _ = house.link()
+    if ours:
+        house.football()
+    else:
+        dav.put(ics("UID:theirs\nSUMMARY:Dinner\nDTSTART:20270107T090000Z\nDTEND:20270107T100000Z"))
+    house.same()
+    (key,) = house.hub()
+    ((href, (_, text)),) = dav.events().items()
+    dav.remove(href)
+    house.edit("events", key, notes="Bring cake")
+    house.same()
+    (again,) = dav.events()
+    if again == href:
+        return  # the same name: it can only be one
+    dav.put(text, href)
+    (one,) = house.same()
+    assert list(house.hub()) == [key] and one.notes == "Bring cake"
+
+
+def test_put_back_with_the_mark_of_the_event_it_was_copied_from(tmp_path: Path) -> None:
+    from test_family_converge import Outlook
+
+    from chairframe.family.outlook import KEY_PROP
+
+    house = House(tmp_path)
+    there = Outlook(house.clock)
+    house.sync.services["outlook"] = lambda _: there.service()
+    a = house.sync.add_account("outlook", "", "Outlook")
+
+    def rounds(n: int = 3) -> None:
+        for _ in range(n):
+            house.now += 1000
+            house.step(a)
+
+    there.create(1, Series(title="Mine", start="2027-01-07T10:00", end="2027-01-07T11:00", tz=HOME))
+    rounds()
+    (key,), (event,) = house.hub(), there.o.live()
+    there.o.person_deletes(event.id)
+    rounds()
+    event.props[KEY_PROP] = "phone.16"
+    there.o.person_moves(event.id, "cal-main")
+    rounds()
+    assert list(house.hub()) == [key] and len(there.o.live()) == 1
+
+
+def test_put_back_while_the_one_in_its_place_was_being_made(tmp_path: Path) -> None:
+    """Deleted there and changed here; the one we made instead had no answer, and the first is put back."""
+    from family_fakes.outlook_fake import Fault
+    from test_family_converge import Outlook
+
+    house = House(tmp_path)
+    there = Outlook(house.clock)
+    house.sync.services["outlook"] = lambda _: there.service()
+    a = house.sync.add_account("outlook", "", "Outlook")
+
+    def rounds() -> None:
+        for _ in range(4):
+            house.now += 1000
+            house.step(a)
+
+    house.football(rrule="")
+    rounds()
+    (first,) = there.o.live()
+    there.o.person_deletes(first.id)
+    house.edit("events", "e1", notes="Bring cake")
+    there.o.faults = [Fault("timeout", True, method="POST", path="events") for _ in range(2)]
+    house.now += 1000
+    house.step(a)
+    assert len(there.o.live()) == 1
+    there.o.person_moves(first.id, "cal-main")
+    rounds()
+    assert list(house.hub()) == ["e1"] and house.hub()["e1"].notes == "Bring cake"
+    assert len(there.o.live()) == 1
+
+
+@pytest.mark.parametrize("service", ["google", "outlook"])
+@pytest.mark.parametrize("fault", ["", "before", "after", "after, both"])
+@pytest.mark.parametrize("here", ["edited", "deleted and put back", "deleted and put back later", "both"])
+@pytest.mark.parametrize("between", [0, 1, 2, 3])
+def test_put_back_there_while_it_is_made_again(
+    tmp_path: Path, service: str, fault: str, here: str, between: int
+) -> None:
+    from test_family_converge import Google, Outlook
+
+    house = House(tmp_path)
+    there: Any = Google(house.clock) if service == "google" else Outlook(house.clock)
+    house.sync.services[service] = lambda _: there.service()
+    a = house.sync.add_account(service, "", service)
+
+    def rounds(n: int) -> None:
+        for _ in range(n):
+            house.now += 1000
+            house.step(a)
+
+    house.football(rrule="")
+    rounds(3)
+    ((i, _),) = there.series().items()
+    if service == "google":
+        was = dict(there.g.person.cal.events[i])
+        there.g.person.delete(i)
+    else:
+        there.o.person_deletes(i)
+    if here in ("edited", "both"):
+        house.edit("events", "e1", notes="Bring cake")
+    if here != "edited":
+        e = house.store.get("events", "e1")
+        house.delete("events", "e1")
+        if here == "deleted and put back later":
+            rounds(1)
+        house.edit("events", "e1", **{f: e[f] for f in ("title", "start", "end", "tz", "notes") if f in e})
+    left = [2 if "both" in fault else 1]
+
+    def lost(writes: bool) -> str | None:
+        if writes and fault and left[0]:
+            left[0] -= 1
+            return fault.split(",")[0]
+        return None
+
+    there.fault = lost
+    rounds(between)
+    if service == "google":
+        there.g._store(there.g.person.cal, was)
+    else:
+        there.o.person_moves(i, "cal-main")
+    rounds(6)
+    assert list(house.hub()) == ["e1"]
+    assert house.hub()["e1"].notes == ("Bring cake" if here in ("edited", "both") else "")
+    assert [canon(s, HOME) for s in there.series().values()] == list(house.hub().values())
+
+
+NIGHT = "2027-10-31T02:"  # comes twice in Oslo
+
+
+def test_the_second_of_two_times_goes_both_ways(house: House) -> None:
+    dav, _ = house.link()
+    house.football(start=NIGHT + "30", end=NIGHT + "50", tz="Europe/Oslo", second=["start", "end"], rrule="")
+    house.same()
+    (href,) = dav.events()
+    text = dav.events()[href][1]
+    assert "DTSTART:20271031T013000Z" in text and "DTEND:20271031T015000Z" in text
+    assert house.store.get("events", "e1")["second"] == ["start", "end"]
+    dav.put(text.replace("T013000Z", "T003000Z"), href)  # the first 02:30, to the second 02:50
+    house.same()
+    e = house.store.get("events", "e1")
+    assert (e["start"], e["end"], e["second"], e["tz"]) == (NIGHT + "30", NIGHT + "50", ["end"], "Europe/Oslo")
+    house.edit("events", "e1", start="2027-10-31T10:00", end="2027-10-31T11:00")
+    house.same()
+    assert "DTSTART;TZID=Europe/Oslo:20271031T100000" in dav.events()[href][1]
+
+
+def test_a_program_that_forgets_the_zone_of_a_second_time_has_not_moved_the_event(house: House) -> None:
+    dav, _ = house.link()
+    house.football(start=NIGHT + "30", end="2027-10-31T03:00", tz="Europe/Oslo", second=["start"], rrule="")
+    house.same()
+    (href,) = dav.events()
+    text = "\r\n".join(x for x in dav.events()[href][1].split("\r\n") if not x.startswith("X-CHAIRFRAME-TZ"))
+    assert "DTSTART:20271031T013000Z" in text
+    house.edit("events", "e1", start="2027-10-30T03:15", end="2027-10-30T04:15", second=[])
+    house.now += 5
+    stamp = datetime.fromtimestamp(house.now, UTC).strftime("%Y%m%dT%H%M%SZ")
+    text = re.sub(r"(LAST-MODIFIED|DTSTAMP):\S+", rf"\1:{stamp}", text)
+    dav.put(text.replace("SUMMARY:Football", "SUMMARY:Match"), href)
+    house.same()
+    e = house.store.get("events", "e1")
+    assert (e["title"], e["start"], e["tz"]) == ("Match", "2027-10-30T03:15", "Europe/Oslo")
+
+
+def test_a_date_of_a_series_is_the_second_of_two_times(house: House) -> None:
+    dav, _ = house.link()
+    house.football(start="2027-10-17T10:00", end="2027-10-17T11:00", tz="Europe/Oslo", rrule="FREQ=WEEKLY")
+    own = {"start": NIGHT + "30", "end": NIGHT + "00", "second": ["end"]}
+    house.edit("overrides", "e1@2027-10-31", **own)
+    house.same()
+    (href,) = dav.events()
+    text = dav.events()[href][1]
+    assert "DTEND:20271031T010000Z" in text
+    dav.put(text.replace("DTEND:20271031T010000Z", "DTEND:20271031T011500Z"), href)
+    house.same()
+    got = house.sync.store.overrides("e1")["2027-10-31"]
+    assert {f: got[f] for f in own} == {**own, "end": NIGHT + "15"}
+
+
+@pytest.mark.parametrize("single", [False, True])
+def test_a_skipped_time_stays_as_it_was_said(house: House, single: bool) -> None:
+    dav, _ = house.link()
+    said = {"start": "2027-03-28T02:30", "end": "2027-03-28T04:00"}
+    if single:
+        house.football(start="2027-03-21T10:00", end="2027-03-21T11:00", tz="Europe/Oslo", rrule="FREQ=WEEKLY")
+        house.edit("overrides", "e1@2027-03-28", **said)
+    else:
+        house.football(tz="Europe/Oslo", rrule="", **said)
+
+    def record() -> dict[str, Any]:
+        got = house.sync.store.overrides("e1")["2027-03-28"] if single else house.store.get("events", "e1")
+        return {f: got[f] for f in said}
+
+    house.same()
+    (href,) = dav.events()
+    text = dav.events()[href][1]
+    assert "20270328T033000" in text and "20270328T050000" in text and record() == said
+    i = text.rindex("SUMMARY")
+    dav.put(text[:i] + "SUMMARY:Changed there" + text[text.index("\r\n", i) :], href)
+    house.same()
+    assert record() == said
+    dav.put(dav.events()[href][1].replace("20270328T050000", "20270328T060000"), href)
+    house.same()
+    assert record() == {"start": "2027-03-28T03:30", "end": "2027-03-28T06:00"}
+
+
 def test_an_event_that_always_changes_as_it_is_written_is_set_aside(
     house: House, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -839,6 +1089,53 @@ def test_an_invitation_that_comes_after_our_copy(house: House) -> None:
     b_dav.put(text)
     house.one()
     assert ical.read(b_dav.events()[href(b_dav)][1]).uid == "inv@school"  # the real one stayed
+
+
+def test_an_invitation_that_comes_while_our_copy_is_on_its_way(tmp_path: Path) -> None:
+    """The answer to our copy is lost, and the invitation itself comes before the copy in the list."""
+    from test_family_converge import Outlook
+
+    from chairframe.family.model import ServiceDown
+
+    house = House(tmp_path)
+    there = Outlook(house.clock)
+    first: list[str] = []
+
+    class Slow:
+        def __init__(self) -> None:
+            self.real = there.service()
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.real, name)
+
+        def create(self, key: str, series: Series) -> Any:
+            self.real.create(key, series)
+            raise ServiceDown("no answer")
+
+        def changes(self, token: str | None) -> Any:
+            got = self.real.changes(token)
+            got.items.sort(key=lambda r: r.remote_id not in first)
+            return got
+
+    dav, a = house.link()
+    house.sync.services["outlook"] = lambda _: Slow()
+    b = house.sync.add_account("outlook", "", "Outlook")
+    house.step(b)
+    dav.put(ics("UID:inv@school\nSUMMARY:Parents' evening\nDTSTART:20270107T170000Z\nDTEND:20270107T180000Z"))
+    house.step(a)
+    house.step(b)
+    assert len(there.o.live()) == 1
+    when = {k: {"dateTime": f"2027-01-07T{h}:00:00", "timeZone": "UTC"} for k, h in (("start", 17), ("end", 18))}
+    theirs = there.o.person_makes(subject="Parents' evening", isOrganizer=False, **when)
+    head = bytes.fromhex("040000008200E00074C5B7101A82E008") + bytes(24)
+    theirs.uid = (head + b"vCal-Uid\x01\x00\x00\x00inv@school\x00").hex().upper()
+    first.append(theirs.id)
+    for _ in range(4):
+        house.now += 1000
+        house.step(b)
+        house.step(a)
+    assert len(house.hub()) == 1
+    assert [e.id for e in there.o.live()] == [theirs.id]
 
 
 def test_moved_from_one_calendar_to_the_other(house: House) -> None:

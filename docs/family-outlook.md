@@ -65,10 +65,15 @@ the person logs in again.
 | One series | the master, its `exceptionOccurrences` and `cancelledOccurrences`, read in one request [6][7]. The etag covers all of them |
 | What is new | a list of all events with their `changeKey`, compared with the last one, and `calendarView/delta` [8] for series where one date changed. The delta is only a hint: v1.0 has it for a window of dates only, it names deleted occurrences without their series, and people report that it misses deleted series. Everything is read once a day |
 | Deleted | not in the list, and not found when asked for. An empty list alone deletes nothing |
-| Same event twice | our key is in an extended property that `create` searches for first [9]; `transactionId` covers a repeat within one call |
+| Same event twice | our key is in an extended property that `create` searches for first [9]; `transactionId` is made from the key, so a create that arrives late makes no second one. If the event with that id was deleted, the key's next id is used |
+| Which edit is newer | Outlook's times are corrected by the `Date` of its answers, should the clock here be wrong |
+| A series only on nights that skip its time (last Sunday of March, 02:15) | No other date tells its time of day: it is kept as Outlook shows it, 03:15 |
 | Two writers | the state is read and compared before each write, and `If-Match` is sent. Only fields that changed are sent |
 | Texts | sent as plain text; Outlook makes HTML of it. A body people wrote is not touched unless the notes changed. The block with the link of an online meeting stays, as Microsoft requires [10] |
 | Time zones | Windows names [11]. `Europe/Oslo` and `Europe/Berlin` are the same zone in Outlook, so the event also remembers ours |
+| A date Outlook refuses | the other dates are written, `update` raises `Refused` with Outlook's words, and `fits` repeats them. It is not asked for again until the event changes or the server restarts. Until then it is reported as it was before, not as done and not as taken away |
+| A copy a person made | carries our key too. It is remembered as a copy for as long as it is there, also when the first event is gone and made again |
+| A series that starts in the hour the clocks skip | read in UTC, 02:30 looks like 03:30 on that date, so the time of day is taken from another date of the series |
 | Cut off in the middle | the marker described at the top of `outlook.py` |
 
 Not touched by us: guests, reminders, categories, colours, attachments, how free or busy it shows.
@@ -112,12 +117,14 @@ To try with a real Outlook.com account **and** a Microsoft 365 account, in this 
    no other way. If not, we say so in words and the date stays cancelled there.
 5. **Does the master get a new `changeKey` when one date changes?** ⇄ If not, and the calendar has no delta either, such a change is seen at the next daily reading.
 6. **Can exceptions and extended properties be read in one request?** ⇄ If refused, two are used.
-7. **Does an event in Deleted Items still answer to its immutable id?** ⇄ Assumed yes; we check that it is in the calendar by its `iCalUId`.
+7. **Does an event in Deleted Items still answer to its immutable id?** ⇄ Assumed yes; we check that it is in the calendar by its `iCalUId` ⇄. If that filter is
+   refused, the calendar's ids are listed, twice, before anything counts as deleted.
 8. **Is delta there for calendars other than the main one in v1.0?** ⇄ Microsoft's pages disagree. If not, the list alone is used.
 9. **All-day events**: ⇄ midnight in the zone asked for, or converted to it. Both are read right.
 10. **Zones that are new in Unicode's table** (such as "Alberta Standard Time") may be refused by Exchange; the event then stays on the wall with the reason.
 11. **What is left when the last date of a series is deleted.** Not in the fake.
-12. **`31`** in a monthly rule as "the last day" is documented for Exchange Web Services and Planner, not for Graph's events.
+12. **Does Outlook take a series whose first date starts in the hour the clocks skip**, and keep its time of day for the other dates? The fake says yes.
+13. **`31`** in a monthly rule as "the last day" is documented for Exchange Web Services and Planner, not for Graph's events.
 
 ## Read
 

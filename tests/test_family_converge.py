@@ -312,7 +312,8 @@ class Chaos:
         end = at + timedelta(minutes=self.r.choice((0, 30, 60, 600)))
         tz = self.r.choice((HOME, HOME, HOME, "America/New_York", "Asia/Tokyo", "UTC"))
         form = "%Y-%m-%dT%H:%M"
-        return {"start": at.strftime(form), "end": end.strftime(form), "all_day": False, "tz": tz}
+        second = self.r.choice(([], ["start"], ["end"], ["start", "end"])) if 0 < at.hour < 4 else []
+        return {"start": at.strftime(form), "end": end.strftime(form), "all_day": False, "tz": tz, "second": second}
 
     def rule(self, start: str) -> str:
         """Mostly one the first date is on, as the pages make them."""
@@ -353,7 +354,7 @@ class Chaos:
         if self.r.random() < 0.6:
             w = self.when()
             if w["all_day"] == s.all_day or self.r.random() < 0.2:
-                own |= {"start": w["start"], "end": w["end"]}
+                own |= {f: w[f] for f in ("start", "end", "second") if f in w}
         for f in ("title", "location", "notes"):
             if self.r.random() < 0.3:
                 own[f] = self.text() if f != "location" or self.r.random() < 0.7 else ""
@@ -459,7 +460,7 @@ class Chaos:
         e = self.store.get("events", key)
         assert e
         s = Series(**{f: e.get(f) or "" for f in ("title", "start", "end", "tz", "location", "notes", "rrule")})
-        s.overrides = self.store.overrides(key)
+        s.overrides, s.second = self.store.overrides(key), e.get("second") or []
         c = canon(s, HOME)
         assert c
         return c
