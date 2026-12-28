@@ -82,7 +82,8 @@ def test_the_first_start(house):
     v = c.get(WEEK).json()
     assert [(p["name"], p["child"], p["stars"]) for p in v["people"]] == [("Ida", False, 0), ("Bo", True, 0)]
     assert [x["title"] for x in v["lists"]] == ["Handleliste"]
-    assert v["settings"] == {"name": "Hansen", "tz": "Europe/Oslo", "lang": "nb", "week_start": 0}
+    more = {"holidays": "", "place": None, "dark": "auto"}
+    assert v["settings"] == {"name": "Hansen", "tz": "Europe/Oslo", "lang": "nb", "week_start": 0} | more
     assert (v["now"], v["today"]) == ("2026-12-28T15:00", "2026-12-28")
     assert house.client().post("/api/family/setup", json=SETUP | {"name": "Thief"}).status_code == 409
 
@@ -293,11 +294,14 @@ def test_the_view(wall):
         "notes": "",
         "people": [bo],
         "tz": "Europe/Oslo",
+        "remind": [],
+        "countdown": False,
+        "feed": "",
     }
     assert [(c["key"], c["done"]) for c in v["chores"]] == [("c", {"2026-12-28": bo})]
     assert [p["stars"] for p in v["people"]] == [5, 1]
     assert v["rewards"] == [{"key": "r", "title": "Film night", "cost": 2, "person": ""}]
-    assert v["meals"] == {"2026-12-28": {"title": "Fish soup", "notes": "", "shopping": []}}
+    assert v["meals"] == {"2026-12-28": {"title": "Fish soup", "notes": "", "shopping": [], "recipe": ""}}
     assert [i["text"] for i in v["lists"][0]["items"]] == ["Milk", "Bread"]
     assert v["accounts"] == []
 

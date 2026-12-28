@@ -10,7 +10,7 @@ occurs_on(series, date), dates(series, first, last)     the pattern, without sin
 end_before(rrule, start, date, tz), rest_from(...)      the two halves of "this and all later dates"
 moved(rrule, start, old, new)                           the series after one of its dates was moved to another day
 convert(text, from_tz, to_tz)                           a local time in another zone
-Expanded(fields, overrides, zone).window(a, b)          what a page shows
+Expanded(fields, overrides, zone).window(a, b)          what a page shows; .near(day): the next one, else the last
 
 `series` is a model.Series or a mapping with the same names.
 """
@@ -561,6 +561,40 @@ class Expanded:
                 if occ.overlaps(a, b):
                     out.append(occ)
         return out
+
+    def on(self, day: date) -> Occurrence | None:
+        """The occurrence the pattern has on this date, moved or not; None: none, or it was taken away."""
+        change = self.overrides.get(day) or {}
+        if self._rule is None or change.get("cancelled") or self._rule.between(day, day + DAY) != [day]:
+            return None
+        return self._occurrence(day, change)
+
+    def near(self, day: date, wanted: Callable[[Occurrence], bool] = lambda occ: True) -> Occurrence | None:
+        """The next occurrence that begins on this day or later; when there is none, the last one before."""
+        if self._one is not None:
+            return self._one if wanted(self._one) else None
+        assert self._rule is not None
+        starts = [occ.start.date() for occ in self._moved]
+        first = max(FIRST_DAY, min([self._rule.start, *starts]) - 2 * DAY)
+        end = min(LAST_DAY, max([self._rule.last, self._rule.start, *starts]) + 2 * DAY)
+
+        def between(a: date, b: date) -> list[Occurrence]:
+            found = self.window(datetime.combine(a, time()), datetime.combine(b, time()))
+            return [occ for occ in found if a <= occ.start.date() < b and wanted(occ)]
+
+        a, step = max(day, first), 35
+        while a < end:
+            b = min(end, a + timedelta(days=step))
+            if found := between(a, b):
+                return min(found, key=lambda occ: occ.start)
+            a, step = b, step * 4
+        b, step = min(day, end), 35
+        while b > first:
+            a = max(first, b - timedelta(days=step))
+            if found := between(a, b):
+                return max(found, key=lambda occ: occ.start)
+            b, step = a, step * 4
+        return None
 
     def _occurrence(self, day: date | None, change: dict[str, Any]) -> Occurrence:
         start = self._start if day is None else datetime.combine(day, self._start.time())

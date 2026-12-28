@@ -1,0 +1,946 @@
+"""The merge between the store and linked calendars (family/sync.py), one hard case at a time."""
+
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+from family_fakes.caldav_fake import FakeDav, ics
+
+from chairframe.family import ical
+from chairframe.family.model import Series
+from chairframe.family.series import canon
+from chairframe.family.store import Store
+from chairframe.family.sync import Report, Syncer
+
+HOME = "Europe/Oslo"
+T0 = 1_798_466_400.0
+
+
+class House:
+    """A store and calendars linked to it, with one clock for all that a test moves."""
+
+    def __init__(self, path: Path) -> None:
+        self.path, self.now = path, T0
+        self.davs: dict[str, FakeDav] = {}
+        self.open()
+        self.edit("settings", "family", tz=HOME)
+
+    def open(self) -> None:
+        """As after a restart."""
+        self.store = Store(self.path / "family.sqlite3", clock=self.clock, durable=False)
+        self.sync = Syncer(self.store, self.path, {"fake": lambda a: self.davs[a.calendar].service()}, self.clock)
+
+    def restart(self) -> None:
+        self.store.close()
+        self.open()
+
+    def clock(self) -> float:
+        return self.now
+
+    def link(self, name: str = "a", person: str = "", mirror: bool = True, **kw: Any) -> tuple[FakeDav, str]:
+        dav = self.davs[name] = FakeDav(self.clock, **kw)
+        return dav, self.sync.add_account("fake", name, name.upper(), person=person, mirror=mirror)
+
+    def edit(self, coll: str, key: str, **values: Any) -> None:
+        self.now += 1
+        (out,) = self.store.apply("wall", [{"coll": coll, "key": key, "set": values}])
+        assert "error" not in out, out
+
+    def delete(self, coll: str, key: str) -> None:
+        self.now += 1
+        (out,) = self.store.apply("wall", [{"coll": coll, "key": key, "delete": True}])
+        assert "error" not in out, out
+
+    def football(self, key: str = "e1", **more: Any) -> None:
+        fields = {"title": "Football", "start": "2027-01-05T17:00", "end": "2027-01-05T18:00", "tz": HOME}
+        self.edit("events", key, **{**fields, "rrule": "FREQ=WEEKLY;COUNT=10", **more})
+
+    def step(self, account: str) -> Report:
+        self.now += 1
+        return self.sync.step(account)
+
+    def settle(self, rounds: int = 6) -> None:
+        """Until a round over all calendars does nothing, which it must soon, and then nothing again."""
+        keys = [a["key"] for a in self.sync.accounts()]
+        for _ in range(rounds):
+            if all([self.step(k).quiet for k in keys]):
+                break
+        else:
+            raise AssertionError(f"no peace: {self.sync.accounts()}")
+        writes = [d.writes for d in self.davs.values()]
+        assert all([self.step(k).quiet for k in keys])
+        assert writes == [d.writes for d in self.davs.values()]
+
+    def hub(self) -> dict[str, Series]:
+        out = {}
+        for key, e in self.store.all("events").items():
+            s = Series(**{f: e.get(f) or "" for f in ("title", "start", "end", "tz", "location", "notes", "rrule")})
+            s.overrides = self.store.overrides(key)
+            c = canon(s, HOME)
+            assert c
+            out[key] = c
+        return out
+
+    def there(self, name: str = "a") -> list[Series]:
+        found = [canon(s, HOME) for s in self.davs[name].series().values()]
+        return sorted((s for s in found if s), key=repr)
+
+    def same(self) -> list[Series]:
+        """Settles, and all have the same: what that is."""
+        self.settle()
+        here = sorted(self.hub().values(), key=repr)
+        for name in self.davs:
+            assert self.there(name) == here, name
+        return here
+
+    def one(self) -> Series:
+        (s,) = self.same()
+        return s
+
+
+@pytest.fixture
+def house(tmp_path: Path) -> House:
+    return House(tmp_path)
+
+
+def href(dav: FakeDav) -> str:
+    (h,) = dav.events()
+    return h
+
+
+def set_(**values: Any) -> Callable[[Series], None]:
+    def change(s: Series) -> None:
+        for k, v in values.items():
+            setattr(s, k, v)
+
+    return change
+
+
+# -- both ways ---------------------------------------------------------------------------------------------------------
+
+
+def test_new_events_go_both_ways(house: House) -> None:
+    house.football()
+    dav, _a = house.link(person="p1")
+    house.edit("people", "p1", name="Ida")
+    dav.put(ics("UID:u1\nSUMMARY:Dentist\nDTSTART:20270107T090000Z\nDTEND:20270107T093000Z"))
+    assert [s.title for s in house.same()] == ["Dentist", "Football"]
+    (new,) = set(house.hub()) - {"e1"}
+    assert house.store.get("events", new)["people"] == ["p1"]  # from a person's calendar: theirs
+    assert "people" not in house.store.get("events", "e1")
+    (account,) = house.sync.accounts()
+    assert (account["state"], account["problem"], account["events"]) == ("ok", "", 2)
+
+
+def test_different_fields_both_get_their_way(house: House) -> None:
+    house.football()
+    dav, _ = house.link()
+    house.same()
+    house.edit("events", "e1", title="Match")
+    dav.edit(href(dav), set_(location="Hall", start="2027-01-05T19:00", end="2027-01-05T20:00"))
+    house.edit("events", "e1", notes="Shoes")
+    s = house.one()
+    assert (s.title, s.location, s.notes, s.start) == ("Match", "Hall", "Shoes", "2027-01-05T19:00")
+
+
+@pytest.mark.parametrize("skew", [-10_000, 0, 10_000])
+@pytest.mark.parametrize("hub_last", [True, False])
+def test_the_same_field_ends_as_one_of_the_two(house: House, skew: int, hub_last: bool) -> None:
+    house.football()
+    dav, _ = house.link()
+    house.same()
+    dav.clock = lambda: house.now + skew
+
+    def there() -> None:
+        house.now += 5
+        dav.edit(href(dav), set_(title="Theirs"))
+
+    if not hub_last:
+        house.edit("events", "e1", title="Ours")
+    there()
+    if hub_last:
+        house.now += 5
+        house.edit("events", "e1", title="Ours")
+    title = house.one().title
+    assert title in ("Ours", "Theirs")
+    if skew == 0:
+        assert title == ("Ours" if hub_last else "Theirs")
+
+
+def test_the_same_field_at_the_same_second(house: House) -> None:
+    house.football()
+    dav, _ = house.link()
+    house.same()
+    house.edit("events", "e1", title="Ours")
+    dav.edit(href(dav), set_(title="Theirs"))
+    assert house.one().title == "Theirs"
+
+
+def test_the_newest_wins_between_two_calendars_too(house: House) -> None:
+    house.football()
+    a_dav, _ = house.link("a")
+    b_dav, _b = house.link("b")
+    house.same()
+    house.now += 60
+    b_dav.edit(href(b_dav), set_(title="Early"))
+    house.now += 60
+    a_dav.edit(href(a_dav), set_(title="Late"))
+    house.now += 60
+    assert house.one().title == "Late"  # though b is read last
+
+
+def test_an_edit_beats_a_delete(house: House) -> None:
+    house.football("e1")
+    house.football("e2")
+    dav, _ = house.link()
+    house.same()
+    house.delete("events", "e1")
+    dav.edit(next(h for h in dav.events() if "e1" in h), set_(title="Kept here"))
+    dav.remove(next(h for h in dav.events() if "e2" in h))
+    house.edit("events", "e2", title="Kept there")
+    assert {k: s.title for k, s in house.hub().items()} == {"e2": "Kept there"}
+    assert [s.title for s in house.same()] == ["Kept here", "Kept there"]
+    assert set(house.hub()) == {"e1", "e2"}
+
+
+def test_deletes_go_both_ways(house: House) -> None:
+    for k in ("e1", "e2", "e3"):
+        house.football(k, title=k)
+    dav, _ = house.link()
+    house.same()
+    house.delete("events", "e1")
+    dav.remove(next(h for h in dav.events() if "e2" in h))
+    assert [s.title for s in house.same()] == ["e3"]
+
+
+# -- answers that get lost, and crashes --------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("then", ["nothing", "edit here", "edit there", "delete here", "delete there"])
+@pytest.mark.parametrize("what", ["create", "update", "delete"])
+@pytest.mark.parametrize("crash", [False, True])
+def test_a_write_whose_answer_was_lost(house: House, what: str, then: str, crash: bool) -> None:
+    dav, a = house.link()
+    if what != "create":
+        house.football()
+        house.same()
+    if what == "delete":
+        house.delete("events", "e1")
+    else:
+        house.football(title="Match")
+    dav.fault = lambda m, p: "after" if m in ("PUT", "DELETE") else None
+    assert house.step(a).failed
+    dav.fault = lambda m, p: None
+    if crash:
+        house.restart()
+    if then == "edit here":
+        house.edit("events", "e1", title="Later", start="2027-01-05T17:00")
+    elif then == "delete here":
+        house.delete("events", "e1")
+    elif then == "edit there" and dav.events():
+        dav.edit(href(dav), set_(title="Later"))
+    elif then == "delete there" and dav.events():
+        dav.remove(href(dav))
+    titles = [s.title for s in house.same()]
+    if then == "edit here" or (then == "edit there" and what != "delete"):
+        assert titles == ["Later"]
+    elif what == "delete" or then.startswith("delete"):
+        assert titles in ([], ["Match"]) if then == "delete there" else titles == []
+    else:
+        assert titles == ["Match"]
+
+
+def test_a_crash_between_the_write_and_saving_it(house: House, monkeypatch: pytest.MonkeyPatch) -> None:
+    from chairframe.family import sync
+
+    dav, a = house.link()
+    house.football()
+
+    def crash(*_: Any) -> bool:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as m:
+        m.setattr(sync._Run, "_landed", crash)
+        with pytest.raises(KeyboardInterrupt):
+            house.step(a)
+    assert len(dav.events()) == 1
+    house.restart()
+    house.edit("events", "e1", title="Match")
+    assert house.one().title == "Match" and len(dav.events()) == 1
+
+
+def test_an_edit_here_while_the_write_is_in_the_air(house: House) -> None:
+    dav, _ = house.link()
+    house.football()
+
+    def meanwhile(method: str, path: str) -> None:
+        if method == "PUT" and house.store.get("events", "e1")["title"] == "Football":
+            house.edit("events", "e1", title="Match")
+
+    dav.fault = meanwhile
+    assert house.one().title == "Match"
+
+
+def test_edits_there_each_time_we_write(house: House) -> None:
+    """412 again and again: what they change is merged each time, and it ends when they stop."""
+    house.football()
+    dav, _a = house.link()
+    house.same()
+    n = 0
+
+    def busy(method: str, path: str) -> None:
+        nonlocal n
+        if method == "PUT" and n < 20:
+            n += 1
+            dav.edit(href(dav), set_(location=f"Room {n}"))
+
+    dav.fault = busy
+    house.edit("events", "e1", title="Match")
+    house.settle(10)
+    s = house.one()
+    assert (s.title, s.location, n) == ("Match", "Room 20", 20)
+
+
+def test_a_lost_token_reads_everything(house: House) -> None:
+    for k in "abcd":
+        house.football(k, title=k)
+    dav, _ = house.link()
+    house.same()
+    for k, change in (("a", None), ("b", set_(title="B2"))):
+        h = next(h for h in dav.events() if h.endswith(f"/{k}.ics"))
+        dav.edit(h, change) if change else dav.remove(h)
+    house.edit("events", "c", title="C2")
+    dav.put(ics("UID:n\nSUMMARY:new\nDTSTART:20270107T090000Z"))
+    dav.expire()
+    assert [s.title for s in house.same()] == ["B2", "C2", "d", "new"]
+
+
+def test_deleted_and_made_again(house: House) -> None:
+    dav, _ = house.link()
+    text = ics("UID:u1\nSUMMARY:One\nDTSTART:20270107T090000Z")
+    dav.put(text)
+    assert house.one().title == "One"
+    dav.remove(href(dav))
+    assert house.same() == []
+    dav.put(text.replace("One", "Two"), "another-name.ics")
+    assert house.one().title == "Two"
+    # Moved to another file name between two looks
+    dav.remove(href(dav))
+    dav.put(text.replace("One", "Three"), "third.ics")
+    house.edit("events", next(iter(house.hub())), notes="Kept")
+    s = house.one()
+    assert (s.title, s.notes) == ("Three", "Kept")
+
+
+# -- single dates ------------------------------------------------------------------------------------------------------
+
+
+def test_single_dates_from_here(house: House) -> None:
+    house.football()
+    house.link()
+    house.edit("overrides", "e1@2027-01-12", start="2027-01-13T10:00", people=["p1"])
+    house.edit("overrides", "e1@2027-01-19", cancelled=True)
+    s = house.one()
+    moved = {"start": "2027-01-13T10:00", "end": "2027-01-13T11:00"}
+    assert s.overrides == {"2027-01-12": moved, "2027-01-19": {"cancelled": True}}
+    house.delete("overrides", "e1@2027-01-12")
+    house.edit("overrides", "e1@2027-01-19", cancelled=False)
+    assert house.one().overrides == {}
+
+
+def test_single_dates_from_there(house: House) -> None:
+    house.football()
+    dav, _ = house.link()
+    house.same()
+    house.edit("overrides", "e1@2027-01-12", people=["p1"])  # not told to the calendars
+    house.settle()
+
+    def change(s: Series) -> None:
+        s.overrides["2027-01-12"] = {"title": "Cup", "start": "2027-01-12T09:00", "end": "2027-01-12T10:00"}
+        s.overrides["2027-01-19"] = {"cancelled": True}
+        s.overrides["2027-01-26"] = {"location": "Hall"}
+
+    dav.edit(href(dav), change)
+    assert set(house.one().overrides) == {"2027-01-12", "2027-01-19", "2027-01-26"}
+    dav.edit(href(dav), set_(overrides={"2027-01-12": {"title": "Cup"}}))
+    assert house.one().overrides == {"2027-01-12": {"title": "Cup"}}
+    dav.edit(href(dav), set_(overrides={}))
+    assert house.one().overrides == {}
+    assert house.store.get("overrides", "e1@2027-01-12") == {"people": ["p1"]}
+
+
+def test_single_dates_from_both_at_once(house: House) -> None:
+    house.football()
+    house.edit("overrides", "e1@2027-01-12", title="Cup")
+    dav, _ = house.link()
+    house.same()
+    house.edit("overrides", "e1@2027-01-12", location="Hall")
+    house.edit("overrides", "e1@2027-01-19", cancelled=True)
+    house.edit("overrides", "e1@2027-01-26", cancelled=True)
+
+    def change(s: Series) -> None:
+        s.overrides["2027-01-12"] = {"start": "2027-01-12T09:00", "end": "2027-01-12T10:00"}
+        s.overrides["2027-01-19"] = {"title": "Edited"}
+        s.overrides["2027-02-02"] = {"cancelled": True}
+
+    dav.edit(href(dav), change)
+    assert house.one().overrides == {
+        "2027-01-12": {"location": "Hall", "start": "2027-01-12T09:00", "end": "2027-01-12T10:00"},
+        "2027-01-19": {"title": "Edited"},  # an edit beats taking the date away
+        "2027-01-26": {"cancelled": True},
+        "2027-02-02": {"cancelled": True},
+    }
+
+
+@pytest.mark.parametrize("side", ["here", "there"])
+def test_a_new_time_for_the_series_leaves_its_single_dates(house: House, side: str) -> None:
+    house.football()
+    house.edit("overrides", "e1@2027-01-12", title="Cup")
+    house.edit("overrides", "e1@2027-01-19", start="2027-01-20T10:00", end="2027-01-20T11:00")
+    house.edit("overrides", "e1@2027-01-26", cancelled=True)
+    dav, _ = house.link()
+    before = house.one().overrides
+    if side == "here":
+        house.edit("events", "e1", start="2027-01-05T19:30", end="2027-01-05T20:30")
+    else:
+        dav.edit(href(dav), set_(start="2027-01-05T19:30", end="2027-01-05T20:30"))
+    s = house.one()
+    assert s.start == "2027-01-05T19:30" and s.overrides == before
+
+
+@pytest.mark.parametrize("side", ["here", "there"])
+def test_dates_a_new_rule_does_not_have_sleep(house: House, side: str) -> None:
+    house.football()
+    house.edit("overrides", "e1@2027-01-12", title="Cup")
+    house.edit("overrides", "e1@2027-01-19", title="Final")
+    dav, _ = house.link()
+    house.same()
+    if side == "here":
+        house.edit("events", "e1", rrule="FREQ=WEEKLY;INTERVAL=2")
+    else:
+        dav.edit(href(dav), set_(rrule="FREQ=WEEKLY;INTERVAL=2"))
+    assert house.one().overrides == {"2027-01-19": {"title": "Final"}}
+    assert house.store.get("overrides", "e1@2027-01-12") == {"title": "Cup"}
+    house.edit("events", "e1", rrule="FREQ=WEEKLY")
+    assert set(house.one().overrides) == {"2027-01-12", "2027-01-19"}
+
+
+def test_this_and_later_here_meets_an_edit_there(house: House) -> None:
+    house.football()
+    dav, _ = house.link()
+    house.same()
+    split = {"coll": "events", "key": "e1", "split": "2027-01-19", "to": "e9", "set": {"title": "Handball"}}
+    house.store.apply("wall", [split])
+    dav.edit(href(dav), lambda s: s.overrides.update({"2027-01-26": {"location": "Hall"}}))
+    house.same()
+    assert house.hub()["e9"].overrides == {"2027-01-26": {"location": "Hall"}}
+    assert house.hub()["e1"].overrides == {}
+
+
+@pytest.mark.parametrize("what", ["title", "date", "cancel", "rule", "time", "delete", "nothing"])
+def test_all_dates_given_to_another_event_here_meets_an_edit_there(house: House, what: str) -> None:
+    """A split on the first date: the event is gone here and another is in its place. The store sends edits of the old
+    one on to it, so the old key does not come back."""
+    house.football(rrule="FREQ=WEEKLY")
+    house.edit("overrides", "e1@2027-01-12", title="Cup")
+    dav, _ = house.link()
+    house.same()
+    split = {"coll": "events", "key": "e1", "split": "2027-01-05", "to": "e9", "set": {"location": "Hall"}}
+    house.store.apply("wall", [split])
+    changes = {
+        "title": set_(title="Match"),
+        "date": lambda s: s.overrides.update({"2027-01-19": {"title": "Final"}}),
+        "cancel": lambda s: s.overrides.update({"2027-01-12": {"cancelled": True}}),
+        "rule": set_(rrule="", overrides={}),
+        "time": set_(start="2027-01-05T19:00", end="2027-01-05T20:00"),
+    }
+    old = href(dav)
+    if what == "delete":
+        dav.remove(old)
+    elif what != "nothing":
+        dav.edit(old, changes[what])
+    s = house.one()
+    assert set(house.hub()) == {"e9"} and s.location == "Hall"
+    assert s.title == ("Match" if what == "title" else "Football")
+    assert s.rrule == ("" if what == "rule" else "FREQ=WEEKLY")
+    assert s.start[11:] == ("19:00" if what == "time" else "17:00")
+    dates = {"2027-01-12": {"title": "Cup"}}
+    if what == "date":
+        dates["2027-01-19"] = {"title": "Final"}
+    elif what == "cancel":
+        dates = {"2027-01-12": {"cancelled": True}}
+    assert s.overrides == ({} if what == "rule" else dates)
+
+
+def test_a_series_split_once_and_deleted_later_meets_an_edit_there(house: House) -> None:
+    """It starts after the split by now, but it has not become the other event: the edit must not go there."""
+    house.football(rrule="FREQ=WEEKLY")
+    dav, _ = house.link()
+    other, _ = house.link("b")
+    split = {"coll": "events", "key": "e1", "split": "2027-02-02", "to": "e9", "set": {"title": "Later"}}
+    house.store.apply("wall", [split])
+    house.edit("events", "e1", start="2027-03-02T17:00", end="2027-03-02T18:00", rrule="FREQ=WEEKLY;COUNT=5")
+    assert [s.title for s in house.same()] == ["Football", "Later"]
+    before = house.hub()["e9"]
+    house.store.apply("wall", [{"coll": "events", "key": "e1", "delete": True}])
+    house.now += 5
+    dav.edit(next(h for h, (_, t) in dav.events().items() if "SUMMARY:Football" in t), set_(notes="Bring shoes"))
+    assert [(s.title, s.notes) for s in house.same()] == [("Football", "Bring shoes"), ("Later", "")]
+    assert house.hub()["e9"] == before and len(other.events()) == 2
+
+
+def test_the_old_event_put_back_there_is_one_of_its_own(house: House) -> None:
+    house.football(rrule="FREQ=WEEKLY")
+    dav, _ = house.link()
+    house.same()
+    old, (_, text) = next(iter(dav.events().items()))
+    house.store.apply("wall", [{"coll": "events", "key": "e1", "split": "2027-01-05", "to": "e9", "set": {}}])
+    house.same()
+    dav.put(text.replace("Football", "Old"), old)
+    assert [s.title for s in house.same()] == ["Football", "Old"]
+
+
+@pytest.mark.parametrize("where", ["_bring", "_both", "_landed", "_key_for", "_send"])
+def test_a_fault_with_one_event_does_not_stop_the_others(
+    house: House, monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    from chairframe.family import sync
+
+    house.football("bad", title="bad")
+    dav, a = house.link()
+    house.same()
+    real = getattr(sync._Run, where)
+
+    def faulty(run: Any, *args: Any, **kw: Any) -> Any:
+        if "bad" in repr(args):
+            raise AssertionError("a bug")
+        return real(run, *args, **kw)
+
+    with monkeypatch.context() as m:
+        m.setattr(sync._Run, where, faulty)
+        dav.edit(next(iter(dav.events())), set_(title="bad 2"))
+        dav.put(ics("UID:bad-3\nSUMMARY:bad 3\nDTSTART:20270107T090000Z"))
+        house.edit("events", "bad", location="Hall")
+        house.football("good", title="good")
+        dav.put(ics("UID:u1\nSUMMARY:fine\nDTSTART:20270107T090000Z"))
+        for _ in range(3):
+            assert house.step(a).state == "ok"
+        titles = {s.title for s in house.hub().values()}
+        assert {"good", "fine"} <= titles and {"good", "fine"} <= {s.title for s in house.there()}
+        if where != "_landed":  # that one had arrived, and is found right when it is read again
+            assert "Something went wrong with it here" in house.sync.accounts()[0]["problem"]
+    house.now += 7 * 3600  # with the fault mended nothing was lost
+    assert sorted(s.title for s in house.same()) == ["bad 2", "bad 3", "fine", "good"]
+    assert {s.location for s in house.there() if s.title == "bad 2"} == {"Hall"}
+    assert house.sync.accounts()[0]["problem"] == ""
+
+
+def test_an_event_that_cannot_be_asked_for_does_not_stop_the_others(house: House) -> None:
+    house.football("bad", title="bad")
+    house.football("other", title="other")
+    dav, a = house.link()
+    house.same()
+    bad = next(h for h, (_, text) in dav.events().items() if "SUMMARY:bad" in text)
+    service = house.sync._service(house.sync.account(a))
+    real, asked = service.get, []
+
+    def get(remote_id: str) -> Any:
+        if remote_id == bad:
+            asked.append(1)
+            raise ValueError("a bug")
+        return real(remote_id)
+
+    service.get = get  # type: ignore[method-assign]
+    dav.remove(bad)
+    house.football("good", title="good")
+    for _ in range(3):
+        assert house.step(a).state == "ok"
+    assert asked and "good" in {s.title for s in house.there()}
+    assert "1 event is" in house.sync.accounts()[0]["problem"]
+    service.get = real  # type: ignore[method-assign]
+    house.now += 7 * 3600
+    assert [s.title for s in house.same()] == ["good", "other"]
+    assert house.sync.accounts()[0]["problem"] == ""
+
+
+def test_a_copy_made_in_outlook_as_the_first_one_goes_is_an_event_of_its_own(tmp_path: Path) -> None:
+    """It carries our key along. The first one, put back in another calendar, must not become the copy or replace it."""
+    from test_family_converge import Outlook
+
+    house = House(tmp_path)
+    dav, _ = house.link()
+    href_ = dav.put(ics("UID:u1\nSUMMARY:First\nDTSTART:20270107T090000Z"))
+    text = dav.events()[href_][1]
+    there = Outlook(house.clock)
+    house.sync.services["outlook"] = lambda _: there.service()
+    house.sync.add_account("outlook", "", "Outlook")
+
+    def settle() -> list[str]:
+        for _ in range(6):
+            house.now += 90
+            for account in house.sync.accounts():
+                assert house.step(account["key"]).state == "ok"
+        return sorted(s.title for s in house.hub().values())
+
+    assert settle() == ["First"]
+    (first,) = there.o.live()
+    copied = there.o.person_copies(first.id)
+    there.o.person_edits(copied.id, subject="Second")
+    there.o.person_deletes(first.id)
+    dav.remove(href_)
+    assert settle() == ["Second"]
+    dav.put(text, href_)
+    assert settle() == ["First", "Second"]
+    assert (
+        sorted(s.title for s in dav.series().values()) == sorted(s.title for s in there.series().values()) == settle()
+    )
+
+
+def test_an_event_the_store_cannot_keep_is_counted(house: House) -> None:
+    dav, _ = house.link()
+    h = dav.put(ics("UID:u1\nSUMMARY:Very long\nDTSTART;VALUE=DATE:20270107\nDTEND;VALUE=DATE:20470107"))
+    dav.put(ics("UID:u2\nSUMMARY:fine\nDTSTART:20270107T090000Z"))
+    key = house.sync.accounts()[0]["key"]
+    for _ in range(3):
+        house.step(key)
+    assert [s.title for s in house.hub().values()] == ["fine"]
+    assert "1 event is" in house.sync.accounts()[0]["problem"]
+    dav.remove(h)
+    house.one()
+    assert house.sync.accounts()[0]["problem"] == ""
+
+
+@pytest.mark.parametrize("side", ["here", "there"])
+def test_another_first_date_all_day_and_other_zones(house: House, side: str) -> None:
+    house.football(rrule="FREQ=WEEKLY;UNTIL=20270401T215959Z")
+    house.edit("overrides", "e1@2027-01-12", title="Cup")
+    dav, _ = house.link()
+    house.same()
+    for start, end, tz in (
+        ("2027-01-06T17:00", "2027-01-06T18:00", HOME),
+        ("2027-01-06", "2027-01-08", ""),
+        ("2027-01-06T23:30", "2027-01-07T00:30", "America/New_York"),
+        ("2027-03-24T02:30", "2027-03-24T03:30", HOME),  # on the 28th there is no such time
+    ):
+        if side == "here":
+            house.edit("events", "e1", start=start, end=end, all_day=not tz, tz=tz)
+        else:
+            dav.edit(href(dav), set_(start=start, end=end, all_day=not tz, tz=tz))
+        s = house.one()
+        assert (s.start, s.end, s.tz) == (start, end, tz)
+
+
+# -- several calendars -------------------------------------------------------------------------------------------------
+
+
+def test_the_same_invitation_in_two_calendars_is_one_event(house: House) -> None:
+    a_dav, _ = house.link("a", person="p1")
+    b_dav, _ = house.link("b", person="p2")
+    text = ics("UID:inv@school\nSUMMARY:Parents' evening\nDTSTART:20270107T170000Z")
+    a_dav.put(text)
+    b_dav.put(text)
+    house.one()
+    (event,) = house.store.all("events").values()
+    assert event["people"] == ["p1", "p2"]
+    a_dav.edit(href(a_dav), set_(title="Moved"))
+    assert house.one().title == "Moved"
+
+
+def test_an_invitation_that_comes_after_our_copy(house: House) -> None:
+    house.link("a")
+    b_dav, _ = house.link("b")
+    text = ics("UID:inv@school\nSUMMARY:Parents' evening\nDTSTART:20270107T170000Z")
+    house.davs["a"].put(text)
+    house.same()
+    b_dav.put(text)
+    house.one()
+    assert ical.read(b_dav.events()[href(b_dav)][1]).uid == "inv@school"  # the real one stayed
+
+
+def test_moved_from_one_calendar_to_the_other(house: House) -> None:
+    a_dav, a = house.link("a", mirror=False)
+    b_dav, b = house.link("b", mirror=False)
+    text = ics("UID:u1\nSUMMARY:Swim\nDTSTART:20270107T170000Z")
+    for src, dst, order in ((a_dav, b_dav, (a, b)), (b_dav, a_dav, (a, b))):
+        src.put(text) if not src.events() else None
+        house.settle()
+        src.remove(href(src))
+        dst.put(text)
+        for k in order:
+            house.step(k)
+        house.settle()
+        assert (len(house.hub()), len(src.events()), len(dst.events())) == (1, 0, 1)
+
+
+def test_a_calendar_that_only_shares_its_own(house: House) -> None:
+    house.football()
+    dav, _ = house.link(mirror=False)
+    h = dav.put(ics("UID:work\nSUMMARY:Meeting\nDTSTART:20270107T170000Z"))
+    house.settle()
+    assert list(dav.events()) == [h] and len(house.hub()) == 2
+    key = next(k for k in house.hub() if k != "e1")
+    house.edit("events", key, title="Long meeting")
+    house.settle()
+    assert dav.series()[h].title == "Long meeting"
+    house.delete("events", key)
+    house.settle()
+    assert not dav.events() and set(house.hub()) == {"e1"}
+
+
+# -- a service that writes things its own way --------------------------------------------------------------------------
+
+
+def test_other_ways_to_write_the_same_are_no_changes(house: House) -> None:
+    def rewrite(c: ical.Component) -> None:
+        for e in c.children:
+            if e.name == "VEVENT":
+                if d := e.get("DESCRIPTION"):
+                    d.value += " \\n"
+                if r := e.get("RRULE"):
+                    r.value = ";".join(reversed(r.value.split(";"))) + ";INTERVAL=1;WKST=SU;BYDAY=TU"
+
+    dav, _ = house.link()
+    dav.rewrite = rewrite
+    house.football(notes="Shoes", title=" Football ")
+    house.one()
+    assert dav.writes == 1
+    house.edit("events", "e1", notes="Shoes and water")
+    house.one()
+    assert dav.writes == 2
+
+
+def test_two_services_that_disagree_about_letters_leave_each_other_alone(house: House) -> None:
+    def make(f: Callable[[str], str]) -> Callable[[ical.Component], None]:
+        def rewrite(c: ical.Component) -> None:
+            for e in c.children:
+                if t := e.get("SUMMARY"):
+                    t.value = f(t.value)
+
+        return rewrite
+
+    house.link("a")[0].rewrite = make(str.upper)
+    house.link("b")[0].rewrite = make(str.lower)
+    house.football()
+    house.settle(8)
+    house.edit("events", "e1", title="Handball")
+    house.settle(8)
+    assert {house.there("a")[0].title, house.there("b")[0].title} == {"HANDBALL", "handball"}
+
+
+def test_what_a_service_cannot_hold_stays_here(house: House) -> None:
+    dav, a = house.link()
+    house.football()
+    house.same()
+    service = house.sync._service(house.sync.account(a))
+    service.fits = lambda s: "It has no form for this repetition." if "BYSETPOS" in s.rrule else None
+    odd = "FREQ=MONTHLY;BYDAY=TU;BYSETPOS=2"
+    house.edit("events", "e1", rrule=odd, title="Match")
+    house.football("e2", rrule=odd)
+    house.settle()
+    assert house.sync.accounts()[0]["problem"].startswith("2 events are not up to date there. It has no form")
+    assert house.there()[0].title == "Football" and house.hub()["e1"].title == "Match"
+    dav.edit(href(dav), set_(location="Hall"))  # what they change still comes in
+    house.settle()
+    assert house.hub()["e1"].location == "Hall"
+    house.edit("events", "e1", rrule="FREQ=WEEKLY")
+    house.delete("events", "e2")
+    assert house.one().title == "Match"
+    assert house.sync.accounts()[0]["problem"] == ""
+
+
+def test_people_only_in_the_store(house: House) -> None:
+    house.football()
+    dav, _ = house.link()
+    house.same()
+    writes = dav.writes
+    house.edit("events", "e1", people=["p1"])
+    house.edit("items", "i1", list="l", text="Milk")
+    house.settle()
+    assert dav.writes == writes
+
+
+# -- trouble -----------------------------------------------------------------------------------------------------------
+
+
+def test_away_backs_off_and_comes_back(house: House) -> None:
+    dav, a = house.link()
+    house.football()
+    dav.fault = lambda m, p: "500"
+    waits = []
+    for _ in range(12):
+        assert house.step(a).state == "away"
+        waits.append(house.sync.account(a).next_at - house.now)
+    assert 15 <= waits[0] <= 30 and 1800 <= waits[-1] <= 3600
+    dav.fault = lambda m, p: "429"
+    house.step(a)
+    dav.fault = lambda m, p: None
+    house.one()
+    assert house.sync.accounts()[0]["problem"] == "" and house.sync.account(a).tries == 0
+
+
+@pytest.mark.parametrize("ask", [None, 3000.0])
+def test_asked_to_wait_it_waits_longer(house: House, ask: float | None) -> None:
+    from chairframe.family.model import ServiceDown
+
+    _, a = house.link()
+
+    class Busy:
+        def changes(self, token: str | None) -> Any:
+            raise ServiceDown("Slow down", 60.0 if ask is None else ask)
+
+    house.sync.services["fake"] = lambda _: Busy()  # type: ignore[assignment,return-value]
+    house.sync.forget_service(a)
+    waits = []
+    for _ in range(8):
+        assert house.step(a).state == "away"
+        waits.append(house.sync.account(a).next_at - house.now)
+    assert waits[0] >= (ask or 150) and 3600 <= waits[-1] <= 7200
+
+
+@pytest.mark.parametrize("service", ["google", "outlook", "caldav", "apple"])
+def test_how_often_it_asks(house: House, service: str) -> None:
+    from chairframe.family.sync import POLL_SECONDS
+
+    _, a = house.link()
+    house.sync.services[service] = house.sync.services["fake"]
+    house.sync._set_account(a, service=service)
+    waits = []
+    for _ in range(60):
+        house.now += 7.3
+        assert house.step(a).state == "ok"
+        at = house.sync.account(a).next_at
+        waits.append(at - house.now)
+        assert 2 <= at % 60 <= 58 or POLL_SECONDS[1] - POLL_SECONDS[0] < 4
+    assert POLL_SECONDS[0] <= min(waits) and max(waits) <= POLL_SECONDS[1]
+    assert max(waits) - min(waits) > (POLL_SECONDS[1] - POLL_SECONDS[0]) / 3
+
+
+def test_the_settings_page_asks_once_when_it_is_opened(house: House) -> None:
+    _, a = house.link()
+    house.same()
+
+    def due() -> bool:
+        return house.sync.account(a).next_at == 0
+
+    house.sync.opened()
+    assert due()
+    house.step(a)
+    for _ in range(100):  # a page left open that keeps asking
+        house.now += 5
+        house.sync.opened()
+        assert not due()
+    house.now += 61
+    house.sync.opened()
+    assert due()
+
+
+def test_one_event_the_service_chokes_on_does_not_stop_the_others(house: House) -> None:
+    dav, a = house.link()
+    for k in ("bad", "e1", "e2"):
+        house.football(k, title=k)
+    dav.fault = lambda m, p: "500" if m == "PUT" and "bad" in p else None
+    for _ in range(8):
+        house.step(a)
+    assert sorted(s.title for s in house.there()) == ["e1", "e2"]
+    assert "1 event is not up to date" in house.sync.accounts()[0]["problem"]
+    writes = len(dav.requests)
+    house.step(a)
+    assert "PUT" not in [m for m, _ in dav.requests[writes:]]  # not over and over
+    dav.fault = lambda m, p: None
+    house.edit("events", "bad", title="good")
+    assert len(house.same()) == 3 and house.sync.accounts()[0]["problem"] == ""
+
+
+def test_a_new_password(house: House) -> None:
+    dav, a = house.link()
+    dav.password = "new"
+    assert house.step(a).state == "login"
+    assert house.sync.accounts()[0]["state"] == "login"
+    dav.password = "abcd-efgh-ijkl-mnop"
+    house.sync.logged_in("")
+    house.same()
+
+
+@pytest.mark.parametrize("side", ["here", "there"])
+@pytest.mark.parametrize("answer", ["accept", "restore"])
+def test_most_events_deleted_at_once_asks_first(house: House, side: str, answer: str) -> None:
+    dav, a = house.link()
+    for i in range(30):
+        house.football(f"e{i}", title=str(i))
+    house.same()
+    if side == "there":
+        for h in list(dav.events())[:20]:
+            dav.remove(h)
+    else:
+        for i in range(20):
+            house.delete("events", f"e{i}")
+    writes = dav.writes
+    for _ in range(3):
+        assert house.step(a).state == "check"
+    assert "20 of 30" in house.sync.accounts()[0]["problem"]
+    assert (dav.writes, len(house.hub())) == (writes, 30 if side == "there" else 10)
+    house.sync.answer(a, answer)
+    assert len(house.same()) == (10 if answer == "accept" else 30)
+
+
+def test_an_empty_calendar_after_a_lost_token_asks_first(house: House) -> None:
+    dav, a = house.link()
+    for i in range(30):
+        house.football(f"e{i}")
+    house.same()
+    for events in dav.calendars.values():
+        events.clear()
+    dav.expire()
+    assert house.step(a).state == "check" and len(house.hub()) == 30
+
+
+def test_unlinking_leaves_the_events(house: House) -> None:
+    dav, a = house.link()
+    house.football()
+    dav.put(ics("UID:u1\nSUMMARY:Dentist\nDTSTART:20270107T090000Z"))
+    house.same()
+    house.sync.remove_account(a)
+    assert (len(house.hub()), len(dav.events()), house.sync.accounts()) == (2, 2, [])
+    house.sync.add_account("fake", "a", "A")
+    assert len(house.same()) == 2  # linked again: found again, not doubled
+
+
+def test_two_houses_on_one_calendar(tmp_path: Path) -> None:
+    """Grandparents with a wall of their own, on the same shared calendar."""
+    one, two = House(tmp_path / "1"), House(tmp_path / "2")
+    dav, _ = one.link()
+    two.davs["a"] = dav
+    two.sync.add_account("fake", "a", "A")
+    one.football()
+    for _ in range(3):
+        one.same()
+        two.same()
+    two.edit("events", "e1", title="Match")
+    two.settle()
+    assert one.one().title == "Match" and two.one().title == "Match"
+
+
+def test_by_itself(house: House) -> None:
+    house.sync.clock = time.time
+    house.store._clock = time.time
+    dav, _a = house.link()
+    house.sync.start()
+    try:
+        house.football()
+        for _ in range(100):
+            if dav.events():
+                break
+            time.sleep(0.05)
+        assert [s.title for s in house.there()] == ["Football"]
+    finally:
+        house.sync.stop()
+
+
+def test_no_secret_in_what_the_pages_get(house: House) -> None:
+    house.link()
+    assert "login" not in json.dumps(house.sync.accounts()[0])

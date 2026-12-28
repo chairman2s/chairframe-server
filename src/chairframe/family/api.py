@@ -32,9 +32,14 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
-from . import fields, recur
+from . import fields, recur, weather
 from .access import Access, device_name, scheme
+from .backup import Backup
+from .feeds import Feeds
 from .fields import Bad
+from .history import History
+from .outside import Rounds
+from .reminders import Reminders
 from .store import Store
 from .view import MAX_DAYS, View
 
@@ -166,11 +171,33 @@ def router(
             if isinstance(op, dict) and not op.get("id"):
                 op["id"] = ""  # needed here: without it a repeated one cannot be told from a new one
 
+        device = access.device(request)
+
         def save() -> Response:
-            results = store.apply(client, todo, tz=store.settings()["tz"])
+            results = store.apply(client, todo, tz=store.settings()["tz"], who=device.name if device else "")
             return _json({"rev": store.rev, "results": results})
 
         return await _saving(save)
+
+    @api.get("/api/family/recipes/{key}", dependencies=ours)
+    def recipe(key: str) -> Response:
+        if (r := store.get("recipes", key)) is None:
+            raise HTTPException(404, "there is no such recipe")
+        return _json({"servings": None, "ingredients": [], "steps": "", "link": ""} | r | {"key": key})
+
+    @api.get("/api/family/search", dependencies=ours)
+    def search(q: str = "") -> Response:
+        return _json(view.search(q[:200]))
+
+    @api.get("/api/family/places", dependencies=ours)
+    def places(q: str = "") -> Response:
+        q = q.strip()[:100]
+        if len(q) < 2:
+            return _json({"places": []})
+        try:
+            return _json({"places": weather.places(q, store.settings()["lang"])})
+        except weather.NoAnswer:
+            raise HTTPException(503, "no answer from Open-Meteo: is the server on the internet?") from None
 
     # ---- the first start ----
 
@@ -186,7 +213,7 @@ def router(
             r = _json({"ok": True})
             with store.transaction():  # two at the same moment: one is the first
                 if access.first(raw):
-                    results = store.apply("setup", _first_ops(body, folk))
+                    results = store.apply("setup", _first_ops(body, folk), who=str(body.get("device") or ""))
                     if wrong := [a["error"] for a in results if "error" in a]:
                         raise HTTPException(422, wrong[0])
                 access.let_in(r, request, str(body.get("device") or device_name(request.headers.get("user-agent", ""))))
@@ -431,19 +458,30 @@ class Family:
             self.access = Access(self.store, open_=open_, hosts=hosts, clock=clock)
             sync = _part("sync")
             self.syncer = sync.Syncer(self.store, data_dir) if sync else None
-            self.view = View(self.store, clock, self.syncer.accounts if self.syncer else lambda: [])
+            feeds = Feeds(self.store, data_dir / "family-feeds", clock)
+            forecast = weather.Weather(self.store, data_dir / "family-weather.json", clock)
+            self.outside = Rounds(self.store, feeds, forecast)
+            accounts_now = self.syncer.accounts if self.syncer else lambda: []
+            self.view = View(self.store, clock, accounts_now, feeds, forecast)
             self.router = router(self.store, self.access, self.view, phone_host=phone_host)
             if self.syncer and (accounts := _part("accounts_api")):
                 self.router.include_router(accounts.router(self.syncer, self.access.guard))
+            self.reminders = Reminders(self.store, clock)
+            parts = (History(self.store), Backup(self.store, self.syncer, clock), self.reminders)
+            self.router.include_router(importlib.import_module(".records_api", __package__).router(self.access, *parts))
         except BaseException:
             self.store.close()
             raise
 
     def start(self) -> None:
+        self.outside.start()
+        self.reminders.start()
         if self.syncer:
             self.syncer.start()
 
     def stop(self) -> None:
+        self.outside.stop()
+        self.reminders.stop()
         if self.syncer:
             self.syncer.stop()
         self.access.save_seen()

@@ -667,6 +667,36 @@ def create_app(
             poke_frame()
         return _json({"tag": note.tag, "place": place})
 
+    class ReminderFrame:
+        """A frame as family/reminders.py sees it. Those that only show the calendar have reminders on the page."""
+
+        def __init__(self, d: Device) -> None:
+            self.id, self._d = d.id, d
+
+        def post(self, tag: str, title: str, message: str, seconds: float) -> bool:
+            try:
+                queue(self._d, message, urgent=False, title=title[:200], seconds=seconds, tag=tag)
+                return True
+            except HTTPException:  # too many are waiting
+                return False
+
+        def waiting(self, tag: str) -> bool:
+            return any(n.tag == tag for n in self._d.player.notes.waiting())
+
+        def clear(self, tag: str) -> None:
+            self._d.player.notes.clear(tag)
+            self._d.player.note_changed()
+
+    def reminder_frames() -> list[ReminderFrame]:
+        return [
+            ReminderFrame(d)
+            for d in devices.all()
+            if d.player.has("notifications") and d.player.on_screen is not Shows.CALENDAR
+        ]
+
+    if family:
+        family.reminders.frames = reminder_frames
+
     @app.delete("/api/notify", dependencies=[Depends(notify_key)])
     def notify_clear_all(device: str | None = None) -> Response:
         return clear(device, None)

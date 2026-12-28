@@ -3,6 +3,8 @@
 A week on the wall with a colour for each person, chores with stars, dinners, shopping lists, and two-way sync with
 Google, Outlook and Apple calendars. Everything runs on the home server. Nothing depends on a service we would have to run.
 
+More fields, requests and features are in [`family-more.md`](family-more.md).
+
 This file is the contract between the parts. Where the code and this file disagree, fix one of them in the same change.
 
 ## Parts
@@ -12,8 +14,10 @@ This file is the contract between the parts. Where the code and this file disagr
 | Records, edits and their order | `family/store.py`; what each field may hold: `family/fields.py` |
 | Repeating events and time zones | `family/recur.py` |
 | What the pages read (`/view`) | `family/view.py` |
-| The merge with other calendars | `family/sync.py` |
-| One file per service | `family/caldav.py`, `family/google.py`, `family/outlook.py` |
+| Holidays, chores in turn, weather, calendars by link | `family/holidays.py`, `chores.py`, `weather.py`, `feeds.py`; when the last two ask: `outside.py` |
+| The merge with other calendars | `family/sync.py`; when two events are the same: `family/series.py` |
+| One file per service | `family/caldav.py` (its text form: `family/ical.py`), `family/google.py`, `family/outlook.py` |
+| Linking a calendar | `family/accounts_api.py` |
 | Who may open it | `family/access.py` |
 | HTTP | `family/api.py`: `router(...)`, included by `app.py` |
 | Reading a school note | `family/ocr.py` (picture → text), `static/family/notes.js` (text → dates) |
@@ -128,13 +132,16 @@ service is merged with the hub, never with another service.
 class Service(Protocol):
     """One linked calendar. All methods may raise ServiceDown (try later), Denied (the person must log in again)."""
 
-    def changes(self, token: str | None) -> Changes: ...
+    def changes(self, token: str | None) -> Changes:
+        ...
         # Changes(items: list[Remote], token: str, full: bool); full: items is everything there is
+
     def get(self, remote_id: str) -> Remote | None: ...
-    def create(self, key: str, series: Series) -> Remote: ...    # the same key again returns the first one
+    def create(self, key: str, series: Series) -> Remote: ...  # the same key again returns the first one
     def update(self, remote: Remote, series: Series) -> Remote: ...  # raises Changed when remote.etag is old
-    def delete(self, remote: Remote) -> None: ...                # raises Changed; gone already is fine
-    def fits(self, series: Series) -> str | None: ...            # why this service cannot hold it; None: it can
+    def delete(self, remote: Remote) -> None: ...  # raises Changed; gone already is fine
+    def fits(self, series: Series) -> str | None: ...  # why this service cannot hold it; None: it can
+
 
 # Series: the canonical form both sides are compared in.
 #   fields: title, start, end, all_day, tz, location, notes, rrule
@@ -143,6 +150,58 @@ class Service(Protocol):
 ```
 
 `raw` lets an adapter write back what it does not understand (alarms, guests, attachments) unchanged.
+
+Details that matter when changing `sync.py`:
+
+- What merges as one: `title`, `location`, `notes`, `rrule`, each single date, and *when* (`start`, `end`, `all_day` and `tz` together).
+- There are two shadows, the hub's value and the service's, since a service may write the same thing in its own way. Its way is taken over once, and never
+  sent back and forth.
+- What is about to be sent is saved first (`intents`). After a crash or a lost answer the next round knows its own writing.
+- "This and all later dates" from the *first* date makes another event of the series here. An edit made meanwhile in the linked calendar goes to that one.
+- More than half of over 20 events deleted at once: nothing is deleted, the account's state is `check`, and a person answers `accept` or `restore`.
+- An event moved from one linked calendar to another is not a deletion. With `mirror` false only that calendar's own events are shared.
+- A meeting the family is only invited to cannot be changed in the service. An edit of it here stays on the wall, and `problem` says so.
+- An event that cannot be handled, even through a fault of ours, is set aside, counted in `problem` and tried again after 6 hours. The others go on.
+- Extra dates (`RDATE`) and rules finer than daily stay in the calendar's own text, but the wall shows only the rule's dates, or the first date.
+
+### How often
+
+An edit made here is sent within about a second. Every linked calendar is asked for news once a minute: a random 54–66 s, never on the whole minute
+(`POLL_SECONDS` in `family/sync.py`, the only place). "Sync now" and opening the settings page ask at once.
+
+When there is no answer it waits 30 s, doubling to 1 h. When the service asks for a pause (429, or Google's 403 `rateLimitExceeded`): 5 min, doubling to 2 h, never
+sooner than it said. Both vary by chance.
+
+This assumes that a Google registration (`GOOGLE_CLIENT_ID`) serves one home or a few. Google allows [10,000 requests a minute](https://developers.google.com/workspace/calendar/api/guides/quotas)
+for each registration (read in December 2026), and a quiet question is one request, so one registration can carry some thousands of homes, not all of them.
+Should many share one, make the pause longer. Keep the project on the free Standard Tier:
+the [Scaled Tier](https://developers.google.com/workspace/guides/quota-pricing) is charged from April 2027 for what goes over a million requests a day.
+
+### Linking a calendar
+
+Under `/api/family/accounts`, for those who may change the settings. Passwords and tokens go into `DATA_DIR/family-secrets.json` (mode 0600), and no answer holds them.
+
+| | |
+|---|---|
+| `GET ""` | `{accounts, services}`. `services`: which can be linked (`ready`), and whether Google's answer must be pasted (`paste`) |
+| `POST /apple` `{user, password}` | an app-specific password. `POST /caldav` `{url, user, password}` for any other server |
+| `POST /google/start` `{address}` → `{url, paste}` | then Google sends the browser to `/family#login=<id>` or `/family#login-failed=<text>`; or `POST /google/finish` `{url}` with the pasted address |
+| `POST /outlook/start` → `{id, url, code, interval, expires_at}` | show the code; `POST /outlook/poll` `{id}` → `{wait}` until it is done |
+| `POST /calendars` `{login}` | the calendars of a login once more |
+| `POST /link` `{login, calendar, person, mirror}` | `calendar` empty: find or make one called "Family". `person` is put on the events that come from there |
+| `POST /{key}/sync-now`, `DELETE /{key}` | deleting unlinks; the events stay on both sides |
+| `POST /{key}/check` `{answer}` | `accept` (delete them) or `restore` (put them back) |
+
+A finished login answers `{login, calendars: [{id, name, color, writable}]}`. An account's `service` is `apple`, `caldav`, `google` or `outlook`; its `state`:
+
+- `new`: not read yet. `ok`: up to date at `synced_at`, except for what `problem` says.
+- `away`: no answer; it tries again by itself. `login`: a person must log in again. `check`: a person must answer.
+
+Beside the fields above an account has `person`, `mirror`, `events` (how many are linked) and `wall_only` (how many the service cannot hold).
+Google needs `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` and, for logging in from a phone, `GOOGLE_RELAY_URL`; Outlook needs `MS_CLIENT_ID`.
+
+Tested by `tests/test_family_converge.py`: random edits on the wall and in up to three calendars, with lost answers, crashes and lost tokens, must end the same
+everywhere, and the round after that writes nothing. `FAMILY_EDITS` and `FAMILY_SEED` set how many and which.
 
 ## Who may open it
 
@@ -197,6 +256,11 @@ Edits go into an outbox in `localStorage` first, and leave it when the server ha
 1. The phone sends the photo: `POST /api/family/notes` (the JPEG as the body) → `{"text": "…", "lines": [{"text", "x", "y", "w", "h", "conf", "digits", "n"}]}`
    (the box as parts, 0–1, of the photo's width and height; `conf` 0–100, `digits` the same for the least clear number, -1 without one; `n` the line's index in `text`). Tesseract, on the
    home server; the photo is not kept.
+   A photo with no text that can be read gives 422 with a sentence for the person (take a flatter, sharper photo); one that was hard to read
+   has the sentence in `warning`.
 2. `Notes.read(text, {today: "2026-12-28", lang: "nb", lines: lines})` in `notes.js` → `[{title, start, end, all_day, notes, location, line, lines, sure, why, flags}]`.
    With `lines` from the server, a number the camera saw badly is never shown as sure.
+   What is called off comes with the title `Avlyst: …` / `Cancelled: …`, the flag `cancelled` and `sure` 0.3 at most.
+   The page passes `dateOrder` (`mdy` for the US, `dmy` for other countries) once the holidays' country is chosen, since 3/12 in English can be either.
+   `sure` is also under 0.75 when the name was taken from another line and might belong to another date (flag `name`).
 3. **The person sees each date beside the line it came from and confirms it. Nothing is saved before that**, however sure the reader is.

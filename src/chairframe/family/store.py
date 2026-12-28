@@ -7,8 +7,10 @@ store = Store(path)
 store.apply(client, ops, now=None, tz=None) -> [{"id", "rev"} | {"id", "error"}]
 store.rev, store.get(coll, key), store.all(coll), store.record(coll, key), store.field_times(coll, key)
 store.changes_since(rev) -> [(coll, key)]     deletions included
+with store.work(client) as w: ...             one edit made of whole records (history.py, backup.py)
 with store.transaction() as db: ...           all of it or nothing, `db`: the connection, for tables of one's own
 store.wait(after, timeout), store.listen(f)   when something is newer
+store.touch()                                 something that is no record is newer
 
 What it hands out is the store's own: do not change it.
 """
@@ -27,14 +29,16 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
+from . import chores, recur
 from . import fields as f
-from . import recur
 from .fields import Bad
 
 log = logging.getLogger(__name__)
 
 KEEP_ANSWERS = 30 * 86_400  # an edit sent again after this is a new one
 KEEP_BACKUPS = 7
+KEEP_HISTORY = 90 * 86_400
+MAX_HISTORY = 100_000, 48 * 1024 * 1024  # records and bytes; the oldest go first
 DEFAULTS = {"name": "", "tz": "UTC", "lang": "en", "week_start": 0}
 # Known by a date or the like, not by a made-up key: after a delete, the next one there has nothing to do with it.
 _BY_DATE = ("overrides", "meals", "done")
@@ -51,6 +55,15 @@ CREATE TABLE IF NOT EXISTS answers (id TEXT PRIMARY KEY, at REAL NOT NULL, answe
 CREATE INDEX IF NOT EXISTS answers_at ON answers (at);
 CREATE TABLE IF NOT EXISTS splits (event TEXT NOT NULL, day TEXT NOT NULL, dest TEXT NOT NULL, PRIMARY KEY (event, day))
 WITHOUT ROWID;
+"""
+# Every change, for history.py: the records of one edit in their order, the one it was about first (n = 0). `before` and
+# `after` are the fields as JSON; NULL: it was not there. `who` is the device's or the linked calendar's name.
+_HISTORY = """
+CREATE TABLE history (
+    rev INTEGER NOT NULL, n INTEGER NOT NULL, at REAL NOT NULL, size INTEGER NOT NULL, client TEXT NOT NULL,
+    who TEXT NOT NULL, coll TEXT NOT NULL, key TEXT NOT NULL, before TEXT, after TEXT, PRIMARY KEY (rev, n)
+) WITHOUT ROWID;
+CREATE INDEX history_first ON history (rev) WHERE n = 0;
 """
 
 
@@ -92,6 +105,8 @@ class Store:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute(f"PRAGMA synchronous={'FULL' if durable else 'OFF'}")
             db.executescript(_SCHEMA)
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'history'").fetchone():
+                _begin_history(db, clock())
             self._data: dict[str, dict[str, Record]] = {coll: {} for coll in f.FIELDS}
             self._changed = dict.fromkeys(f.FIELDS, 0)
             self._under: dict[str, set[str]] = {}  # event -> keys of its overrides, deleted ones too
@@ -105,12 +120,15 @@ class Store:
             self._splits: dict[str, dict[str, str]] = {}
             for event, day, dest in db.execute("SELECT event, day, dest FROM splits"):
                 self._splits.setdefault(event, {})[day] = dest
+            rows, size = db.execute("SELECT COUNT(*), COALESCE(SUM(size), 0) FROM history").fetchone()
+            self._history: tuple[int, int] = (rows, size)
         except BaseException:
             db.close()
             raise
         self._depth, self._doomed = 0, False
         self._undo: list[tuple[str, str, Record | None]] = []
-        self._before = (self._rev, dict(self._changed))
+        self._before = (self._rev, dict(self._changed), self._history)
+        self.name_of: Callable[[str], str] = lambda client: ""  # who a client is, when an edit does not say
         self._backed_up = max((p.stem[-10:] for p in self._backups.glob("family-*.sqlite3")), default="")
         self._backup: threading.Thread | None = None
 
@@ -170,6 +188,12 @@ class Store:
             self._news.wait_for(lambda: self._rev != after, timeout)
         return self._rev
 
+    def touch(self) -> None:
+        """Something the pages show has changed that is not a record (the weather, a calendar by link): a new revision,
+        so that they read again."""
+        with self.transaction():
+            self._rev += 1
+
     def listen(self, f: Callable[[], None]) -> None:
         """Calls f after each change that was saved, in the thread that made it."""
         self._listeners.append(f)
@@ -187,7 +211,7 @@ class Store:
             if outer:
                 self._db.execute("BEGIN IMMEDIATE")
                 self._undo, self._doomed = [], False
-                self._before = (self._rev, dict(self._changed))
+                self._before = (self._rev, dict(self._changed), self._history)
                 splits = {event: dict(days) for event, days in self._splits.items()}
             self._depth += 1
             try:
@@ -205,7 +229,7 @@ class Store:
                         self._db.execute("ROLLBACK")
                     for coll, key, was in reversed(self._undo):
                         self._put(coll, key, was)
-                    self._rev, self._changed = self._before
+                    self._rev, self._changed, self._history = self._before
                     self._splits = splits
                 raise
             finally:
@@ -220,12 +244,18 @@ class Store:
                 listener()
 
     def apply(
-        self, client: str, ops: Iterable[Mapping[str, Any]], now: float | None = None, tz: str | None = None
+        self,
+        client: str,
+        ops: Iterable[Mapping[str, Any]],
+        now: float | None = None,
+        tz: str | None = None,
+        who: str = "",
     ) -> list[dict[str, Any]]:
         """Each op in turn; one that cannot be done gives an error and leaves nothing behind. All are saved together.
 
         `now`: when the edits were made, for the times of the fields. `tz`: `start` and `end` are in this zone when the
         op names no other (the pages know only the household's); None: they are in the event's own.
+        `who`: the name of the one who makes them, for the history.
         An op without an `id` is not remembered."""
         out = []
         with self.transaction() as db:
@@ -240,7 +270,7 @@ class Store:
                     if row := db.execute("SELECT answer FROM answers WHERE id = ?", (id_,)).fetchone():
                         out.append({"id": id_} | json.loads(row[0]))
                         continue
-                work = _Work(self, client, wall if now is None else now, tz)
+                work = _Work(self, client, wall if now is None else now, tz, who)
                 try:
                     work.do(op)
                     answer: dict[str, Any] = {"rev": self._save(work)}
@@ -253,13 +283,36 @@ class Store:
                 out.append({"id": id_} | answer)
         return out
 
+    @contextmanager
+    def work(self, client: str, who: str = "") -> Iterator[_Work]:
+        """One edit under one revision, made with `write` of whole records, which must be good ones."""
+        with self.transaction():
+            work = _Work(self, client, self._clock(), None, who)
+            yield work
+            self._save(work)
+
     def _save(self, work: _Work) -> int:
         if work.new:
-            rows = []
+            rows, past = [], []
+            wall, who = self._clock(), work.who or self.name_of(work.client)
+            count, size = self._history
+            if work.about:
+                past.append((work.rev, 0, wall, 0, work.client, who, work.about, "", None, None))
             for (coll, key), r in work.new.items():
                 times = json.dumps(r.times, separators=(",", ":"))
-                rows.append((coll, key, f.dump(r.fields), times, r.rev, r.at, r.client, r.other, r.gone, r.created))
+                text = f.dump(r.fields)
+                rows.append((coll, key, text, times, r.rev, r.at, r.client, r.other, r.gone, r.created))
+                old = self._data[coll].get(key)
+                before, after = f.dump(old.fields) if old and not old.gone else None, None if r.gone else text
+                if before != after:
+                    big = len(before or "") + len(after or "") + 100
+                    past.append((work.rev, len(past), wall, big, work.client, who, coll, key, before, after))
+                    size += big
             self._db.executemany("INSERT OR REPLACE INTO records VALUES (?,?,?,?,?,?,?,?,?,?)", rows)
+            self._db.executemany("INSERT OR REPLACE INTO history VALUES (?,?,?,?,?,?,?,?,?,?)", past)
+            self._history = (count + len(past), size)
+            if self._history[0] > MAX_HISTORY[0] or size > MAX_HISTORY[1]:
+                self._forget(work.rev)
             self._rev = work.rev
             for (coll, key), r in work.new.items():
                 self._undo.append((coll, key, self._data[coll].get(key)))
@@ -269,6 +322,21 @@ class Store:
             self._db.execute("INSERT OR REPLACE INTO splits VALUES (?, ?, ?)", (event, day, dest))
             self._splits.setdefault(event, {})[day] = dest
         return self._rev
+
+    def _forget(self, newest: int, before: float | None = None) -> None:
+        """Takes the oldest edits out of the history: those made `before`, or enough to be a tenth below its bounds.
+        The newest stays, however big. Holding a transaction."""
+        rows, size = self._history
+        last = 0
+        for rev, at, n, big in self._db.execute(
+            "SELECT rev, MAX(at), COUNT(*), SUM(size) FROM history WHERE rev < ? GROUP BY rev ORDER BY rev", (newest,)
+        ):
+            if at >= before if before is not None else rows <= MAX_HISTORY[0] * 0.9 and size <= MAX_HISTORY[1] * 0.9:
+                break
+            last, rows, size = rev, rows - n, size - big
+        if last:
+            self._db.execute("DELETE FROM history WHERE rev <= ?", (last,))
+            self._history = (rows, size)
 
     def _put(self, coll: str, key: str, r: Record | None) -> None:
         if r is None:
@@ -289,35 +357,68 @@ class Store:
             return
         self._backed_up = today
         self._db.execute("DELETE FROM answers WHERE at < ?", (now - KEEP_ANSWERS,))
+        self._forget(self._rev + 1, now - KEEP_HISTORY)
         if self._backup:
             self._backup.join()
         self._backup = threading.Thread(target=self._copy, args=(today,), name="family-backup")
         self._backup.start()
 
     def _copy(self, today: str) -> None:
-        part = self._backups / "part.tmp"
         try:
-            self._backups.mkdir(parents=True, exist_ok=True)
-            part.unlink(missing_ok=True)
-            src, dst = sqlite3.connect(self.path, timeout=30), sqlite3.connect(part)
-            try:
-                src.backup(dst)
-                dst.execute("PRAGMA journal_mode=DELETE")  # one file, whole by itself
-            finally:
-                src.close()
-                dst.close()
-            part.replace(self._backups / f"family-{today}.sqlite3")
+            self.copy(f"family-{today}")
             for old in sorted(self._backups.glob("family-*.sqlite3"))[:-KEEP_BACKUPS]:
                 old.unlink(missing_ok=True)
         except Exception:
             log.exception("no backup of the family calendar today")
 
+    def copy(self, name: str) -> Path:
+        """A copy of what is saved, whole by itself, among the daily ones."""
+        part, to = self._backups / f"{name}.tmp", self._backups / f"{name}.sqlite3"
+        self._backups.mkdir(parents=True, exist_ok=True)
+        part.unlink(missing_ok=True)
+        src, dst = sqlite3.connect(self.path, timeout=30), sqlite3.connect(part)
+        try:
+            src.backup(dst)
+            dst.execute("PRAGMA journal_mode=DELETE")  # one file
+        finally:
+            src.close()
+            dst.close()
+        part.replace(to)
+        return to
+
+
+def _begin_history(db: sqlite3.Connection, now: float) -> None:
+    """A database from before there was one, or a new one. What was deleted lately is still in it, so that can be put
+    back: with what went along. Not an event that "this and all later dates" has made into another."""
+    db.executescript("BEGIN IMMEDIATE;" + _HISTORY)
+    try:
+        found = db.execute(
+            "SELECT gone, at, client, coll, key, fields FROM records WHERE gone > 0 AND at > ?"
+            " ORDER BY gone, coll NOT IN ('events', 'lists'), coll, key",
+            (now - KEEP_HISTORY,),
+        ).fetchall()
+        divided = {row[0] for row in db.execute("SELECT DISTINCT event FROM splits")}
+        whole = {(rev, coll, key) for rev, _, _, coll, key, _ in found if coll == "events" and key not in divided}
+        rows: list[tuple[Any, ...]] = []
+        for rev, at, client, coll, key, fields in found:
+            event = key[:-11] if coll == "overrides" else key
+            if coll in ("events", "overrides") and (rev, "events", event) not in whole:
+                continue
+            n = rows[-1][1] + 1 if rows and rows[-1][0] == rev else 0
+            rows.append((rev, n, at, len(fields) + 100, client, "", coll, key, fields, None))
+        db.executemany("INSERT INTO history VALUES (?,?,?,?,?,?,?,?,?,?)", rows)
+        db.execute("COMMIT")
+    except BaseException:
+        db.execute("ROLLBACK")
+        raise
+
 
 class _Work:
     """One op: what it changes, all under one revision, kept apart until the whole op has worked."""
 
-    def __init__(self, store: Store, client: str, now: float, tz: str | None) -> None:
-        self.store, self.client, self.now, self.tz = store, client, now, tz
+    def __init__(self, store: Store, client: str, now: float, tz: str | None, who: str = "") -> None:
+        self.store, self.client, self.now, self.tz, self.who = store, client, now, tz, who
+        self.about = ""  # what the history calls it, when it is about no record in particular
         self.rev = store._rev + 1
         self.new: dict[tuple[str, str], Record] = {}
         self.splits: list[tuple[str, str, str]] = []
@@ -419,7 +520,12 @@ class _Work:
         chore = self.find("chores", key[:-11])
         fill = {"at": self.now}
         if chore:
-            fill |= {"person": chore.fields.get("person", ""), "stars": chore.fields.get("stars", 1)}
+            whose = chore.fields.get("person", "")
+            if chore.fields.get("turns"):
+                on, week_start = date.fromisoformat(key[-10:]), self.store.settings()["week_start"]
+                due = chores.who(chore.fields, on, on + recur.DAY, self.store.all("people"), week_start)
+                whose = due.get(on.isoformat(), "")
+            fill |= {"person": whose, "stars": chore.fields.get("stars", 1)}
         return {k: v for k, v in fill.items() if k not in old} | new
 
     def under(self, coll: str, key: str) -> list[tuple[str, str, Record]]:

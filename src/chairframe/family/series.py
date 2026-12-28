@@ -153,6 +153,8 @@ def canon(s: Series, home: str = "UTC") -> Series | None:
     tz = "" if all_day else (s.tz or home)
     out = Series(text(s.title, "title"), start, end, all_day, tz, text(s.location, "location"), text(s.notes))
     out.rrule = rule(s.rrule, start, tz) if s.rrule else ""
+    if not out.rrule:  # a series keeps its time of day: it is right on the other dates
+        out.start, out.end = _past_the_gap(start, end, tz)
     for day, o in sorted(s.overrides.items()):
         if has_date(out, day) and (own := canon_override(out, day, o)):
             out.overrides[day] = own
@@ -177,8 +179,33 @@ def canon_override(s: Series, day: str, o: dict[str, Any]) -> dict[str, Any]:
     if len(start) == 10 and end <= start:
         end = _next_day(start)
     if (start, end) != pattern:
-        own["start"], own["end"] = start, end
+        own["start"], own["end"] = _past_the_gap(start, end, s.tz)
     return own
+
+
+def _past_the_gap(start: str, end: str, tz: str) -> tuple[str, str]:
+    """The night the clocks go forward has no 02:30. A start there is an hour later, and the end with it, or an event
+    until 03:00 would end before it starts. An end there is an hour later."""
+    if len(start) == 10 or not tz:
+        return start, end
+    if skipped := _skipped(start, tz):
+        return _later(start, skipped), _later(end, skipped)
+    return start, _later(end, _skipped(end, tz))
+
+
+def _skipped(at: str, tz: str) -> timedelta:
+    """How far the clocks go forward over this time of day; zero when it exists."""
+    try:
+        zone = recur.zone(tz)
+    except ValueError:
+        return timedelta()
+    local = datetime.fromisoformat(at)
+    there = local.replace(tzinfo=zone).astimezone(UTC).astimezone(zone).replace(tzinfo=None)
+    return max(there - local, timedelta())
+
+
+def _later(at: str, by: timedelta) -> str:
+    return (datetime.fromisoformat(at) + by).isoformat(timespec="minutes") if by else at
 
 
 def _next_day(day: str) -> str:

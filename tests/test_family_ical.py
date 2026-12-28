@@ -1,0 +1,367 @@
+"""iCalendar text ↔ Series (family/ical.py)."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import replace
+from datetime import UTC, datetime
+from zoneinfo import ZoneInfo
+
+import pytest
+from family_fakes.caldav_fake import ics
+
+from chairframe.family import ical
+from chairframe.family.model import Series
+from chairframe.family.series import canon, outward
+
+HOME = "Europe/Oslo"
+NOW = 1_798_466_400.0
+
+APPLE = ics("""
+BEGIN:VTIMEZONE
+TZID:Europe/Oslo
+BEGIN:DAYLIGHT
+TZOFFSETFROM:+0100
+RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU
+DTSTART:19810329T020000
+TZNAME:CEST
+TZOFFSETTO:+0200
+END:DAYLIGHT
+BEGIN:STANDARD
+TZOFFSETFROM:+0200
+RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU
+DTSTART:19961027T030000
+TZNAME:CET
+TZOFFSETTO:+0100
+END:STANDARD
+END:VTIMEZONE
+BEGIN:VEVENT
+UID:9C1F-ABC
+DTSTAMP:20261201T080000Z
+LAST-MODIFIED:20261202T090000Z
+SUMMARY:Football\\, U9
+DTSTART;TZID=Europe/Oslo:20270105T170000
+DTEND;TZID=Europe/Oslo:20270105T183000
+RRULE:FREQ=WEEKLY;UNTIL=20270330T150000Z;WKST=SU;BYDAY=TU
+LOCATION:Pitch 2\\nBehind the school
+X-APPLE-STRUCTURED-LOCATION;VALUE=URI;X-TITLE="Pitch 2; east":geo:59.9,10.7
+DESCRIPTION:Bring water\\; and a ball
+ATTENDEE;CN="Ida, coach";PARTSTAT=ACCEPTED:mailto:ida@example.com
+EXDATE;TZID=Europe/Oslo:20270112T170000
+SEQUENCE:3
+X-APPLE-TRAVEL-ADVISORY-BEHAVIOR:AUTOMATIC
+BEGIN:VALARM
+ACTION:DISPLAY
+TRIGGER:-PT15M
+X-WR-ALARMUID:A1
+END:VALARM
+END:VEVENT
+BEGIN:VEVENT
+UID:9C1F-ABC
+DTSTAMP:20261201T080000Z
+RECURRENCE-ID;TZID=Europe/Oslo:20270119T170000
+SUMMARY:Football\\, U9
+DTSTART;TZID=Europe/Oslo:20270120T180000
+DTEND;TZID=Europe/Oslo:20270120T193000
+LOCATION:Pitch 2\\nBehind the school
+DESCRIPTION:Bring water\\; and a ball
+BEGIN:VALARM
+ACTION:AUDIO
+TRIGGER:-PT1H
+END:VALARM
+END:VEVENT
+""")
+
+
+def read(text: str, home: str = HOME) -> Series:
+    s = ical.read(text, home).series
+    assert s
+    return s
+
+
+def back(s: Series, raw: str | None = None, uid: str = "u1") -> tuple[Series, str]:
+    text = ical.write(outward(s), uid, raw, HOME, NOW)
+    got, want = canon(read(text), HOME), canon(s, HOME)
+    assert got == want
+    return read(text), text
+
+
+def flat(text: str) -> str:
+    return text.replace("\r\n ", "")
+
+
+def test_reads_what_apple_writes() -> None:
+    res = ical.read(APPLE, HOME)
+    s = res.series
+    assert (res.uid, res.key, res.updated) == ("9C1F-ABC", None, datetime(2026, 12, 2, 9, tzinfo=UTC).timestamp())
+    assert s == Series(
+        title="Football, U9",
+        start="2027-01-05T17:00",
+        end="2027-01-05T18:30",
+        tz="Europe/Oslo",
+        location="Pitch 2\nBehind the school",
+        notes="Bring water; and a ball",
+        rrule="FREQ=WEEKLY;UNTIL=20270330",
+        overrides={
+            "2027-01-12": {"cancelled": True},
+            "2027-01-19": {"start": "2027-01-20T18:00", "end": "2027-01-20T19:30"},
+        },
+    )
+
+
+def test_what_we_do_not_know_stays_as_it_was() -> None:
+    s = read(APPLE)
+    s.title = "Football"
+    _, text = back(s, APPLE)
+    old, new = flat(APPLE).splitlines(), flat(text).splitlines()
+    gone = set(old) - set(new)
+    assert gone == {"SUMMARY:Football\\, U9", "DTSTAMP:20261201T080000Z", "LAST-MODIFIED:20261202T090000Z"}
+    assert text.count("BEGIN:VALARM") == 2 and "BEGIN:VTIMEZONE" in text and text.count("SUMMARY:Football\r\n") == 2
+
+
+def test_nothing_changed_changes_no_times_nor_the_sequence() -> None:
+    _, text = back(read(APPLE), APPLE)
+    keep = [x for x in flat(APPLE).splitlines() if not x.startswith(("DTSTAMP", "LAST-MOD"))]
+    assert [x for x in flat(text).splitlines() if not x.startswith(("DTSTAMP", "LAST-MOD"))] == keep
+
+
+def test_a_new_place_drops_apples_map_point_and_a_new_time_moves_the_single_dates_marks() -> None:
+    s = read(APPLE)
+    s = replace(s, location="Hall", start="2027-01-05T18:00", end="2027-01-05T19:00")
+    got, text = back(s, APPLE)
+    assert "STRUCTURED-LOCATION" not in text and "SEQUENCE:4" in text
+    assert "EXDATE;TZID=Europe/Oslo:20270112T180000" in text
+    assert "RECURRENCE-ID;TZID=Europe/Oslo:20270119T180000" in text
+    assert got.overrides["2027-01-19"]["start"] == "2027-01-20T18:00"
+
+
+def test_single_dates_come_and_go() -> None:
+    s = read(APPLE)
+    s.overrides = {"2027-01-19": {"cancelled": True}, "2027-01-26": {"title": "Cup"}, "2027-02-02": {"notes": ""}}
+    got, text = back(s, APPLE)
+    assert got.overrides == s.overrides
+    assert text.count("EXDATE") == 1 and text.count("RECURRENCE-ID") == 2
+    s.overrides = {}
+    _, text = back(s, text)
+    assert "EXDATE" not in text and "RECURRENCE-ID" not in text and text.count("BEGIN:VEVENT") == 1
+
+
+def test_dates_the_rule_no_longer_has_are_not_written() -> None:
+    s = read(APPLE)
+    s.rrule = "FREQ=WEEKLY;UNTIL=20270115"
+    got, text = back(s, APPLE)
+    assert got.overrides == {"2027-01-12": {"cancelled": True}} and "RECURRENCE-ID" not in text
+
+
+def test_a_single_date_that_differs_only_in_its_alarm_is_kept() -> None:
+    quiet = APPLE.replace("20270120T180000", "20270119T170000").replace("20270120T193000", "20270119T183000")
+    s = read(quiet)
+    assert set(s.overrides) == {"2027-01-12"}
+    s.title = "Match"
+    _, text = back(s, quiet)
+    assert "TRIGGER:-PT1H" in text and text.count("SUMMARY:Match") == 2
+
+
+@pytest.mark.parametrize(
+    ("tzid", "zone"),
+    [
+        ("Europe/Oslo", "Europe/Oslo"),
+        ("W. Europe Standard Time", "Europe/Oslo"),  # the household's, which is one of them
+        ("Eastern Standard Time", "America/New_York"),
+        ("/freeassociation.sourceforge.net/Europe/Oslo", "Europe/Oslo"),
+        ("/citadel.org/20210210_1/America/Argentina/Buenos_Aires", "America/Argentina/Buenos_Aires"),
+        ('"Asia/Tokyo"', "Asia/Tokyo"),
+    ],
+)
+def test_names_of_zones(tzid: str, zone: str) -> None:
+    text = ics(f"UID:1\nSUMMARY:x\nDTSTART;TZID={tzid}:20270105T170000\nDTEND;TZID={tzid}:20270105T180000")
+    s = read(text)
+    assert (s.start, s.tz) == ("2027-01-05T17:00", zone)
+    s.end = "2027-01-05T19:00"
+    _, out = back(s, text)
+    assert f"DTEND;TZID={tzid}:20270105T190000" in flat(out)
+    assert f"TZID:{tzid.strip(chr(34))}\r\n" in out  # defined, under the name in use
+
+
+def test_a_zone_nobody_knows_is_told_by_its_offsets() -> None:
+    zone = """BEGIN:VTIMEZONE
+        TZID:Customized Time Zone
+        BEGIN:STANDARD
+        DTSTART:16010101T020000
+        TZOFFSETFROM:-0400
+        TZOFFSETTO:-0500
+        RRULE:FREQ=YEARLY;BYDAY=1SU;BYMONTH=11
+        END:STANDARD
+        BEGIN:DAYLIGHT
+        DTSTART:16010101T020000
+        TZOFFSETFROM:-0500
+        TZOFFSETTO:-0400
+        RRULE:FREQ=YEARLY;BYDAY=2SU;BYMONTH=3
+        END:DAYLIGHT
+        END:VTIMEZONE
+        BEGIN:VEVENT
+        UID:1
+        DTSTART;TZID=Customized Time Zone:20270105T170000
+        DURATION:PT45M
+        END:VEVENT"""
+    s = read(ics(zone))
+    assert (s.start, s.end, s.tz) == ("2027-01-05T17:00", "2027-01-05T17:45", "America/New_York")
+
+
+@pytest.mark.parametrize(
+    ("lines", "start", "end", "tz"),
+    [
+        ("DTSTART:20270105T160000Z\nDTEND:20270105T170000Z", "2027-01-05T16:00", "2027-01-05T17:00", "UTC"),
+        ("DTSTART:20270105T160000\nDTEND:20270105T170059", "2027-01-05T16:00", "2027-01-05T17:00", HOME),
+        ("DTSTART;VALUE=DATE:20270105", "2027-01-05", "2027-01-06", ""),
+        ("DTSTART;VALUE=DATE:20270105\nDTEND;VALUE=DATE:20270105", "2027-01-05", "2027-01-06", ""),
+        ("DTSTART;VALUE=DATE:20270105\nDURATION:P3D", "2027-01-05", "2027-01-08", ""),
+        ("DTSTART:20270105T160000", "2027-01-05T16:00", "2027-01-05T16:00", HOME),
+        # The night the clocks go forward: a day is a day on the clock, 24 hours are not
+        ("DTSTART;TZID=Europe/Oslo:20270327T120000\nDURATION:P1D", "2027-03-27T12:00", "2027-03-28T12:00", HOME),
+        ("DTSTART;TZID=Europe/Oslo:20270327T120000\nDURATION:PT24H", "2027-03-27T12:00", "2027-03-28T13:00", HOME),
+        # A flight: it ends in another zone
+        (
+            "DTSTART;TZID=Europe/Oslo:20270105T100000\nDTEND;TZID=Europe/London:20270105T111000",
+            "2027-01-05T10:00",
+            "2027-01-05T12:10",
+            HOME,
+        ),
+    ],
+)
+def test_times(lines: str, start: str, end: str, tz: str) -> None:
+    text = ics(f"UID:1\nSUMMARY:x\n{lines}")
+    s = read(text)
+    assert (s.start, s.end, s.tz, s.all_day) == (start, end, tz, len(start) == 10)
+    s.title = "y"
+    _, out = back(s, text)
+    assert all(line in flat(out) for line in lines.split("\n"))  # a new title leaves the times as written
+
+
+def test_all_day_and_back() -> None:
+    s = Series("Trip", "2027-03-27T10:00", "2027-03-27T12:00", False, HOME, rrule="FREQ=DAILY;COUNT=4")
+    s.overrides = {"2027-03-28": {"cancelled": True}, "2027-03-29": {"title": "Home"}}
+    _, text = back(s)
+    s = replace(s, start="2027-03-27", end="2027-03-28", all_day=True, tz="")
+    _, text = back(s, text)
+    assert "DTSTART;VALUE=DATE:20270327" in text and "TZID" not in text
+    assert "EXDATE;VALUE=DATE:20270328" in text and "RECURRENCE-ID;VALUE=DATE:20270329" in text
+    s = replace(s, start="2027-03-27T09:00", end="2027-03-27T10:00", all_day=False, tz="America/New_York")
+    _, text = back(s, text)
+    assert "TZID:America/New_York" in text
+
+
+def test_until_is_utc_for_an_event_with_a_time_and_a_date_for_all_day() -> None:
+    s = Series(
+        "x", "2027-07-01T23:30", "2027-07-02T00:30", False, "America/New_York", rrule="FREQ=DAILY;UNTIL=20270705"
+    )
+    _, text = back(s)
+    assert "UNTIL=20270706T035959Z" in text
+    s = Series("x", "2027-07-01", "2027-07-02", True, rrule="FREQ=DAILY;UNTIL=20270705")
+    _, text = back(s)
+    assert "UNTIL=20270705\r\n" in text
+
+
+@pytest.mark.parametrize(
+    "tz", ["Europe/Oslo", "America/New_York", "Australia/Sydney", "Asia/Tokyo", "Africa/Casablanca"]
+)
+def test_our_time_zones_mean_what_the_zone_means(tz: str) -> None:
+    """Checked by reckoning the offsets from the VTIMEZONE by hand, for each week of eight years."""
+    from chairframe.family import recur
+
+    c = ical.vtimezone(tz, 2026)
+    changes: list[tuple[datetime, str]] = []
+    for o in c.children:
+        at = datetime.strptime(o.get("DTSTART").value, "%Y%m%dT%H%M%S")
+        rule = o.get("RRULE")
+        days = [at.date()]
+        if rule:
+            day = at.date().isoformat()
+            days = recur.rule(rule.value, day, "").between(at.date(), datetime(2036, 1, 1).date())
+        changes += [(datetime.combine(d, at.time()), o.get("TZOFFSETTO").value) for d in days]
+    changes.sort()
+    z = ZoneInfo(tz)
+    for week in range(52 * 8):
+        t = datetime(2026, 1, 10, 12) + (datetime(2026, 1, 8) - datetime(2026, 1, 1)) * week
+        off = [o for at, o in changes if at <= t][-1]
+        assert off == t.replace(tzinfo=z).strftime("%z"), (tz, t)
+
+
+def test_long_and_odd_texts_fold_and_come_back() -> None:
+    text = "Æ" * 200 + "; a, b \\ c\nnew line 🎉🎉🎉" * 20 + ' "quoted" : colon'
+    s = Series(text, "2027-01-05T17:00", "2027-01-05T18:00", False, HOME, text, text)
+    _, out = back(s)
+    assert all(len(line.encode()) <= 75 for line in out.split("\r\n"))
+    assert re.search(r"^DESCRIPTION:", out, re.M)
+
+
+def test_an_invitation_to_one_date_only() -> None:
+    text = ics("""
+        UID:series-1
+        RECURRENCE-ID;TZID=Europe/Oslo:20270119T170000
+        DTSTART;TZID=Europe/Oslo:20270119T170000
+        DTEND;TZID=Europe/Oslo:20270119T180000
+        SUMMARY:Parents' evening""")
+    res = ical.read(text, HOME)
+    assert res.series and res.series.rrule == "" and res.uid != "series-1"  # not the series someone else may have
+    res.series.title = "Meeting"
+    _, out = back(res.series, text)
+    assert "RECURRENCE-ID" in out and "UID:series-1" in out
+
+
+def test_more_than_once_a_day_is_its_first_date_and_the_rule_stays() -> None:
+    text = ics("UID:1\nSUMMARY:Pills\nDTSTART:20270105T080000Z\nRRULE:FREQ=HOURLY;INTERVAL=8")
+    s = read(text)
+    assert s.rrule == ""
+    s.title = "Tablets"
+    _, out = back(s, text)
+    assert "RRULE:FREQ=HOURLY;INTERVAL=8" in out
+
+
+def test_extra_dates_stay_when_something_else_changes() -> None:
+    text = ics("UID:1\nSUMMARY:a\nDTSTART:20270105T080000Z\nRRULE:FREQ=WEEKLY\nRDATE:20270107T080000Z")
+    s = read(text)
+    s.title = "b"
+    assert "RDATE:20270107T080000Z" in back(s, text)[1]
+
+
+@pytest.mark.parametrize("text", ["", "hello", "BEGIN:VCARD\nEND:VCARD", "BEGIN:VEVENT\nEND:VEVENT"])
+def test_not_a_calendar(text: str) -> None:
+    with pytest.raises(ical.BadCalendar):
+        ical.read(text, HOME)
+
+
+def test_broken_calendars_are_read_as_far_as_they_go() -> None:
+    assert ical.read("BEGIN:VCALENDAR\nBEGIN:VTODO\nUID:1\nEND:VTODO\nEND:VCALENDAR", HOME).series is None
+    s = read(
+        "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:1\nSUMMARY;LANGUAGE=nb:Hei\nDTSTART:20270105T080000Z\nnonsense\n:x\nRRULE:FOO"
+    )
+    assert (s.title, s.rrule) == ("Hei", "")
+    assert (
+        ical.read("BEGIN:VCALENDAR\nBEGIN:VEVENT\nDTSTART:20279999T080000Z\nEND:VEVENT\nEND:VCALENDAR").series is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "want"),
+    [
+        ("02:30", "03:00", ("03:30", "04:00")),
+        ("02:30", "03:30", ("03:30", "04:30")),
+        ("02:00", "02:30", ("03:00", "03:30")),
+        ("01:30", "02:30", ("01:30", "03:30")),
+        ("01:30", "03:00", ("01:30", "03:00")),
+    ],
+)
+def test_an_hour_the_clocks_skip(start: str, end: str, want: tuple[str, str]) -> None:
+    from chairframe.family.model import Series
+    from chairframe.family.series import canon
+
+    day, oslo = "2027-03-28T", "Europe/Oslo"
+    one = canon(Series("x", day + start, day + end, tz=oslo))
+    assert one and (one.start, one.end) == (day + want[0], day + want[1]) and canon(one) == one
+    moved = {"2027-03-08": {"start": day + start, "end": day + end}}
+    many = Series("x", "2027-03-01T10:00", "2027-03-01T11:00", tz=oslo, rrule="FREQ=WEEKLY", overrides=moved)
+    got = canon(many)
+    assert got and got.overrides == {"2027-03-08": {"start": day + want[0], "end": day + want[1]}} and canon(got) == got
+    nightly = canon(Series("x", day + "02:30", day + "03:00", tz=oslo, rrule="FREQ=DAILY"))
+    assert nightly and nightly.start == day + "02:30"

@@ -13,6 +13,7 @@ import re
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from typing import Any
+from urllib.parse import urlsplit
 
 from . import recur
 
@@ -21,6 +22,7 @@ _NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_.:-]{0,63}$")
 _COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
 _DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _TIME = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(:[0-9]{2})?$")
+_BIRTHDAY = re.compile(r"^--([0-9]{2}-[0-9]{2})$")
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 MAX_RECORD = 256 * 1024
 MAX_LENGTH = timedelta(days=3700)
@@ -74,11 +76,14 @@ def ref(v: Any) -> str:
     return v
 
 
-def many(of: Callable[[Any], Any], limit: int) -> Callable[[Any], list]:
+def many(of: Callable[[Any], Any], limit: int, twice: bool = False) -> Callable[[Any], list]:
+    """`twice`: the same one may be there more than once."""
+
     def f(v: Any) -> list:
         if not isinstance(v, list) or len(v) > limit:
             raise Bad(f"is not a list of at most {limit}")
-        return list(dict.fromkeys(of(x) for x in v))
+        out = [of(x) for x in v]
+        return out if twice else list(dict.fromkeys(out))
 
     return f
 
@@ -108,6 +113,49 @@ def moment(v: Any) -> str:
 
 def _day_or_none(v: Any) -> str:
     return "" if v == "" else day(v)
+
+
+def _birthday(v: Any) -> str:
+    """YYYY-MM-DD, or --MM-DD when the year is not known."""
+    if isinstance(v, str) and (m := _BIRTHDAY.fullmatch(v)):
+        day(f"2000-{m[1]}")  # a leap year
+        return v
+    return _day_or_none(v)
+
+
+def _remind(v: Any) -> list[int]:
+    return sorted(many(whole_number(0, 40_320), 5)(v))
+
+
+def link(v: Any) -> str:
+    """An address on the web. webcal: is how calendars write https: in a link that is to open a calendar program."""
+    v = text(2000)(v).strip()
+    v = re.sub(r"^webcals?:", "https:", v, flags=re.I)
+    try:
+        parts = urlsplit(v)
+        ok = parts.scheme in ("http", "https") and bool(parts.hostname) and parts.port != 0
+    except ValueError:  # the port, or half an IPv6 address
+        ok = False
+    if not ok or re.search(r"[\s\\\x7f]", v):
+        raise Bad("is not a link (http or https)")
+    return v
+
+
+def _link_or_none(v: Any) -> str:
+    return "" if v == "" else link(v)
+
+
+def _degrees(v: Any, high: int) -> float:
+    if abs(number(v)) > high:
+        raise Bad(f"is not from -{high} to {high}")
+    return round(float(v), 2) + 0.0  # a kilometre is near enough for the weather, and tells nobody the house
+
+
+def _place(v: Any) -> dict[str, Any]:
+    if not isinstance(v, dict):
+        raise Bad("is not {name, lat, lon}")
+    lat, lon = (_named(k, lambda x, high=high: _degrees(x, high), v.get(k)) for k, high in (("lat", 90), ("lon", 180)))
+    return {"name": _named("name", text(200), v.get("name", "")), "lat": lat, "lon": lon}
 
 
 def _color(v: Any) -> str:
@@ -158,9 +206,11 @@ _EVENT = {
     "location": text(2000),
     "notes": text(100_000),
     "people": many(ref, 50),
+    "remind": _remind,
+    "countdown": flag,
 }
 FIELDS: dict[str, dict[str, Callable[[Any], Any]]] = {
-    "people": {"name": text(100, True), "color": _color, "order": number, "child": flag},
+    "people": {"name": text(100, True), "color": _color, "order": number, "child": flag, "birthday": _birthday},
     "events": _EVENT | {"tz": _tz, "rrule": _rrule},
     "overrides": _EVENT | {"cancelled": flag},
     "chores": {
@@ -171,6 +221,9 @@ FIELDS: dict[str, dict[str, Callable[[Any], Any]]] = {
         "order": number,
         "from": _day_or_none,
         "until": _day_or_none,
+        "every": whole_number(1, 8),
+        "turns": many(ref, 50),
+        "part": _one_of("", "morning", "afternoon", "evening"),
     },
     "done": {"person": ref, "stars": whole_number(0, 1000), "at": number},
     "rewards": {"title": text(300, True), "cost": whole_number(0, 1_000_000), "person": ref, "order": number},
@@ -181,14 +234,34 @@ FIELDS: dict[str, dict[str, Callable[[Any], Any]]] = {
         "person": ref,
         "at": number,
     },
-    "meals": {"title": text(500), "notes": text(20_000), "shopping": many(text(300), 200)},
+    "meals": {"title": text(500), "notes": text(20_000), "shopping": many(text(300), 200), "recipe": ref},
+    "recipes": {
+        "title": text(300, True),
+        "servings": whole_number(1, 1000),
+        "ingredients": many(text(300), 200, twice=True),
+        "steps": text(50_000),
+        "link": _link_or_none,
+    },
     "lists": {"title": text(300, True), "order": number},
-    "items": {"list": ref, "text": text(500, True), "done": flag, "order": number},
+    "items": {
+        "list": ref,
+        "text": text(500, True),
+        "done": flag,
+        "order": number,
+        "person": ref,
+        "due": _day_or_none,
+        "shelf": text(40),
+    },
+    "messages": {"text": text(280, True), "person": ref, "until": _day_or_none},
+    "feeds": {"name": text(100), "url": link, "color": _color, "person": ref},
     "settings": {
         "name": text(100),
         "tz": lambda v: _tz(v) or _missing(),
         "lang": _one_of("en", "nb"),
         "week_start": whole_number(0, 6),
+        "holidays": _one_of("", "NO", "SE", "DK", "GB", "US"),
+        "place": _place,
+        "dark": _one_of("auto", "on", "off"),
     },
 }
 # Without these there is no record.
@@ -199,6 +272,9 @@ NEEDED = {
     "rewards": ("title",),
     "lists": ("title",),
     "items": ("list", "text"),
+    "recipes": ("title",),
+    "messages": ("text",),
+    "feeds": ("url",),
 }
 
 

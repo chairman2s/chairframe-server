@@ -1,0 +1,1303 @@
+"""Two-way sync (docs/family.md, Sync). The store is the hub: each linked calendar is merged with it, never with
+another calendar.
+
+For every event in every linked calendar there is a *link*: the event's key here, its id there, and two shadows, the
+value each side had for each part of the event when they last agreed. A side whose value differs from its own shadow has
+changed. (Two shadows, not one: a service may keep our text in its own way, and that is no change.) A service is never
+written to before what we are about to write is saved (`intents`), so an answer that got lost, or a crash, is
+recognised when the event is seen again.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import random
+import re
+import secrets
+import sqlite3
+import threading
+import time
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from .model import OVERRIDE_FIELDS, Changed, Denied, Remote, Series, Service, ServiceDown
+from .series import canon, has_date, outward
+
+log = logging.getLogger(__name__)
+
+# How often a calendar is asked for news, whatever the service: a random time in between, so homes do not all ask at
+# once. For one kind of service, or a longer pause, change it here only (docs/family.md, "How often").
+POLL_SECONDS = (54.0, 66.0)
+OPENED_SECONDS = 60.0  # the settings page has been away this long: it is opened anew
+LOOK_SECONDS = 1.0  # how soon an edit made here is on its way
+BACKOFF = (30.0, 3600.0)
+BACKOFF_ASKED = (300.0, 7200.0)  # the service itself asked us to wait: too many requests
+STUCK_AFTER = 4  # tries for one event while others get through
+STUCK_SECONDS = 6 * 3600.0
+_TRIES = 8  # rounds of read, merge and write for one event in one step
+_IN_A_ROW = 3  # events that fail one after the other: the service is away, not the event odd
+GUARD_FROM = 20  # events; below this, deleting most of them is an ordinary day
+
+Units = dict[str, Any]  # parts that merge as one: title, when, location, notes, rrule, and "o:<date>" for each override
+SYNCED = {*OVERRIDE_FIELDS, "all_day", "cancelled"}  # of a single date; what else it has stays here: people, remind, …
+_PENDING: Any = {"?": 1}  # a shadow no value is equal to: that side has yet to get the merged value
+_KEY = re.compile(r"[A-Za-z0-9_@.:-]{1,120}")
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS sync_accounts (
+  key TEXT PRIMARY KEY, service TEXT NOT NULL, login TEXT NOT NULL, calendar TEXT NOT NULL, name TEXT NOT NULL,
+  person TEXT NOT NULL, mirror INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'new', problem TEXT NOT NULL DEFAULT '',
+  synced_at REAL NOT NULL DEFAULT 0, token TEXT, hub_rev INTEGER NOT NULL DEFAULT 0, home TEXT NOT NULL DEFAULT '',
+  tries INTEGER NOT NULL DEFAULT 0, next_at REAL NOT NULL DEFAULT 0, answer TEXT NOT NULL DEFAULT '',
+  made_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS sync_links (
+  account TEXT NOT NULL, key TEXT NOT NULL, state TEXT NOT NULL, remote_id TEXT NOT NULL DEFAULT '',
+  etag TEXT NOT NULL DEFAULT '', old_etags TEXT NOT NULL DEFAULT '[]', uid TEXT NOT NULL DEFAULT '',
+  updated REAL NOT NULL DEFAULT 0, sh TEXT NOT NULL DEFAULT '{}', sr TEXT NOT NULL DEFAULT '{}', raw TEXT,
+  intents TEXT NOT NULL DEFAULT '[]', rewrites TEXT NOT NULL DEFAULT '{}', made INTEGER NOT NULL DEFAULT 0,
+  pending INTEGER NOT NULL DEFAULT 0, why TEXT NOT NULL DEFAULT '', tries INTEGER NOT NULL DEFAULT 0,
+  next_at REAL NOT NULL DEFAULT 0, linked_at REAL NOT NULL DEFAULT 0, listed INTEGER NOT NULL DEFAULT 0,
+  reread INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (account, key));
+CREATE INDEX IF NOT EXISTS sync_links_remote ON sync_links (account, remote_id);
+CREATE INDEX IF NOT EXISTS sync_links_uid ON sync_links (uid);
+CREATE INDEX IF NOT EXISTS sync_links_key ON sync_links (key);
+"""
+
+
+# -- merging -----------------------------------------------------------------------------------------------------------
+
+
+def units(s: Series) -> Units:
+    out: Units = {
+        "title": s.title,
+        "when": [s.start, s.end, s.tz],
+        "location": s.location,
+        "notes": s.notes,
+        "rrule": s.rrule,
+    }
+    out.update({f"o:{d}": o for d, o in s.overrides.items()})
+    return out
+
+
+def from_units(u: Units) -> Series:
+    start, end, tz = u["when"]
+    overrides = {n[2:]: o for n, o in u.items() if n.startswith("o:") and o is not None}
+    return Series(u["title"], start, end, len(start) == 10, tz, u["location"], u["notes"], u["rrule"], overrides)
+
+
+def _value(n: str, side: Series, now: Units, shadow: Units) -> Any:
+    """What a side says about a part. A date its pattern no longer has is one it says nothing about."""
+    v = now.get(n)
+    old = shadow.get(n)
+    if v is None and n.startswith("o:") and old not in (None, _PENDING) and not has_date(side, n[2:]):
+        return old
+    return v
+
+
+def _names(*all_units: Units) -> list[str]:
+    return sorted(set().union(*all_units))
+
+
+def changed(side: Series, shadow: Units) -> bool:
+    now = units(side)
+    return any(_value(n, side, now, shadow) != shadow.get(n) for n in _names(now, shadow))
+
+
+def _merge_date(h: Any, r: Any, base: Any, hub_newer: Callable[[str], bool]) -> Any:
+    """Both sides changed the same date, differently. An edit beats a cancellation, as it beats a delete."""
+    gone_h, gone_r = bool(h and h.get("cancelled")), bool(r and r.get("cancelled"))
+    if gone_h or gone_r:
+        if gone_h and r:
+            return r
+        if gone_r and h:
+            return h
+        return h if hub_newer("cancelled") else r
+    h, r, base = h or {}, r or {}, base if base and not base.get("cancelled") and base != _PENDING else {}
+    out: dict[str, Any] = {}
+    for part in (("title",), ("start", "end"), ("location",), ("notes",)):
+        a, b, was = ({f: x[f] for f in part if f in x} for x in (h, r, base))
+        out.update(b if a == was else a if b == was else a if a == b or hub_newer(part[0]) else b)
+    return out or None
+
+
+def merge(
+    hub: Series, remote: Series, sh: Units, sr: Units, hub_time: Callable[[str, str], float], updated: float
+) -> Units:
+    """The three-way merge. `hub_time(unit, field)`: when that was last changed here."""
+    h, r = units(hub), units(remote)
+    out: Units = {}
+    for n in _names(h, r, sh, sr):
+        a, b = _value(n, hub, h, sh), _value(n, remote, r, sr)
+        if a == b or b == sr.get(n):
+            out[n] = a
+        elif a == sh.get(n):
+            out[n] = b
+        elif n.startswith("o:"):
+            out[n] = _merge_date(a, b, sr.get(n), lambda f, n=n: hub_time(n, f) > updated)
+        else:
+            out[n] = a if hub_time(n, "") > updated else b
+    return out
+
+
+def _same_zone(a: Any, b: Any) -> bool:
+    """The same times in zones with the same clocks: a service that has a coarser list of zones (Outlook)."""
+    if not (isinstance(a, list) and isinstance(b, list)) or a[:2] != b[:2] or not a[2] or not b[2]:
+        return False
+    at = datetime.fromisoformat(a[0])
+    x, y = ZoneInfo(a[2]), ZoneInfo(b[2])
+    days = (at + timedelta(days=13 * i) for i in range(60))
+    return all(d.replace(tzinfo=x).utcoffset() == d.replace(tzinfo=y).utcoffset() for d in days)
+
+
+# -- records -----------------------------------------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class Account:
+    """One linked calendar."""
+
+    key: str
+    service: str  # "apple", "caldav", "google", "outlook"
+    login: str  # which stored secret opens it
+    calendar: str  # the service's name for the calendar
+    name: str
+    person: str = ""
+    mirror: bool = True
+    state: str = "new"  # new, ok, away, login, check
+    problem: str = ""
+    synced_at: float = 0.0
+    token: str | None = None
+    hub_rev: int = 0
+    home: str = ""
+    tries: int = 0
+    next_at: float = 0.0
+    answer: str = ""
+    made_at: float = 0.0
+
+
+@dataclass(slots=True)
+class _Link:
+    account: str
+    key: str
+    state: str = "new"  # new: to be made there; live; gone: deleted there; aside: there, and we cannot take it
+    remote_id: str = ""
+    etag: str = ""
+    old_etags: list[str] = field(default_factory=list)
+    uid: str = ""
+    updated: float = 0.0
+    sh: Units = field(default_factory=dict)  # what the hub had when they agreed
+    sr: Units = field(default_factory=dict)  # what the service had
+    raw: Any = None
+    intents: list[Units] = field(default_factory=list)  # sent, and not known to have arrived
+    rewrites: dict[str, Any] = field(default_factory=dict)  # part → [what we sent, what the service made of it]
+    made: bool = False  # we made it there
+    pending: bool = False  # the hub has something the service has not got
+    why: str = ""  # it cannot be held there
+    tries: int = 0
+    next_at: float = 0.0
+    linked_at: float = 0.0
+    listed: bool = False  # the token we hold is from after it was made
+    reread: bool = False  # set aside: something it said there is not in here yet
+
+    def remote(self) -> Remote:
+        series = from_units(self.sr) if self.sr else None
+        return Remote(self.remote_id, self.etag, None, self.uid, self.updated, False, series, self.raw)
+
+
+_JSON = ("old_etags", "sh", "sr", "raw", "intents", "rewrites")
+_LINK = tuple(_Link.__dataclass_fields__)
+_ACCOUNT = tuple(Account.__dataclass_fields__)
+
+
+@dataclass(slots=True)
+class _Plan:
+    kind: str  # create, update, delete
+    remote: Remote | None
+    series: Series | None
+
+
+@dataclass(slots=True)
+class Report:
+    """What one step did."""
+
+    state: str = "ok"
+    reads: int = 0
+    writes: int = 0  # asked of the service
+    hub: int = 0  # edits made here
+    failed: int = 0
+
+    @property
+    def quiet(self) -> bool:
+        return self.state == "ok" and not (self.writes or self.hub or self.failed)
+
+
+class _Unseen:
+    """The service has not said anything new about this event."""
+
+
+UNSEEN = _Unseen()
+
+
+class _Stop(Exception):
+    """The service is away: go no further now."""
+
+    def __init__(self, message: str, retry_after: float | None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+# -- the sync ----------------------------------------------------------------------------------------------------------
+
+
+class Syncer:
+    """`services`: for each kind of service, what makes a Service for an account. `step` does one whole round for one
+    account and is all there is to it; `start` calls it now and then from threads."""
+
+    def __init__(
+        self,
+        store: Any,
+        data_dir: Path,
+        services: Mapping[str, Callable[[Account], Service]] | None = None,
+        clock: Callable[[], float] = time.time,
+        rng: random.Random | None = None,
+    ) -> None:
+        self.store = store
+        self.rng = rng or random.Random()
+        self._opened = 0.0
+        self.data_dir = Path(data_dir)
+        self.services: dict[str, Callable[[Account], Service]] = dict(services or {})
+        self.clock = clock
+        self._made: dict[str, Service] = {}
+        self._locks: dict[str, threading.Lock] = {}
+        self._mutex = threading.Lock()
+        self._bell = threading.Event()
+        self._stopping = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._listening = False
+        self._removed: set[str] = set()
+        self._busy: dict[str, threading.Thread] = {}
+        with self._tx() as db:
+            for statement in _SCHEMA.split(";"):
+                if statement.strip():
+                    db.execute(statement)
+            if "reread" not in {row[1] for row in db.execute("PRAGMA table_info(sync_links)")}:  # from before it
+                db.execute("ALTER TABLE sync_links ADD COLUMN reread INTEGER NOT NULL DEFAULT 0")
+
+    # the store
+
+    def _tx(self) -> Any:
+        """The store's own transaction, so that an edit here and the shadow of it are saved together or not at all."""
+        return self.store.transaction()
+
+    def home(self) -> str:
+        return self.store.settings()["tz"]
+
+    # accounts
+
+    def _account(self, db: sqlite3.Connection, key: str) -> Account | None:
+        row = db.execute(f"SELECT {','.join(_ACCOUNT)} FROM sync_accounts WHERE key=?", (key,)).fetchone()
+        if row is None:
+            return None
+        a = Account(*row)
+        a.mirror = bool(a.mirror)
+        return a
+
+    def linked(self) -> list[Account]:
+        with self._tx() as db:
+            keys = [r[0] for r in db.execute("SELECT key FROM sync_accounts ORDER BY rowid").fetchall()]
+            return [a for k in keys if (a := self._account(db, k))]
+
+    def _set_account(self, key: str, **values: Any) -> None:
+        names = ",".join(f"{k}=?" for k in values)
+        with self._tx() as db:
+            db.execute(f"UPDATE sync_accounts SET {names} WHERE key=?", (*values.values(), key))
+
+    def account(self, key: str) -> Account | None:
+        with self._tx() as db:
+            return self._account(db, key)
+
+    def accounts(self) -> list[dict[str, Any]]:
+        """For the pages. Nothing secret."""
+        with self._tx() as db:
+            counts = {
+                r[0]: r[1:]
+                for r in db.execute(
+                    "SELECT account, SUM(state='live'), SUM(why!='') FROM sync_links GROUP BY account"
+                ).fetchall()
+            }
+        return [
+            {
+                "key": a.key,
+                "service": a.service,
+                "name": a.name,
+                "person": a.person,
+                "mirror": a.mirror,
+                "state": a.state,
+                "synced_at": a.synced_at,
+                "problem": a.problem,
+                "events": (counts.get(a.key) or (0, 0))[0],
+                "wall_only": (counts.get(a.key) or (0, 0))[1],
+            }
+            for a in self.linked()
+        ]
+
+    def add_account(
+        self, service: str, calendar: str, name: str, *, login: str = "", person: str = "", mirror: bool = True
+    ) -> str:
+        """Links a calendar. The same calendar again is the same account, with its settings changed."""
+        with self._tx() as db:
+            row = db.execute(
+                "SELECT key FROM sync_accounts WHERE service=? AND login=? AND calendar=?", (service, login, calendar)
+            ).fetchone()
+            if row:
+                db.execute(
+                    "UPDATE sync_accounts SET name=?, person=?, mirror=?, hub_rev=0, next_at=0 WHERE key=?",
+                    (name, person, int(mirror), row[0]),
+                )
+                return str(row[0])
+            key = "a" + secrets.token_hex(6)
+            db.execute(
+                "INSERT INTO sync_accounts (key, service, login, calendar, name, person, mirror, made_at)"
+                " VALUES (?,?,?,?,?,?,?,?)",
+                (key, service, login, calendar, name, person, int(mirror), self.clock()),
+            )
+        self._bell.set()
+        return key
+
+    def remove_account(self, key: str) -> None:
+        """Forgets the calendar. Its events stay, here and there."""
+        self._removed.add(key)  # a step that is under way ends after the event it is at
+        with self._lock(key), self._tx() as db:
+            db.execute("DELETE FROM sync_links WHERE account=?", (key,))
+            db.execute("DELETE FROM sync_accounts WHERE key=?", (key,))
+        self.forget_service(key)
+
+    def answer(self, key: str, answer: str) -> None:
+        """To "check": "accept" lets the deletions through once, "restore" puts the events back."""
+        if answer not in ("accept", "restore"):
+            raise ValueError(answer)
+        self._set_account(key, answer=answer, next_at=0)
+        self._bell.set()
+
+    def forget_service(self, key: str) -> None:
+        """After a new login: the next step makes the service again."""
+        self._made.pop(key, None)  # not closed: a step may be using it
+
+    def logged_in(self, login: str) -> None:
+        for a in self.linked():
+            if a.login == login:
+                self.forget_service(a.key)
+                self._set_account(a.key, state="new", problem="", tries=0, next_at=0)
+        self._bell.set()
+
+    def _service(self, a: Account) -> Service:
+        if a.key not in self._made:
+            if a.service not in self.services:
+                raise Denied("This server does not know how to open this calendar.")
+            self._made[a.key] = self.services[a.service](a)
+        return self._made[a.key]
+
+    def _lock(self, key: str) -> threading.Lock:
+        with self._mutex:
+            return self._locks.setdefault(key, threading.Lock())
+
+    # links
+
+    def _link(self, db: sqlite3.Connection, where: str, *args: Any) -> _Link | None:
+        row = db.execute(f"SELECT {','.join(_LINK)} FROM sync_links WHERE {where}", args).fetchone()
+        if row is None:
+            return None
+        values = dict(zip(_LINK, row, strict=True))
+        for f in _JSON:
+            values[f] = json.loads(values[f]) if values[f] is not None else None
+        for f in ("made", "pending", "listed", "reread"):
+            values[f] = bool(values[f])
+        return _Link(**values)
+
+    def _save(self, db: sqlite3.Connection, link: _Link) -> None:
+        values = []
+        for f in _LINK:
+            v = getattr(link, f)
+            values.append(json.dumps(v, ensure_ascii=False) if f in _JSON and v is not None else v)
+        marks = ",".join("?" * len(_LINK))
+        db.execute(f"INSERT OR REPLACE INTO sync_links ({','.join(_LINK)}) VALUES ({marks})", values)
+
+    # one round
+
+    def step(self, account: str) -> Report:
+        """Reads what changed there, merges it with what changed here, and writes both ways. Raises nothing a service
+        can cause: what went wrong is in the account's state."""
+        with self._lock(account):
+            with self._tx() as db:
+                a = self._account(db, account)
+            if a is None or (a.state == "check" and not a.answer):
+                return Report(a.state if a else "gone")
+            if a.home and a.home != self.home():
+                self.forget_service(a.key)  # it may have been told the zone when it was made
+            report = Report()
+            try:
+                _Run(self, a, self._service(a), report).go()
+            except _Leave:
+                report.state = "gone"
+            except _Check as e:
+                report.state = "check"
+                self._set_account(a.key, state="check", problem=str(e), answer="")
+            except Denied as e:
+                report.state = "login"
+                self._set_account(a.key, state="login", problem=str(e) or "Log in again.")
+            except (ServiceDown, _Stop) as e:
+                report.state = "away"
+                self._away(a, str(e), getattr(e, "retry_after", None))
+            except Exception as e:  # a fault here must not stop the other calendars, nor spin
+                log.exception("family sync: a step failed")
+                report.state = "away"
+                self._away(a, f"Something went wrong here ({type(e).__name__}).", None)
+            return report
+
+    def _away(self, a: Account, why: str, retry_after: float | None) -> None:
+        first, most = BACKOFF if retry_after is None else BACKOFF_ASKED
+        wait = min(most, first * 2 ** min(a.tries, 12)) * self.rng.uniform(0.5, 1.0)
+        if retry_after:  # never before that, and not all homes in the same second after it
+            wait = max(wait, retry_after * self.rng.uniform(1.0, 1.25))
+        problem = (why or "The calendar did not answer.") + " Trying again by itself."
+        self._set_account(a.key, state="away", problem=problem, tries=a.tries + 1, next_at=self.clock() + wait)
+
+    def _next_poll(self) -> float:
+        now = self.clock()
+        at = now + self.rng.uniform(*POLL_SECONDS)
+        for _ in range(20):
+            if 2 <= at % 60 <= 58:  # the whole minute is when everybody else's timers go off
+                break
+            at = now + self.rng.uniform(*POLL_SECONDS)
+        return at
+
+    # by itself
+
+    def start(self) -> None:
+        if self._thread is None:
+            if not self._listening:
+                self.store.listen(self._bell.set)
+                self._listening = True
+            self._stopping.clear()
+            self._thread = threading.Thread(target=self._loop, name="family-sync", daemon=True)
+            self._thread.start()
+
+    def stop(self) -> None:
+        self._stopping.set()
+        self._bell.set()
+        if self._thread:
+            self._thread.join(timeout=10)
+            self._thread = None
+        for t in list(self._busy.values()):
+            t.join(timeout=10)
+
+    def wake(self, account: str | None = None) -> None:
+        """Something changed here, or (with an account) a person wants it now, whatever it is waiting for."""
+        if account and (a := self.account(account)):
+            self._set_account(account, next_at=0, state="new" if a.state == "login" else a.state)
+        self._bell.set()
+
+    def opened(self) -> None:
+        """Someone looks at the linked calendars: ask for news now. Not again while the page stays open."""
+        last, self._opened = self._opened, self.clock()
+        if abs(self._opened - last) < OPENED_SECONDS:
+            return
+        for a in self.linked():
+            if a.state == "ok":  # one that is away waits as long as it was asked to
+                self._set_account(a.key, next_at=0)
+        self._bell.set()
+
+    def _loop(self) -> None:
+        looked = -1
+        while not self._stopping.is_set():
+            self._bell.wait(LOOK_SECONDS)
+            self._bell.clear()
+            if self._stopping.is_set():
+                return
+            try:
+                rev, now = self.store.rev, self.clock()
+                edited, looked = rev != looked, rev
+                for a in self.linked():
+                    t = self._busy.get(a.key)
+                    if t and t.is_alive():
+                        looked = -1  # it may have looked before the edit
+                        continue
+                    due = now >= a.next_at or a.next_at > now + 2 * BACKOFF_ASKED[1] + 86400  # the clock was set back
+                    if a.state == "ok" and edited and not due:
+                        news = self.store.changes_since(a.hub_rev)
+                        due = any(coll in ("events", "overrides", "settings") for coll, _ in news)
+                    if a.state in ("login", "check") and not a.answer:
+                        due = False
+                    if due:
+                        self._busy[a.key] = t = threading.Thread(
+                            target=self._step_logged, args=(a.key,), name=f"family-sync-{a.service}", daemon=True
+                        )
+                        t.start()
+            except Exception:
+                log.exception("family sync: the round failed")
+
+    def _step_logged(self, key: str) -> None:
+        try:
+            self.step(key)
+        except Exception:  # the store itself: closed, or the disk is full
+            log.exception("family sync: a step failed")
+
+
+class _Odd(Exception):
+    """The store cannot hold what the service has."""
+
+
+@dataclass(slots=True)
+class _Hub:
+    """An event as it is here."""
+
+    record: dict[str, Any]
+    dates: dict[str, dict[str, Any]]  # its single-date changes, dormant ones too
+    series: Series  # canonical
+
+
+def _made_key(what: str) -> str:
+    """The same key each time the same event comes in, so that coming in twice makes one."""
+    return "x" + hashlib.sha256(what.encode()).hexdigest()[:24]
+
+
+def _spoken(own: dict[str, Any]) -> dict[str, Any]:
+    """A single-date change as an edit in the store."""
+    if own.get("cancelled"):
+        return {"cancelled": True}
+    return own | ({"all_day": len(own["start"]) == 10} if "start" in own else {})
+
+
+def _read_only(remote: Remote) -> bool:
+    return isinstance(remote.raw, dict) and bool(remote.raw.get("read_only"))
+
+
+def _must(s: Series | None) -> Series:
+    if s is None:
+        raise _Odd("it has no time")
+    return s
+
+
+class _Leave(Exception):
+    """The server is stopping, or the calendar was unlinked."""
+
+
+class _Check(Exception):
+    """People must say whether this many deletions are meant."""
+
+
+_PASS = (ServiceDown, Denied, _Leave, _Stop, _Check, sqlite3.Error)  # not about one event
+
+
+class _Run:
+    """One step for one account."""
+
+    def __init__(self, syncer: Syncer, a: Account, service: Service, report: Report) -> None:
+        self.s, self.a, self.service, self.report = syncer, a, service, report
+        self.home = syncer.home()
+        self.in_a_row = 0
+        self.again = False  # something was left lying: read the same news once more next time
+
+    def go(self) -> None:
+        s, a = self.s, self.a
+        with s._tx():
+            rev = s.store.rev
+            keys = self._changed_here(a.hub_rev if a.home == self.home else 0)
+        changes = self.service.changes(a.token)
+        self.report.reads += 1
+        items = {r.remote_id: r for r in changes.items}
+        gone = {i for i, r in items.items() if r.deleted}
+        with s._tx() as db:
+            live = dict(
+                db.execute(
+                    "SELECT remote_id, key FROM sync_links WHERE account=? AND state='live'", (a.key,)
+                ).fetchall()
+            )
+            unlisted = [
+                r[0]
+                for r in db.execute(
+                    "SELECT remote_id FROM sync_links WHERE account=? AND state='live' AND NOT listed", (a.key,)
+                ).fetchall()
+            ]
+        if changes.full:
+            gone |= set(live) - set(items)
+        gone &= set(live)
+        self._guard(live, gone, items, keys)
+
+        with s._tx() as db:
+            pending = [
+                r[0]
+                for r in db.execute(
+                    "SELECT key FROM sync_links WHERE account=? AND pending AND next_at<=? ORDER BY tries",
+                    (a.key, s.clock()),
+                ).fetchall()
+            ]
+            aside = db.execute(
+                "SELECT key, remote_id, next_at<=? FROM sync_links WHERE account=? AND reread AND remote_id!=''",
+                (s.clock(), a.key),
+            ).fetchall()
+        gone_ids = set(gone)
+        for remote in items.values():
+            if remote.deleted or remote.series is None:  # or it turned into something that is no event: leave it
+                continue
+            self._take(remote, gone_ids)
+        # Made by us after the token and deleted by someone since: a list of changes may well say nothing about it
+        for remote_id in [*gone, *(i for i in unlisted if i not in items and i not in gone)]:
+            with s._tx() as db:
+                link = s._link(db, "account=? AND remote_id=? AND state='live'", a.key, remote_id)
+            if link:  # else it was found again under another id
+                # Lists can lag behind a create: ask for the event itself before believing it is gone
+                self._look(link.key, link.remote_id)
+        for key, remote_id, due in aside:
+            there = items.get(remote_id)
+            if (there and there.deleted) or (changes.full and there is None):
+                self._forget_aside(key)
+            elif due and there is None:
+                try:
+                    again = self._ask(remote_id)
+                except _PASS:
+                    raise
+                except Exception as e:
+                    self._aside(key, None, e)
+                    continue
+                if again:
+                    self._take(again, gone_ids)
+                else:
+                    self._forget_aside(key)
+                    self._settle(key, None)  # the news that it was deleted is long past
+        for key in dict.fromkeys([*keys, *pending]):
+            self._settle(key, UNSEEN)
+        if self.again:
+            self._finish(a.token, rev)
+        else:
+            with s._tx() as db:
+                db.executemany(
+                    "UPDATE sync_links SET listed=1 WHERE account=? AND remote_id=?", [(a.key, i) for i in unlisted]
+                )
+                self._finish(changes.token, rev)
+
+    def _take(self, remote: Remote, gone: set[str]) -> None:
+        """One event the service has told of."""
+        key = _made_key(f"{remote.uid} {self.a.calendar} {remote.remote_id}")
+        try:
+            key = self._key_for(remote, gone)
+            fresh = self._fresh(key, remote) if key else None
+        except _PASS:
+            raise
+        except Exception as e:
+            self._aside(key, remote, e)
+            return
+        if not key:
+            self.again = True
+            return
+        if fresh:
+            self._settle(key, fresh)
+        with self.s._tx() as db:  # it was set aside before it was known which event it is
+            db.execute(
+                "DELETE FROM sync_links WHERE account=? AND remote_id=? AND key!=? AND state='aside'",
+                (self.a.key, remote.remote_id, key),
+            )
+
+    def _look(self, key: str, remote_id: str) -> None:
+        """Asks for an event the list no longer has."""
+        try:
+            seen = self._ask(remote_id)
+        except _PASS:
+            raise
+        except Exception as e:
+            self._aside(key, None, e)
+            return
+        self._settle(key, seen)
+
+    def _aside(self, key: str, seen: Remote | _Unseen | None, e: Exception) -> None:
+        """This event cannot be handled: it is counted and looked at again later, and the others go on."""
+        if isinstance(e, _Odd):
+            log.warning("family sync: an event in %s cannot be kept here: %s", self.a.name, e)
+        else:
+            log.error("family sync: an event in %s is set aside", self.a.name, exc_info=e)
+        self.report.failed += 1
+        s = self.s
+        with s._tx() as db:
+            link = s._link(db, "account=? AND key=?", self.a.key, key) or _Link(self.a.key, key)
+            if link.state != "live" and isinstance(seen, Remote):
+                link.state, link.remote_id = "aside", seen.remote_id
+            link.why = f"It cannot be kept here: {e}" if isinstance(e, _Odd) else "Something went wrong with it here"
+            link.tries += 1
+            link.pending, link.reread, link.next_at = True, True, s.clock() + STUCK_SECONDS
+            s._save(db, link)
+
+    def _forget_aside(self, key: str) -> None:
+        with self.s._tx() as db:
+            db.execute("DELETE FROM sync_links WHERE account=? AND key=? AND state='aside'", (self.a.key, key))
+
+    def _fresh(self, key: str, remote: Remote) -> Remote | None:
+        """None when it says nothing new. A list can also be older than what we wrote or deleted since: then what
+        counts is the event itself."""
+        with self.s._tx() as db:
+            link = self.s._link(db, "account=? AND key=?", self.a.key, key)
+        if link is None or not remote.etag or link.reread:
+            return remote
+        if link.state == "live" and remote.etag == link.etag and not link.pending:
+            there = canon(remote.series, self.home) if remote.series else None
+            return None if there and units(there) == link.sr else remote
+        if remote.etag in link.old_etags or (link.state == "gone" and remote.etag == link.etag):
+            there = self._ask(remote.remote_id)
+            if there and link.state == "gone" and there.etag == link.etag and _read_only(there):
+                return None  # someone else's meeting: it could not be deleted there, but nobody wants it here
+            return there
+        return remote
+
+    def _ask(self, remote_id: str) -> Remote | None:
+        self.report.reads += 1
+        try:
+            remote = self.service.get(remote_id)
+        except _PASS:
+            raise
+        except Exception as e:  # it may have been deleted between two requests; a second look tells
+            log.info("family sync: %s: asking for an event again: %r", self.a.service, e)
+            remote = self.service.get(remote_id)
+        return None if remote is None or remote.deleted else remote
+
+    # the hub
+
+    def _changed_here(self, since: int) -> list[str]:
+        """The events with an edit after this revision, their own or on one of their dates."""
+        keys: dict[str, None] = {}
+        for coll, key in self.s.store.changes_since(since):
+            if coll == "events":
+                keys[key] = None
+            elif coll == "overrides":
+                keys[key.rpartition("@")[0]] = None
+        return list(keys)
+
+    def _hub(self, key: str) -> _Hub | None:
+        record = self.s.store.get("events", key)
+        if record is None:
+            return None
+        dates = self.s.store.overrides(key)
+        fields = {f: record.get(f) or "" for f in ("title", "start", "end", "tz", "location", "notes", "rrule")}
+        series = canon(Series(**fields, overrides=dates), self.home)
+        return _Hub(record, dates, series) if series else None
+
+    def _heir(self, db: sqlite3.Connection, key: str, loose: bool = False) -> str:
+        """The event this one has become: "this and all later dates" from its first date on deletes it here and makes
+        another in its place, and the store gives that one every edit of the old. Empty: none.
+        `loose`: the store does so too for a series that was split once, moved past that date and then deleted. That one
+        has become nothing."""
+        found = ""
+        for _ in range(100):
+            old = self.s.store.record("events", found or key)
+            if old is None or not old.gone:
+                break
+            row = db.execute(
+                f"SELECT dest FROM splits WHERE event=? AND day{'<=' if loose else '='}? ORDER BY day DESC LIMIT 1",
+                (found or key, old.fields["start"][:10]),
+            ).fetchone()
+            if row is None:
+                break
+            found = row[0]
+        return found if found and self.s.store.get("events", found) else ""
+
+    def _edit(self, ops: list[dict[str, Any]], updated: float = 0.0) -> None:
+        """`updated`: when it was changed there, for when another calendar has the same part changed too."""
+        if not ops:
+            return
+        now = self.s.clock()
+        self.report.hub += len(ops)
+        for result in self.s.store.apply(f"sync:{self.a.key}", ops, now=min(updated, now) if updated > 0 else now):
+            if "error" in result:
+                raise _Odd(str(result["error"]))
+
+    def _read(self, key: str) -> _Hub:
+        if (hub := self._hub(key)) is None:
+            raise RuntimeError("an edit did not reach its event")
+        return hub
+
+    def _hub_time(self, key: str) -> Callable[[str, str], float]:
+        """When people last changed a part of an event here."""
+        s, cache = self.s, {}
+
+        def times(coll: str, k: str) -> dict[str, float]:
+            if (coll, k) not in cache:
+                cache[coll, k] = s.store.field_times(coll, k) or {}
+            return cache[coll, k]
+
+        def at(unit: str, f: str) -> float:
+            if unit.startswith("o:"):
+                t = times("overrides", f"{key}@{unit[2:]}")
+                names = ("start", "end", "all_day") if f == "start" else (f,) if f in t else tuple(t)
+                return max((t.get(n, 0.0) for n in names), default=0.0)
+            t = times("events", key)
+            names = ("start", "end", "all_day", "tz") if unit == "when" else (unit,)
+            return max(t.get(n, 0.0) for n in names)
+
+        return at
+
+    def _bring(self, key: str, hub: _Hub | None, want: Series, people: bool, updated: float) -> Series:
+        """Makes the event here like `want`. What it became: the store has the last word on what fits together."""
+        record = hub.record if hub else {}
+        now = units(hub.series) if hub else {}
+        target = units(want)
+        out = outward(want)
+        put: dict[str, Any] = {f: getattr(out, f) for f in ("title", "location", "notes") if now.get(f) != target[f]}
+        if now.get("when") != target["when"]:
+            put |= {"start": out.start, "end": out.end, "all_day": out.all_day, "tz": out.tz}
+        if now.get("rrule") != target["rrule"] or ("start" in put and record.get("rrule")):
+            put["rrule"] = out.rrule  # said again with a new start, or the store would move it along
+        if people and self.a.person and self.a.person not in (record.get("people") or []):
+            put["people"] = [*(record.get("people") or []), self.a.person]
+        if put:
+            self._edit([{"coll": "events", "key": key, "set": put}], updated)
+        got = self._read(key)
+        ops = []
+        for d in sorted({*got.series.overrides, *want.overrides}):
+            if (op := self._date_op(key, d, got, want)) is not None:
+                ops.append(op)
+        if ops:
+            self._edit(ops, updated)
+            got = self._read(key)
+        return got.series
+
+    def _date_op(self, key: str, d: str, got: _Hub, want: Series) -> dict[str, Any] | None:
+        own, has = want.overrides.get(d), got.dates.get(d) or {}
+        if got.series.overrides.get(d) == own:
+            return None
+        k = f"{key}@{d}"
+        if own is None and all(f in SYNCED or v in (None, "", []) for f, v in has.items()):
+            return {"coll": "overrides", "key": k, "delete": True}
+        if own and own.get("cancelled"):
+            return {"coll": "overrides", "key": k, "set": {"cancelled": True}}
+        own = own or {}
+        put: dict[str, Any] = {f: own.get(f) for f in OVERRIDE_FIELDS if f in own or f in has}
+        put["all_day"] = len(own["start"]) == 10 if "start" in own else None
+        put["cancelled"] = None
+        return {"coll": "overrides", "key": k, "set": put}
+
+    # finding what belongs together
+
+    def _key_for(self, remote: Remote, gone: set[str]) -> str:
+        """The key of the event a remote one is, or is to be. Links the two when the id is new."""
+        s, a = self.s, self.a
+        with s._tx() as db:
+            link = s._link(db, "account=? AND remote_id=? AND state='live'", a.key, remote.remote_id)
+            if link:
+                return link.key
+            key = remote.key if remote.key and _KEY.fullmatch(remote.key) else ""
+            key = re.sub(r"\.\.\d$", "", key)  # see _write
+            if not key and remote.uid:
+                row = db.execute(
+                    "SELECT key FROM sync_links WHERE uid=? AND state='live' ORDER BY made, linked_at LIMIT 1",
+                    (remote.uid,),
+                ).fetchone()
+                key = row[0] if row else ""
+            key = key or _made_key(remote.uid or f"{a.service} {a.calendar} {remote.remote_id}")
+            old = s._link(db, "account=? AND key=?", a.key, key)
+            heir = "" if old and old.state in ("new", "live") else self._heir(db, key, loose=True)
+            # Someone copied it there, our mark and all, before it was deleted. A restored one keeps the UID, a copy does
+            # not; with a create of ours that has no answer yet nobody knows.
+            known = old.uid if old and old.state != "new" else ""
+            copied = remote.key and remote.uid and known not in ("", remote.uid)
+            if heir or copied:  # the key means another event
+                return _made_key(f"{remote.uid} {a.calendar} {remote.remote_id}")
+        if old is None or old.state != "live":
+            return key
+        # One event, two ids. The old one is gone, or a copy of ours that the real invitation now replaces, or it is
+        # an event of its own (someone copied it, and our mark with it).
+        if old.remote_id in gone or (there := self._ask(old.remote_id)) is None:
+            gone.discard(old.remote_id)
+        elif old.made and not remote.key:
+            self.report.writes += 1
+            try:
+                self.service.delete(there)
+            except Changed:
+                return ""  # next time
+        else:
+            other = _made_key(f"{remote.uid} {a.calendar} {remote.remote_id}")
+            with s._tx() as db:
+                link = s._link(db, "account=? AND key=?", a.key, other)
+            return other if link is None or link.state != "live" else ""
+        with s._tx() as db:
+            db.execute(
+                "UPDATE sync_links SET remote_id=?, etag='', old_etags='[]' WHERE account=? AND key=?",
+                (remote.remote_id, a.key, key),
+            )
+        return key
+
+    # one event
+
+    def _settle(self, key: str, seen: Remote | _Unseen | None) -> None:
+        """Reads, merges and writes until both sides have the same, or it is somebody else's turn."""
+        if self.s._stopping.is_set() or self.a.key in self.s._removed:
+            raise _Leave
+        for _ in range(_TRIES):
+            try:
+                plan = self._meet(key, seen)
+            except _PASS:
+                raise
+            except Exception as e:
+                self._aside(key, seen, e)
+                return
+            if plan is None:
+                return
+            self.report.writes += 1
+            try:
+                got = self._write(key, plan)
+            except Changed as e:
+                if plan.kind == "create" or plan.remote is None:
+                    seen = UNSEEN
+                else:
+                    try:
+                        seen = None if e.gone else self._ask(plan.remote.remote_id)
+                    except _PASS:
+                        raise
+                    except Exception as fault:
+                        self._aside(key, plan.remote, fault)
+                        return
+                continue
+            except (Denied, sqlite3.Error):
+                raise
+            except ServiceDown as e:
+                if type(e).__name__ == "Refused":  # Outlook's: no use in asking again
+                    self._failed(key, str(e), at_once=True)
+                    return
+                self._failed(key, str(e))
+                self.in_a_row += 1
+                if e.retry_after is not None or self.in_a_row >= _IN_A_ROW:
+                    raise _Stop(str(e), e.retry_after) from None
+                return
+            except _Stop:
+                raise
+            except Exception as e:  # this event only: the service refuses it, or the adapter has a fault
+                log.warning("family sync: %s: an event was not taken: %s: %s", self.a.service, type(e).__name__, e)
+                self._failed(key, str(e) if type(e).__name__ == "Refused" else "it was not taken.", at_once=True)
+                return
+            self.in_a_row = 0
+            try:
+                if self._landed(key, plan, got) or got is None:
+                    return
+            except _PASS:
+                raise
+            except Exception as e:  # what was sent is known, and it is read again
+                self._aside(key, got, e)
+                return
+            seen = got
+        self.report.failed += 1  # they keep changing it: next time
+
+    def _write(self, key: str, plan: _Plan) -> Remote | None:
+        if plan.kind == "delete":
+            assert plan.remote
+            self.service.delete(plan.remote)
+            return None
+        assert plan.series
+        if plan.kind == "create":
+            for n in range(1, 10):  # a copy there may carry our key, and is an event of its own here
+                got = self.service.create(key if n == 1 else f"{key[:110]}..{n}", plan.series)
+                with self.s._tx() as db:
+                    row = db.execute(
+                        "SELECT 1 FROM sync_links WHERE account=? AND remote_id=? AND state='live' AND key!=?",
+                        (self.a.key, got.remote_id, key),
+                    ).fetchone()
+                if row is None:
+                    return got
+            raise RuntimeError("every name for it is taken")
+        assert plan.remote
+        return self.service.update(plan.remote, plan.series)
+
+    def _failed(self, key: str, why: str, at_once: bool = False) -> None:
+        self.report.failed += 1
+        s = self.s
+        with s._tx() as db:
+            link = s._link(db, "account=? AND key=?", self.a.key, key)
+            if link is None:
+                return
+            link.tries += 1
+            if at_once or link.tries >= STUCK_AFTER:
+                link.why, link.next_at = why, s.clock() + STUCK_SECONDS
+            s._save(db, link)
+
+    def _landed(self, key: str, plan: _Plan, got: Remote | None) -> bool:
+        """Saves that a write arrived. False: the service answered with something else than was sent; look again."""
+        s = self.s
+        with s._tx() as db:
+            link = s._link(db, "account=? AND key=?", self.a.key, key)
+            assert link
+            link.tries, link.why, link.next_at, link.pending, link.reread = 0, "", 0.0, False, False
+            if got is None:
+                self._gone(db, link)
+                return True
+            link.made = link.made or link.state == "new"
+            self._know(link, got)
+            assert plan.series
+            sent = units(_must(canon(plan.series, self.home)))
+            there = units(_must(canon(got.series or plan.series, self.home)))
+            earlier = link.intents[:-1]
+            link.sh, link.sr = dict(sent), dict(sent)
+            done = True
+            for n in _names(sent, there):
+                mine, theirs = sent.get(n), there.get(n)
+                if mine == theirs:
+                    continue
+                if link.rewrites.get(n) == [mine, theirs] or (n == "when" and _same_zone(mine, theirs)):
+                    link.sr[n] = theirs  # its way of saying the same
+                    continue
+                done = False
+                if any(theirs == i.get(n) for i in earlier):
+                    link.sh[n] = link.sr[n] = theirs  # what we sent before; now it gets the new
+                    link.pending = True
+                else:  # it made this of ours, or someone was quick: take it, once
+                    link.rewrites[n] = [mine, theirs]
+            link.intents = []
+            s._save(db, link)
+            return done
+
+    def _know(self, link: _Link, remote: Remote) -> None:
+        if link.etag and link.etag != remote.etag:
+            link.old_etags = [*[e for e in link.old_etags if e != link.etag], link.etag][-8:]
+        if link.state != "live":
+            link.state, link.linked_at, link.listed = "live", self.s.clock(), False
+        link.remote_id, link.etag, link.raw = remote.remote_id, remote.etag, remote.raw
+        link.uid, link.updated = remote.uid or link.uid, remote.updated
+        link.old_etags = [e for e in link.old_etags if e != link.etag]
+
+    def _gone(self, db: sqlite3.Connection, link: _Link) -> None:
+        link.state, link.pending, link.why, link.intents, link.reread = "gone", False, "", [], False
+        link.sh, link.sr, link.raw, link.rewrites = {}, {}, None, {}
+        self.s._save(db, link)
+
+    def _import(self, db: sqlite3.Connection, link: _Link, remote: Remote) -> None:
+        """The event as it is there comes in here, whatever is here."""
+        series = canon(remote.series, self.home) if remote.series else None
+        if series is None:
+            raise _Odd("it has no time")
+        if self._hub(link.key) is None and self._heir(db, link.key, loose=True):  # edits of this key would go astray
+            db.execute("DELETE FROM sync_links WHERE account=? AND key=?", (link.account, link.key))
+            link.key = _made_key(f"{remote.uid} {self.a.calendar} {remote.remote_id}")
+        got = self._bring(link.key, self._hub(link.key), series, not remote.key, remote.updated)
+        self._know(link, remote)
+        self._agree(link, units(got), units(series))
+        link.why, link.tries, link.next_at, link.reread = "", 0, 0.0, False
+        self.s._save(db, link)
+
+    def _agree(self, link: _Link, hub: Units, there: Units) -> set[str]:
+        """Sets the shadows after a merge: the parts that are the same agree, the others are to be sent."""
+        todo = set()
+        sh, sr = dict(link.sh), dict(link.sr)
+        for n in _names(hub, there, sh, sr):
+            a, b = hub.get(n), there.get(n)
+            if a != b and a == sh.get(n) and b == sr.get(n):
+                continue  # its own way of writing ours
+            if a != b:
+                todo.add(n)
+                sh[n] = _PENDING
+            elif a is None:
+                sh.pop(n, None)
+                sr.pop(n, None)
+                continue
+            else:
+                sh[n] = a
+            if b is None:
+                sr.pop(n, None)
+            else:
+                sr[n] = b
+        link.sh, link.sr = sh, sr
+        return todo
+
+    def _meet(self, key: str, seen: Remote | _Unseen | None) -> _Plan | None:
+        """Merges the two sides and saves the outcome here. What is left to do there, if anything."""
+        s, a = self.s, self.a
+        with s._tx() as db:
+            link = s._link(db, "account=? AND key=?", a.key, key)
+            hub = self._hub(key)
+            if isinstance(seen, Remote):
+                assert seen.series
+                there = canon(seen.series, self.home)
+                if there is None:
+                    raise _Odd("it has no time")
+                if link and link.state == "aside":
+                    link = _Link(a.key, key)
+                return self._both(db, link or _Link(a.key, key), hub, seen, there)
+            if link and link.state == "live":
+                if seen is UNSEEN:
+                    remote = link.remote()
+                    assert remote.series
+                    return self._both(db, link, hub, remote, remote.series)
+                return self._lost(db, link, hub)
+            if link and link.state == "aside":
+                return None
+            if hub is None:
+                if link and link.state == "new":  # a create that got no answer shows up by itself, and goes then
+                    link.pending, link.why = False, ""
+                    s._save(db, link)
+                return None
+            if link is None:
+                if not a.mirror:
+                    return None
+                link = _Link(a.key, key)
+            elif link.state == "gone":
+                if not a.mirror:
+                    return None
+                link.state = "new"
+            return self._send(db, link, hub.series, None)
+
+    def _lost(self, db: sqlite3.Connection, link: _Link, hub: _Hub | None) -> _Plan | None:
+        """It is gone there."""
+        if hub is None:
+            self._gone(db, link)
+            return None
+        edited = changed(hub.series, link.sh)
+        elsewhere = db.execute(
+            "SELECT MAX(linked_at) FROM sync_links WHERE key=? AND account!=? AND state='live' AND NOT made",
+            (link.key, link.account),
+        ).fetchone()[0]
+        # Moved to another calendar, or one of two people who were invited has thrown theirs away: not deleted
+        kept = elsewhere is not None and (elsewhere >= self.a.synced_at or not self.a.mirror)
+        if not edited and not kept:
+            self._gone(db, link)
+            self._edit([{"coll": "events", "key": link.key, "delete": True, "base": self.s.store.rev}])
+            return None
+        self._gone(db, link)
+        if kept and not self.a.mirror:
+            return None
+        link.state, link.etag = "new", ""
+        return self._send(db, link, hub.series, None)
+
+    def _both(
+        self, db: sqlite3.Connection, link: _Link, hub: _Hub | None, remote: Remote, there: Series
+    ) -> _Plan | None:
+        r = units(there)
+        for n in _names(r, link.sr):  # what we sent without hearing back did arrive
+            if n in r and r[n] != link.sr.get(n) and any(r[n] == i.get(n) for i in link.intents):
+                link.sh[n] = link.sr[n] = r[n]
+            elif n not in r and link.sr.get(n) is not None and any(i and n not in i for i in link.intents):
+                link.sh.pop(n, None)
+                link.sr.pop(n, None)
+        if hub is None:
+            if link.state != "gone" and link.sr and not changed(there, link.sr):
+                self._know(link, remote)
+                link.pending = True
+                self.s._save(db, link)
+                return _Plan("delete", remote, None)
+            if heir := self._heir(db, link.key):
+                # What was changed there is for the event this has become. That one is made there, and this one goes.
+                self._know(link, remote)
+                if there_now := self._hub(heir):
+                    self._merge(link, heir, there_now, remote, there, r)
+                link.sh, link.sr, link.pending = dict(r), dict(r), True
+                self.s._save(db, link)
+                return _Plan("delete", remote, None)
+            self._import(db, link, remote)
+            return None
+        if link.state == "gone":
+            link.sh, link.sr = {}, {}
+        got = self._merge(link, link.key, hub, remote, there, r)
+        self._know(link, remote)
+        if not self._agree(link, units(got), r):
+            link.pending, link.intents, link.why, link.tries = False, [], "", 0
+            link.reread, link.next_at = False, 0.0
+            self.s._save(db, link)
+            return None
+        return self._send(db, link, got, remote)
+
+    def _merge(self, link: _Link, key: str, hub: _Hub, remote: Remote, there: Series, r: Units) -> Series:
+        """Merges what is there into the event `key` here. What that became."""
+        first = not link.sr
+        asked = {n for n in r if n.startswith("o:") and r[n] != link.sr.get(n)}
+        merged = merge(hub.series, there, link.sh, link.sr, self._hub_time(key), remote.updated)
+        want = _must(canon(from_units(merged), self.home))
+        got = hub.series
+        if want != got or (first and not remote.key and self.a.person):
+            got = self._bring(key, hub, want, first and not remote.key, remote.updated)
+        # An edit of a date the series has just lost here: "this and all later dates" gave it to another event, and the
+        # store knows which. Else it is kept, asleep.
+        self._edit(
+            [
+                {"coll": "overrides", "key": f"{key}@{n[2:]}", "set": _spoken(merged[n])}
+                for n in sorted(asked)
+                if merged.get(n) and not has_date(want, n[2:])
+            ],
+            remote.updated,
+        )
+        return got
+
+    def _send(self, db: sqlite3.Connection, link: _Link, series: Series, remote: Remote | None) -> _Plan | None:
+        out = outward(series)
+        # A meeting of someone else's: the adapter writes nothing, and says so in words
+        locked = remote.raw.get("read_only") if remote and isinstance(remote.raw, dict) else ""
+        why = self.service.fits(out) or locked
+        if why:
+            link.why, link.pending = str(why), False
+            self.s._save(db, link)
+            return None
+        sending = units(series)
+        same = bool(link.intents) and link.intents[-1] == sending
+        if not same:
+            link.intents = [*link.intents, sending][-6:]
+        if link.next_at > self.s.clock() and same:
+            self.s._save(db, link)
+            return None  # it was refused as it is; later, or when it is changed
+        link.pending, link.next_at = True, 0.0
+        self.s._save(db, link)
+        return _Plan("update" if remote else "create", remote, out)
+
+    def _finish(self, token: str | None, rev: int) -> None:
+        s, a = self.s, self.a
+        with s._tx() as db:
+            unfit = db.execute(
+                "SELECT why, COUNT(*) FROM sync_links WHERE account=? AND why!='' GROUP BY why ORDER BY 2 DESC",
+                (a.key,),
+            ).fetchall()
+        problem = ""
+        if n := sum(count for _, count in unfit):
+            reasons = "; ".join(why.strip().rstrip(".") for why, _ in unfit[:2]) + ("; and more" if unfit[2:] else "")
+            problem = f"{n} {'event is' if n == 1 else 'events are'} not up to date there. {reasons}."
+        s._set_account(
+            a.key,
+            state="ok",
+            problem=problem,
+            synced_at=s.clock(),
+            token=token,
+            hub_rev=rev,
+            home=self.home,
+            tries=0,
+            next_at=s._next_poll(),
+            answer="",
+        )
+
+    # deletions in bulk
+
+    def _guard(self, live: dict[str, str], gone: set[str], items: dict[str, Remote], keys: Iterable[str]) -> None:
+        """More than half of many events deleted at once is more often a mistake than a wish."""
+        if len(live) <= GUARD_FROM:
+            return
+        s, a = self.s, self.a
+        there, here = [], []
+        by_key = {k: i for i, k in live.items()}
+        with s._tx() as db:
+            for remote_id in gone:
+                hub = self._hub(live[remote_id])
+                link = s._link(db, "account=? AND key=?", a.key, live[remote_id])
+                if hub and link and not changed(hub.series, link.sh):
+                    there.append(live[remote_id])
+            for key in keys:
+                if key in by_key and by_key[key] not in gone and not self._hub(key) and not self._heir(db, key):
+                    here.append(key)
+        side, keys_gone = ("there", there) if len(there) >= len(here) else ("here", here)
+        if len(keys_gone) * 2 <= len(live) or a.answer == "accept":
+            return
+        if a.answer == "restore":
+            with s._tx() as db:
+                for key in there:  # made again there, from here
+                    s._save(db, _Link(a.key, key, pending=True))
+                for key in here:
+                    if link := s._link(db, "account=? AND key=?", a.key, key):
+                        self._import(db, link, items.get(link.remote_id) or link.remote())
+            return
+        where = f"in the calendar {a.name}" if side == "there" else "here"
+        raise _Check(f"{len(keys_gone)} of {len(live)} events were deleted {where}. Is that right?")
