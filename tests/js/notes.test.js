@@ -282,10 +282,8 @@ test('the same note read on other days', () => {
   const at = (today, text) => Notes.read(text, { today, lang: 'nb' })[0];
   assert.strictEqual(at('2026-08-20', 'Foreldremøte 3. september').start, '2026-09-03');
   assert.strictEqual(at('2026-10-20', 'Skidag 14. januar').start, '2027-01-14');
-  // it was six days ago: the weekday says this year, and nobody should be told it is sure
-  const past = at('2027-01-20', 'Foreldremøte torsdag 14. januar');
-  assert.strictEqual(past.start, '2027-01-14');
-  assert.ok(past.sure <= 0.3 && past.why.length);
+  // it was six days ago, and the weekday says this year: nothing to offer
+  assert.strictEqual(at('2027-01-20', 'Foreldremøte torsdag 14. januar'), undefined);
   assert.strictEqual(at('2027-02-28', 'Vinterferie uke 8').start, '2027-02-22');
   assert.strictEqual(at('2028-02-01', 'Skuddårsfest 29. februar').start, '2028-02-29');
 });
@@ -1253,10 +1251,9 @@ test('hours without kl, and a place is not a name', () => {
   assert.equal(one('Riverside Hall, Saturday 23 January, 7-9pm: Quiz night'), '2027-01-23T19:00 2027-01-23T21:00 Quiz night Riverside Hall');
 });
 
-test('a month in a photo is read from where its numbers stand, also when some are lost or misread', () => {
+function monthPhoto(names) {
   const lines = [];
   const add = (text, cells) => lines.push({ text, cells, x: 0, y: 0, w: 1, h: 0.02, conf: 90, digits: 90, n: lines.length });
-  const names = { 2: 'Svømming', 12: 'Karneval', 16: 'Tur til gård', 26: 'Bakedag' };
   add('Februar 2027', [[0, 0.4, 0.6, 0.05]]);
   for (let week = 0; week < 4; week++) { // February 2027 starts on a Monday
     for (const under of [false, true]) {
@@ -1273,9 +1270,20 @@ test('a month in a photo is read from where its numbers stand, also when some ar
       if (text) { add(text, cells); }
     }
   }
-  const got = Notes.read(lines.map((l) => l.text).join('\n'), { today: '2027-01-08', lang: 'nb', lines });
+  return Notes.read(lines.map((l) => l.text).join('\n'), { today: '2027-01-08', lang: 'nb', lines });
+}
+
+test('a month in a photo is read from where its numbers stand, also when some are lost or misread', () => {
+  const got = monthPhoto({ 2: 'Svømming', 12: 'Karneval', 16: 'Tur til gård', 26: 'Bakedag' });
   assert.deepEqual(got.map((g) => `${g.start} ${g.title}`), ['2027-02-02 Svømming', '2027-02-12 Karneval', '2027-02-16 Tur til gård', '2027-02-26 Bakedag']);
   assert.ok(got.every((g) => g.sure < 0.75 && g.flags.includes('grid')));
+});
+
+test('a clock time in a cell of a photographed month stays with its day', () => {
+  const got = monthPhoto({ 2: 'Møte kl 18', 5: 'Karneval', 12: 'Quiz 17.30', 23: 'Kino ki 18', 16: 'Dugnad 10-14', 25: 'Speider kl. 18.00-19.30' });
+  assert.deepEqual(got.map((g) => `${g.start} ${g.end} ${g.title}`), ['2027-02-02T18:00 2027-02-02T19:00 Møte', '2027-02-05 2027-02-06 Karneval',
+    '2027-02-12T17:30 2027-02-12T18:30 Quiz', '2027-02-16T10:00 2027-02-16T14:00 Dugnad', '2027-02-23T18:00 2027-02-23T19:00 Kino', '2027-02-25T18:00 2027-02-25T19:30 Speider']);
+  assert.ok(got.every((g) => g.sure < 0.75));
 });
 
 test('menus, two days with a slash, two showings, ages, and times that were not understood', () => {
@@ -1288,4 +1296,62 @@ test('menus, two days with a slash, two showings, ages, and times that were not 
   assert.equal(read('Påmelding for barn fra 6 år innen 1. februar').length, 1);
   assert.ok(read('Konsert fredag 26. februar kl. l8.3O i aulaen').every((g) => g.sure < 0.75 || g.start.endsWith('T18:30')));
   assert.ok(read('Foreldrekveld mandag 8. mars, vi starter seks presis.')[0].sure < 0.75);
+});
+
+const fifth = (text) => Notes.read(text, { today: '2027-01-08' });
+
+test('the date that opens a news text is never sure', () => {
+  for (const text of ['15. januar 2027\nSkolekonserten samlet hele bygda. Korpset spilte i to timer.',
+    'Karneval på skolen\nFredag 15. januar 2027\nElevene kledde seg ut og danset i gymsalen hele dagen.',
+    'Tirsdag 12. januar 2027 kl 10.15\nForeldremøte på skolen handler om skolevei. Mange har meldt seg.',
+    'Publisert 15. januar 2027 kl. 09.30\nSkidag for hele skolen blir i mars.',
+    'Av rektor, 15. januar 2027\nVinterfesten nærmer seg, og alle hjelper til.',
+    'Friday 15 January 2027\nWinter Fair\nThe fair is back and we need helpers.',
+    'Written by the office, 15 January 2027. Sports day needs volunteers this spring.',
+    'Lillevik 15. januar 2027 – Skoleforestilling med hundre barn på scenen trekker folk fra hele fylket.']) {
+    assert.ok(fifth(text).every((g) => g.sure < 0.75), text);
+  }
+  assert.ok(fifth('Karneval\nFredag 12. februar kl. 17')[0].sure >= 0.75);
+  assert.ok(fifth('Dugnad\nLørdag 17. april\nKl. 11-14')[0].sure >= 0.75);
+});
+
+test('the heading names it, not the line on the price, the place or the doors', () => {
+  for (const [text, title] of [['Vårkonsert\nDørene åpner kl. 17.30 fredag 12. mars\nBilletter 100 kr', 'Vårkonsert'],
+    ['Quiz Night\nTickets £5 on the door, Friday 12 March, 7pm', 'Quiz Night'],
+    ['Sommerfest\nSted: Skolegården, lørdag 12. juni kl. 12', 'Sommerfest'],
+    ['Loppemarked\nInngang 20 kr lørdag 20. mars kl. 10', 'Loppemarked']]) {
+    assert.strictEqual(fifth(text)[0].title, title);
+  }
+  assert.ok(fifth('Kor øver fredag 12. februar kl. 18')[0].sure >= 0.75); // a choir
+  for (const text of ['Doors open 6pm Friday 12 March', 'Entré 50 kr, lørdag 20. mars kl. 10']) { assert.ok(fifth(text)[0].sure < 0.75, text); }
+});
+
+test('the days say more than the week number', () => {
+  for (const [text, start, end] of [['Uke 7: 15.-19. februar Vinterferie', '2027-02-15', '2027-02-20'],
+    ['Vinterferie uke 8 (22.-26. februar)', '2027-02-22', '2027-02-27'],
+    ['Leirskole 1.-5. mars (uke 9)', '2027-03-01', '2027-03-06'],
+    ['Prosjektuke: uke 10, 8. mars - 12. mars', '2027-03-08', '2027-03-13'],
+    ['Week 8, 22-26 February: Book week', '2027-02-22', '2027-02-27'],
+    ['Leirskole uke 9, 1.-5. mars', '2027-03-01', '2027-03-06'],
+    ['Leirskole i uke 9, altså 1.-5. mars', '2027-03-01', '2027-03-06'],
+    ['Book week is week 9 this year, 1-5 March', '2027-03-01', '2027-03-06'],
+    ['Leirskole uke 9\n1.-5. mars', '2027-03-01', '2027-03-06']]) {
+    const got = fifth(text);
+    assert.deepStrictEqual(got.map((g) => [g.start, g.end]), [[start, end]], text);
+    assert.match(got[0].title, /^(?:Vinterferie|Leirskole|Prosjektuke|Book week)/, text);
+  }
+  assert.ok(fifth('Vinterferie uke 7 (22.-26. februar)')[0].sure < 0.75); // the two do not agree
+  assert.strictEqual(fifth('Vinterferie uke 8\nLeirskole 1.-5. mars').length, 2);
+});
+
+test('what is full or past is not offered', () => {
+  for (const text of ['Kurs i førstehjelp lørdag 6. februar er fullt.', 'Swimming course on Saturday 6 February - FULLY BOOKED',
+    'The trip on 4 February is sold out.', 'Bake sale: January 5, 2027', 'Barna koste seg på teater mandag 4. januar.']) {
+    assert.deepStrictEqual(fifth(text), [], text);
+  }
+  assert.deepStrictEqual(fifth('Yoga 9. februar (utsolgt)\nPilates 16. februar').map((g) => g.title), ['Pilates']);
+  assert.deepStrictEqual(fifth('Skidag 6. januar\nKarneval 12. februar').map((g) => g.title), ['Karneval']);
+  for (const text of ['Fullmåneturen er fredag 12. februar', 'Husk full regntøypakke på tur torsdag 11. februar', 'Concert with full orchestra Friday 12 February']) {
+    assert.strictEqual(fifth(text).length, 1, text);
+  }
 });
