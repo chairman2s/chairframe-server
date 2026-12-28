@@ -98,8 +98,15 @@ def _check_when(when: Any, name: str) -> dict[str, str]:
             at = datetime.fromisoformat(when["dateTime"])
             if "T" not in when["dateTime"] or len(when["dateTime"]) < 19:
                 raise ValueError
-            if at.tzinfo is None and "timeZone" not in when:
-                raise bad(f"Missing time zone definition for {name} time.")
+            if at.tzinfo is None:
+                if "timeZone" not in when:
+                    raise bad(f"Missing time zone definition for {name} time.")
+                # "A time zone offset is required unless a time zone is explicitly specified in timeZone", and an answer
+                # is "formatted according to RFC3339", which has one always: what it keeps is a moment, and a time that
+                # the clocks skip is not one. https://developers.google.com/workspace/calendar/api/v3/reference/events
+                zone = ZoneInfo(when["timeZone"])
+                at = at.replace(tzinfo=zone).astimezone(UTC).astimezone(zone).replace(tzinfo=None)
+                when["dateTime"] = at.isoformat()
     except ValueError:
         raise bad(f"Invalid {name} time.") from None
     return when
@@ -405,7 +412,15 @@ class FakeGoogle:
                 if len(only) >= 8:
                     stop = min(stop, datetime.strptime(only[:8], "%Y%m%d") + timedelta(days=2))
                 stop = min(stop, last) if last else stop
-                found |= set(rrulestr(value, dtstart=first).between(first, stop, inc=True))
+                # "For a recurring event, [start] is the start time of the first instance", on the rule or not:
+                # https://developers.google.com/workspace/calendar/api/v3/reference/events
+                # "The DTSTART property value always counts as the first occurrence" of COUNT: RFC 5545, 3.3.10
+                count = re.search(r"COUNT=(\d+)", value)
+                if next(iter(rrulestr(value, dtstart=first)), None) != first:
+                    found.add(first)
+                    value = value.replace(count[0], f"COUNT={int(count[1]) - 1}") if count else value
+                if not count or "COUNT=0" not in value.split(";"):
+                    found |= set(rrulestr(value, dtstart=first).between(first, stop, inc=True))
         for line in m["recurrence"]:
             head, _, value = line.partition(":")
             if head.startswith("EXDATE"):

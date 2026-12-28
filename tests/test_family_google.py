@@ -1,6 +1,7 @@
 """The Google adapter against tests/family_fakes/google_fake.py. Nothing here has met the real service."""
 
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -8,7 +9,7 @@ import random
 import re
 import shutil
 import subprocess
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
@@ -284,6 +285,255 @@ def test_a_moved_series_in_google(one):
     assert news[0].updated > 0
 
 
+def by_day(s):
+    return {d: o.get("title") or ("gone" if o.get("cancelled") else "") for d, o in s.overrides.items()}
+
+
+@pytest.mark.parametrize("lost", ["", "timeout_before", "timeout_after"])
+@pytest.mark.parametrize("known", [True, False])
+def test_a_series_moved_in_google_keeps_its_changed_dates(known, lost):
+    """Where Google leaves them at their old time, each beside the occurrence it stood for."""
+    one = FakeGoogle(rewrites="kept")
+    cal = link(one)
+    made = cal.create("e1", weekly())
+    token = cal.changes(None).token
+    one.person.edit_date(made.remote_id, "2027-01-12", summary="Cup", start="2027-01-12T10:00", end="2027-01-12T11:00")
+    if known:
+        token = cal.changes(token).token
+    one.clock = lambda: 2_000_000_000.0
+    one.person.drag(made.remote_id, 60)
+    one.clock = lambda: 2_000_001_000.0
+    meant = weekly(
+        start="2027-01-05T18:00",
+        end="2027-01-05T19:30",
+        overrides={"2027-01-12": {"title": "Cup", "start": "2027-01-12T10:00", "end": "2027-01-12T11:00"}},
+    )
+    for n in range(6) if lost else ():  # the writes that put it right, cut off anywhere
+        writes = iter(range(100))
+        one.fault = lambda method, _, n=n, writes=writes: lost if method == "PATCH" and next(writes) == n else None
+        with contextlib.suppress(ServiceDown):
+            link(one).get(made.remote_id)
+        one.fault = None
+    (now,) = cal.changes(token).items
+    assert same(now.series, meant) and see(one) == shown(meant)
+    assert now.updated == pytest.approx(2_000_000_000 + one.skew, abs=5), "when the person did it, not we"
+    assert now.etag == cal.get(made.remote_id).etag
+    requests = len([m for m, _ in one.requests if m != "GET"])
+    assert same(link(one).changes(None).items[0].series, meant)
+    assert len([m for m, _ in one.requests if m != "GET"]) == requests, "put right once"
+    assert same(cal.update(now, weekly(title="Handball")).series, weekly(title="Handball"))
+
+
+def test_changed_dates_when_a_series_moves_to_other_dates():
+    """As in the hub: they stay with their date, and one whose date the series no longer has is not shown."""
+    one = FakeGoogle(rewrites="kept")
+    cal = link(one)
+    made = cal.create("e1", event(rrule="FREQ=DAILY;COUNT=20"))
+    one.person.edit_date(made.remote_id, "2027-01-06", summary="Early")
+    one.person.edit_date(made.remote_id, "2027-01-15", summary="Late")
+    one.person.edit(made.remote_id, start="2027-01-12", end="2027-01-13")
+    now = cal.get(made.remote_id)
+    assert by_day(now.series) == {"2027-01-15": "Late"} and see(one) == shown(now.series)
+
+
+def test_a_date_changed_again_after_the_series_moved():
+    one = FakeGoogle(rewrites="kept")
+    cal = link(one)
+    made = cal.create("e1", weekly())
+    one.person.edit_date(made.remote_id, "2027-01-12", summary="Before")
+    one.person.drag(made.remote_id, 60)
+    new = next(x for x in one._instances(one.person.cal, one.person.cal.events[made.remote_id])
+               if x["originalStartTime"]["dateTime"].startswith("2027-01-12T17"))  # fmt: skip
+    one.patch(one.person.cal, new, {"summary": "After"})
+    now = cal.get(made.remote_id)
+    assert by_day(now.series) == {"2027-01-12": "After"} and see(one) == shown(now.series)
+
+
+def test_a_moved_series_that_may_not_be_put_right():
+    one = FakeGoogle(rewrites="kept")
+    cal = link(one)
+    made = cal.create("e1", weekly())
+    one.person.edit_date(made.remote_id, "2027-01-12", summary="Cup")
+    one.person.drag(made.remote_id, 60)
+    one.person.cal.role = "reader"
+    before = len(one.requests)
+    now = link(one).get(made.remote_id)
+    assert by_day(now.series) == {"2027-01-12": "Cup"}
+    assert all(m == "GET" for m, _ in one.requests[before:])
+
+
+@pytest.mark.parametrize("how", ["get", "changes", "create", "update", "delete"])
+def test_deleted_between_two_requests(one, how, monkeypatch):
+    cal = link(one)
+    s = weekly(overrides={"2027-01-12": {"title": "Cup"}})
+    made = cal.create("e1", s)
+    token = cal.changes(None).token
+    one.person.edit(made.remote_id, location="Hall")
+    if how in ("update", "delete"):
+        made = cal.get(made.remote_id)
+    real, done = cal._list, []
+
+    def listed(params, path=""):
+        if "iCalUID" in params and not done:
+            done.append(1)
+            one.person.delete(made.remote_id)
+        return real(params, path)
+
+    monkeypatch.setattr(cal, "_list", listed)
+    if how == "get":
+        assert cal.get(made.remote_id) is None
+    elif how == "changes":
+        assert [r.deleted for r in cal.changes(token).items] == [True]
+    elif how == "create":  # deleted since: made again, as when it had been deleted before
+        again = cal.create("e1", s)
+        assert not again.deleted and same(again.series, s) and again.remote_id != made.remote_id
+    elif how == "update":
+        with pytest.raises(Changed) as e:
+            cal.update(made, weekly(title="Handball"))
+        assert e.value.gone
+    else:
+        cal.delete(made)
+    assert done
+
+
+def test_restored_while_it_is_made_again(one):
+    cal = link(one)
+    made = cal.create("e1", event())
+    was = dict(one.person.cal.events[made.remote_id])
+    one.person.delete(made.remote_id)
+    posts = iter(range(9))
+
+    def fault(method, _):
+        if method == "POST" and next(posts) == 1:
+            one._store(one.person.cal, was)
+
+    one.fault = fault
+    assert cal.create("e1", event()).remote_id == made.remote_id
+    assert len(see(one)) == 1
+
+
+@pytest.mark.parametrize("after", range(6))
+def test_deleted_while_it_is_put_right(after):
+    one = FakeGoogle(rewrites="kept")
+    cal = link(one)
+    made = cal.create("e1", weekly())
+    one.person.edit_date(made.remote_id, "2027-01-12", summary="Cup")
+    one.person.drag(made.remote_id, 60)
+    left = [after]
+
+    def fault(method, path):
+        left[0] -= 1
+        if left[0] == 0:
+            one.person.delete(made.remote_id)
+
+    one.fault = fault
+    now = cal.get(made.remote_id)
+    assert now is None or (after == 0 and not now.deleted)
+
+
+def test_a_calendar_taken_away_is_not_a_deleted_event(one):
+    cal = link(one)
+    made = cal.create("e1", weekly())
+    del one.calendars["primary"]
+    with pytest.raises(Denied):
+        cal.create("e2", event())
+    with pytest.raises(Denied):
+        cal._regroup(made.raw["event"], {})
+
+
+GAP, TWICE = "2027-03-28", "2027-10-31"  # in Oslo 02:00-03:00 does not exist, and exists two times
+
+
+@pytest.mark.parametrize(
+    ("s", "start", "end"),
+    [
+        (event(start=f"{GAP}T02:15", end=f"{GAP}T03:30"), "01:15", "02:30"),
+        (event(start=f"{GAP}T01:15", end=f"{GAP}T02:30"), "00:15", "01:30"),
+        (event(start=f"{TWICE}T02:15", end=f"{TWICE}T02:45"), "00:15", "00:45"),
+        (event(start=f"{TWICE}T01:15", end=f"{TWICE}T03:15"), "23:15", "02:15"),
+        (weekly(start=f"{GAP}T02:15", end=f"{GAP}T03:30"), "01:15", "02:30"),
+        (weekly(start="2027-03-27T23:00", end=f"{GAP}T02:00"), "22:00", "01:00"),
+    ],
+)
+def test_the_night_the_clocks_change(fake, s, start, end):
+    """What is sent names its offset, so Google has nothing to guess; what Google holds is what we say it holds."""
+    cal = link(fake)
+    made = cal.create("e1", s)
+    raw = made.raw["event"]
+    assert [datetime.fromisoformat(raw[x]["dateTime"]).astimezone(UTC).strftime("%H:%M") for x in ("start", "end")] == [
+        start,
+        end,
+    ]
+    assert see(fake)[0][:2] == (made.series.start, made.series.end)
+    assert see(fake) == shown(made.series)
+    assert same(cal.changes(None).items[0].series, made.series)
+    writes = len([m for m, _ in fake.requests if m != "GET"])
+    assert cal.update(made, made.series).etag == made.etag
+    assert len([m for m, _ in fake.requests if m != "GET"]) == writes
+
+
+@pytest.mark.parametrize("day", [GAP, TWICE])
+def test_a_date_on_the_night_the_clocks_change(fake, day):
+    cal = link(fake)
+    s = event(start="2027-03-07T02:15", end="2027-03-07T02:45", rrule="FREQ=WEEKLY;COUNT=40")
+    made = cal.create("e1", s)
+    s.overrides = {day: {"title": "Night"}}
+    made = cal.update(made, s)
+    assert same(made.series, s) and same(cal.get(made.remote_id).series, s)
+    s.overrides = {day: {"cancelled": True}}
+    made = cal.update(made, s)
+    assert same(made.series, s) and len(see(fake)) == 39
+
+
+def test_a_first_date_that_is_not_on_the_rule(fake):
+    cal = link(fake)
+    s = event(start="2028-01-01T07:30", end="2028-01-01T08:00", rrule="FREQ=MONTHLY;INTERVAL=2;BYDAY=-1FR;COUNT=2")
+    made = cal.create("e1", s)
+    s.overrides = {"2028-01-01": {"title": "First"}}
+    assert same(cal.update(made, s).series, s) and same(cal.get(made.remote_id).series, s)
+    assert [x[0][:10] for x in fake.shown("2028-01-01", "2029-01-01")] == ["2028-01-01", "2028-01-28"]
+
+
+def test_a_series_that_was_moved_past_its_end(fake):
+    cal = link(fake)
+    made = cal.create("e1", event(rrule="FREQ=MONTHLY;UNTIL=20270601"))
+    s = event(start="2028-02-29T18:30", end="2028-02-29T20:00", rrule="FREQ=MONTHLY;UNTIL=20270601")
+    s.overrides = {"2028-02-29": {"title": "Last"}}
+    made = cal.update(made, s)
+    assert by_day(made.series) == {"2028-02-29": "Last"}
+    assert [x[:3] for x in see(fake)] == [("2028-02-29T18:30", "2028-02-29T20:00", "Last")]
+
+
+@pytest.mark.parametrize("second", [["start", "end"], ["end"]])
+def test_the_second_time_in_the_repeated_hour(one, second):
+    i = one.person.add("Night train", f"{TWICE}T00:30", f"{TWICE}T04:00")
+    start = "02:30:00+01:00" if "start" in second else "02:30:00+02:00"
+    one.patch(one.person.cal, one.person.cal.events[i],
+              {"start": {"dateTime": f"{TWICE}T{start}"}, "end": {"dateTime": f"{TWICE}T02:45:00+01:00"}})  # fmt: skip
+    cal = link(one)
+    now = cal.get(i)
+    s = now.series
+    assert (s.start, s.end, s.second, s.tz) == (f"{TWICE}T02:30", f"{TWICE}T02:45", second, "Europe/Oslo")
+    made = cal.create("e2", s)
+    assert same(made.series, s) and made.updated == 0
+    s.second = []
+    again = cal.update(made, s)
+    assert same(again.series, s) and again.raw["event"]["end"]["dateTime"] == f"{TWICE}T02:45:00+02:00"
+
+
+@pytest.mark.parametrize("second", [["start", "end"], ["end"], []])
+def test_a_date_in_the_repeated_hour(fake, second):
+    cal = link(fake)
+    s = weekly(start="2027-10-24T17:00", end="2027-10-24T18:00")
+    made = cal.create("e1", s)
+    s.overrides = {TWICE: {"start": f"{TWICE}T02:15", "end": f"{TWICE}T02:45", "second": second}}
+    made = cal.update(made, s)
+    s = canon(s, "Europe/Oslo")
+    assert made.series == s and cal.get(made.remote_id).series == s
+    s.title = "Handball"
+    assert cal.update(made, s).series == s
+
+
 def test_exdate_and_rdate(one):
     cal = link(one)
     lines = ["RRULE:FREQ=WEEKLY;COUNT=8", "EXDATE;TZID=Europe/Oslo:20270112T170000,20270126T170000"]
@@ -446,6 +696,25 @@ def test_a_person_in_the_middle(edit):
         assert same(r.series, want) and see(fake) == shown(want)
 
 
+def test_a_person_puts_a_date_back_in_a_half_written_event():
+    """To just what the series has: that is an edit like any other, and is not written over."""
+    fake = FakeGoogle(rewrites="kept")
+    cal = link(fake)
+    moved = {"start": "2027-01-19T10:00", "end": "2027-01-19T11:00"}
+    made = cal.create("e1", weekly(overrides={"2027-01-19": moved}))
+    writes = iter(range(9))
+    fake.fault = lambda method, _: "timeout_before" if method == "PATCH" and next(writes) > 0 else None
+    with pytest.raises(ServiceDown):
+        cal.update(made, weekly(location="Hall", overrides={"2027-01-12": {"title": "Cup"}, "2027-01-19": moved}))
+    fake.fault = None
+    fake.person.edit_date(
+        made.remote_id, "2027-01-19", start="2027-01-19T17:00", end="2027-01-19T18:30", location="Hall"
+    )
+    now = cal.get(made.remote_id)
+    assert by_day(now.series) == {"2027-01-12": "Cup"} and now.updated > 0
+    assert see(fake) == shown(now.series)
+
+
 def test_a_person_changes_a_half_written_event(one):
     cal = link(one)
     made = cal.create("e1", BEFORE)
@@ -476,6 +745,36 @@ def test_lists_that_lag_behind(fake):
         fake.fault, fake.lists_lag = None, 0
         assert same(cal.get(made.remote_id).series, want) and see(fake) == shown(want)
         made = cal.get(made.remote_id)
+
+
+def test_an_old_list_after_a_restore(fake):
+    """The list still says that it is deleted, or shows a date as it was, when the news is already here."""
+    cal = link(fake)
+    s = weekly()
+    made = cal.create("e1", s)
+    was = dict(fake.person.cal.events[made.remote_id])
+    fake.person.delete(made.remote_id)
+    token = cal.changes(None).token
+    fake._store(fake.person.cal, was)
+    fake.lists_lag = 1
+    assert same(cal.get(made.remote_id).series, s)
+    token = cal.changes(token).token
+    for do, o in (
+        (lambda: fake.person.edit_date(made.remote_id, "2027-01-12", summary="Cup"), {"title": "Cup"}),
+        (lambda: fake.person.delete_date(made.remote_id, "2027-01-12"), {"cancelled": True}),
+    ):
+        do()
+        real = fake._list
+
+        def listed(cal_, params, types, real=real, once=[1]):  # noqa: B006
+            fake.lists_lag = once.pop() if "iCalUID" in params and once else 0
+            return real(cal_, params, types)
+
+        fake._list = listed
+        news = cal.changes(token)
+        fake._list = real
+        token = news.token
+        assert same(news.items[0].series, weekly(overrides={"2027-01-12": o}))
 
 
 def test_the_new_rule_is_not_taken(one, monkeypatch):

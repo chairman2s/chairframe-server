@@ -4,69 +4,60 @@
 **It has not met the real Google Calendar**: there was no account and no client id. Everything below is from Google's pages as they
 were on 28 December 2026, except where it says *reported*.
 
-## Logging in
+## For one home
 
-A home server has an address like `http://192.168.1.20:8000`. What Google allows:
+Each home makes its own registration with Google. It is free, needs no billing account, no domain and no review, and nobody else is involved.
 
-| Way | Verdict |
-|---|---|
-| Code on another screen ([device flow][device]) | Not for calendars: only sign-in, Drive files and YouTube scopes are on its list |
-| "Web application" client straight back to the home server | No: redirect addresses must be https and [no raw IP address][web] |
-| "Desktop app" client, back to `http://127.0.0.1` ([loopback][native]) | Allowed, but a phone has nothing listening there: the person must copy the address from an error page |
-| **"Web application" client, back to a static page of ours that passes the answer on** | Chosen |
+1. Open the [Google Cloud console](https://console.cloud.google.com) with the Google account that has the family's calendar, and make a project.
+2. **APIs & Services → Library**: enable **Google Calendar API**.
+3. **Google Auth Platform**: choose who the project is for. This decides whether you have to log in again and again:
 
-The parent taps **Google**, picks the account, ticks both boxes, taps **Continue**, and is back in the calendar. The page in between,
-[`docs/relay/index.html`](relay/index.html), is one static file. It stores and sends nothing, and forwards only to addresses that exist
-inside a home (10/8, 172.16/12, 192.168/16, 127/8, a bare name, `.local`, `.lan`, `.home`, `.internal`, `.home.arpa`) and only to `/family/oauth/google`.
-The phone must be on the home Wi-Fi at that moment. The page is needed only while somebody links an account.
+| | Who can log in | How long a login lasts | What you see | |
+|---|---|---|---|---|
+| **[Personal][aud]** | only the Google account that made the project | no 7-day end | no warning | **The shortest way.** Chosen once: such a project can never be shared or changed to another kind, nor another kind to this |
+| **External, "In production"**, not verified | anybody, [100 people at most][aud], counted over the project's whole life | no 7-day end | "Google hasn't verified this app": tap **Advanced**, then go on | For parents who each link an account of their own. Google [asks for no review][noverify] below 100 people |
+| **External, "Testing"** | up to 100 people you have listed | **[7 days from the login][aud]**, then the calendar asks to log in again, every week | a warning too | Only for a first try. It is where an External project starts: tap **Audience → Publish app** to leave it |
 
-Without `GOOGLE_RELAY_URL` the server uses the loopback way with copying (`GoogleLogin.paste`): good enough for trying it out, not for parents.
+   One account is enough for most homes: share the other parent's calendar with it in Google Calendar ("Make changes to events"), and it can be chosen here too.
 
-### What is a secret and what is not
+4. **External only → Data Access**: add the scopes `calendar.events` and `calendar.calendarlist.readonly`.
+5. **Clients → Create client → Desktop app**. Google shows a client id and a client secret, the secret only once.
+6. Start the server with these two, and **without** `GOOGLE_RELAY_URL`:
 
-- **The client secret is not one.** It is in every copy of the app we sell, and anybody can take it out. Google [says so itself][oauth] of installed
-  apps, but not of the "Web application" type we need: its [policy][policy] tells us to guard it like a password and never to put
-  it in a public repository. Keeping it on a server of ours would mean every home depends on that server every hour, for good.
-  So: keep it out of git, put it in at build time, and know that Google may object.
-- With it somebody could pretend to be ChairFrame, but Google still sends the code only to our page, and the page only into the person's own home network.
-- What protects a login is the PKCE verifier, which never leaves the home server; a code seen on the way (the last hop is plain http) is worth
-  nothing without it. `state` works once, for 15 minutes. Google's [metadata][meta] lists PKCE `S256`; its page on web clients does not mention it.
-- The refresh token **is** a secret. It is only on the home server.
+   ```
+   GOOGLE_CLIENT_ID=….apps.googleusercontent.com
+   GOOGLE_CLIENT_SECRET=GOCSPX-…
+   ```
 
-### Scopes
+7. In the family calendar tap **Google**, choose the account, tick both boxes, tap **Continue**. The browser then shows a page that cannot be opened, with an address that starts
+   with `http://127.0.0.1:8976/`. That is as it should be: copy the whole address and paste it into the family calendar.
 
-`calendar.events` (read and change events) and `calendar.calendarlist.readonly` (to choose which calendars). Google calls [reading calendar events sensitive][sens],
-which means a review, but not restricted, which would mean a paid security assessment. Whether the second is sensitive is shown in the console when it is added.
+Any login also ends when [it is not used for six months, or when you take it back][oauth] in your Google account.
 
-## What the owner must do
+*Reported*, not in Google's pages: for some External projects **Publish app** [cannot be tapped][ghio] until a domain has been proved. Personal has no such step. Nobody has walked
+through these steps for ChairFrame with a real account yet; the names of the buttons are from Google's pages.
 
-It costs nothing except a domain name, about $10 a year. Google reviews for free.
+### Without copying an address
 
-1. **A domain.** Google wants the home page, the privacy policy and the redirect page on [a domain you have proved is yours][ver]. An address on `github.io` is
-   not enough: people [report][ghio] that Google's form turns it down. GitHub Pages with your own domain is fine and free.
-2. Put there: a home page that says what ChairFrame does, a privacy policy (what is read, that it stays on the server at home, that nobody else
-   gets it, how to delete it), and `docs/relay/index.html`, for example as `https://YOUR-DOMAIN/connect/`.
-3. Prove the domain is yours in [Search Console](https://search.google.com/search-console), with the Google account you use below.
-4. In the [Google Cloud console](https://console.cloud.google.com): make a project. No billing account is needed.
-5. **APIs & Services → Library**: enable **Google Calendar API**.
-6. **Google Auth Platform → Branding**: name, logo, support address, home page, privacy policy, and the domain under **Authorized domains**.
-7. **Audience**: **External**, then **Publish app**. Do not leave it in *Testing*: there every link [stops after 7 days][aud].
-8. **Data Access**: add the two scopes above.
-9. **Clients → Create client → Web application**. Authorized redirect URI: the address of the relay page, exactly as in step 2, slash included.
-10. Set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` and `GOOGLE_RELAY_URL` (that same address) for the server.
-11. **It works now for the first 100 people**, after a warning, "Google hasn't verified this app". [The 100 are for the whole life of the project][aud] and are not
-    given back, so do step 12 before selling.
-12. **Verification Center**: ask for the review. It wants a reason for each scope and an unlisted YouTube video, in English, that shows the login with the address bar and
-    what the app does with the calendar. Google says [up to 10 days][sens]; another of its pages warns of longer.
+The last step can go by itself, from a phone too. It takes a web address of your own with https, about $10 a year:
 
-## Limits when it is sold
+1. Put [`docs/relay/index.html`](relay/index.html) there, for example as `https://YOUR-DOMAIN/connect/`.
+2. In step 5 make a **Web application** client instead, with exactly that address, slash included, as its **Authorized redirect URI**.
+3. Set `GOOGLE_RELAY_URL` to the same address.
 
-- **Requests.** [10,000 a minute for all homes together, 600 for each person][quota]; a PATCH counts three times. Reading each calendar once a minute, that is
-  used up by 5,000 homes with two calendars each. Keep homes × calendars ÷ minutes between reads below 6,000: for 8,000 homes with two calendars, read
-  every 3 minutes or slower, at random moments; 10 minutes leaves room for the years after.
-- **Cost.** At those limits it is free ("Standard Tier"). More needs the "Scaled Tier", which from 1 April 2027 costs money above 1,000,000 good answers a day.
-  8,000 homes × 2 calendars every 3 minutes are 7.7 million.
-- A refresh token stops after [six months unused, or when the person takes it back][oauth]; the page then asks for a new login. One Google account can have 100 homes.
+The page is one static file. It stores and sends nothing, and forwards only to addresses that exist inside a home (10/8, 172.16/12, 192.168/16, 127/8, a bare name,
+`.local`, `.lan`, `.home`, `.internal`, `.home.arpa`) and only to `/family/oauth/google`. The phone must be on the home Wi-Fi at that moment.
+
+### Why it is like this
+
+A home server has an address like `http://192.168.1.20:8000`, and Google does not send anybody straight back to one: redirect addresses of a web client must be https and
+[no raw IP address][web]. A desktop client may use [`http://127.0.0.1`][native], where nothing answers on a phone, hence the copying. A code typed on another
+screen ([device flow][device]) is not offered for calendars.
+
+- **The refresh token is a secret.** It is only on the home server. So is your client secret as far as you are concerned: Google [wants it guarded][policy], and it is in no copy of ChairFrame.
+- What protects a login is the PKCE verifier, which never leaves the home server: a code seen on the way is worth nothing without it. `state` works once, for 15 minutes.
+- **Scopes.** `calendar.events` reads and changes events, `calendar.calendarlist.readonly` lists the calendars to choose from. Nothing else is asked for.
+- **Requests.** Google allows [600 a minute for each person][quota], free of charge; a home reading once a minute is far below that.
 
 ## How events are kept
 
@@ -77,7 +68,11 @@ It costs nothing except a domain name, about $10 a year. Google reviews for free
   before the series moved, not a cancelled date.
 - **What happens to exceptions when the series changes** Google does not say. *Reported* from trying it ([1][r1], [2][r2]): a changed field is written over the exceptions' own;
   a new time undoes all of them, and deleted dates come back. The adapter puts back what the hub has, whatever Google did; the tests run with this and two other behaviours.
-  When a *person* moves a whole series in Google, the changes of its single dates are gone there, and so in the family calendar.
+- **When a person moves a whole series in Google**, its changed dates can stay behind at their old time, beside the occurrences they stood for. The next read puts them right in Google: the change goes to the
+  same date of the moved series, and the one left behind to Google's bin. One whose date the series no longer has goes there too, and can be restored from it for some time; the hub does not show those either.
+  Where Google has undone the changes itself, they are gone there, and so in the family calendar.
+- **The nights the clocks change.** Every time is sent with its offset, and which one of a time that comes twice is read from the offset (`second` in [family.md](family.md)).
+  Google keeps a moment, so a series whose *first* date begins or ends at a time the clocks skip is an hour later on all its dates.
 - **Half-written events** are finished by the next read; see the top of `google.py`.
 - **Ids.** We choose the event id from the key ([a-v and 0-9, never used twice][events]); a used one answers 409.
 - **Only what changed is sent** (PATCH, `If-Match`, `sendUpdates=none`), so guests, reminders, video links, colours, visibility, and formatted text in unchanged notes stay as they are.
@@ -98,23 +93,29 @@ A write to one of these raises `Refused` with a sentence for people, and never r
 
 In the order of what would hurt most. Each needs one try with a real account.
 
-1. That Google accepts a "Web application" secret that is shipped to homes, in its review and after.
+1. The steps for one home above, in Personal mode above all.
 2. What changing a series does to exceptions, above all whether their ids and `originalStartTime` are as reported.
 3. That `iCalUID=` with `showDeleted=true` gives the master and all exceptions, and that a cancelled date can be brought back with `status: confirmed`.
 4. That etags of a series and its exceptions are the same in `list`, `get` and the answer to a write, and that changing one date leaves the master's etag alone. If not, writes are retried more often; nothing is lost.
 5. After a person has split a series with "this and following", Google is [reported][r3] to answer 200 and ignore a longer rule. The adapter sees it and says so.
-6. How long lists lag behind writes. A list older than the master is asked for again; one that is late only for a single date cannot be told.
+6. How long lists lag behind writes. A list older than the master is asked for again; one that is late for a single date is noticed when the news names that date, and the date is then asked for by itself.
 7. `originalStart` for all-day events: its form is not documented. There is a second way when it finds nothing.
 8. Whether every phone browser goes from the https page to a http address at home without a question.
+
+## If it were given to many homes with one registration
+
+Not planned; for the day somebody wants it. One registration for all would need a domain [proved to be yours][ver], a home page, a privacy policy, and Google's
+[review of sensitive scopes][sens] (free; a video of the login; "up to 10 days") before the 101st person. The secret would be in every copy, which Google's
+[policy][policy] is against for a web client. All homes would share [10,000 requests a minute][quota]: at two calendars each, 8,000 homes could read every 3 minutes at most.
 
 [device]: https://developers.google.com/identity/protocols/oauth2/limited-input-device#allowedscopes
 [web]: https://developers.google.com/identity/protocols/oauth2/web-server#uri-validation
 [native]: https://developers.google.com/identity/protocols/oauth2/native-app
 [oauth]: https://developers.google.com/identity/protocols/oauth2
 [policy]: https://developers.google.com/identity/protocols/oauth2/policies
-[meta]: https://accounts.google.com/.well-known/openid-configuration
 [sens]: https://developers.google.com/identity/protocols/oauth2/production-readiness/sensitive-scope-verification
 [ver]: https://support.google.com/cloud/answer/13464321
+[noverify]: https://support.google.com/cloud/answer/13464323
 [aud]: https://support.google.com/cloud/answer/15549945
 [ghio]: https://discuss.google.dev/t/google-oauth-domain-not-found-for-verified-github-pages-domain/404025
 [quota]: https://developers.google.com/workspace/calendar/api/guides/quota

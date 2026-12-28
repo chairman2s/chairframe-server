@@ -13,6 +13,13 @@ first finishes the write, and the last request takes the journal away. A date th
 leaves it, nor as it was meant, has been changed by a person since: it is left alone and `update` raises `Changed`.
 If finishing fails the read fails with `ServiceDown`; a half-written state is never returned.
 
+**A series that a person moves in Google can leave its changed dates behind**, at their old time and beside the
+occurrences they stood for. A read puts them right, by the same journal: the change goes to the occurrence of its date
+now, and the one left behind goes to Google's bin. So does one whose date the series no longer has; the hub does not
+show those either. Google does not say what happens to them, so this is done wherever they are found.
+
+**Every time that is sent names its offset**, or the hour that is there twice, or never, would be Google's to guess.
+
 **Our own writes are not newer than the hub.** Each event we write carries a fingerprint of what we wrote (`cfw`, and
 `cfd` for all single dates together). While it still fits, nobody has touched the event since, and it does not count
 in `Remote.updated` (0.0: only ours). So a write whose answer was lost cannot beat a later edit in the hub.
@@ -25,6 +32,7 @@ copies the private properties when a person duplicates or splits an event.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import html
 import json
@@ -35,7 +43,7 @@ import secrets
 import threading
 import time
 import zlib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from ipaddress import IPv4Address, IPv4Network, ip_address
@@ -45,6 +53,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from . import recur
 from . import series as canonical
 from .model import Changed, Changes, Denied, Remote, Series, ServiceDown
 
@@ -59,10 +68,11 @@ LIST_SCOPE = "https://www.googleapis.com/auth/calendar.calendarlist.readonly"
 
 # Working locations, focus time and out-of-office are a job's, not a family's: they are not read at all.
 EVENT_TYPES = ("default", "birthday", "fromGmail")
-_KEY, _GENERATION, _WROTE, _DATES, _JOURNAL = "cfkey", "cfgen", "cfw", "cfd", "cfj"
+_KEY, _GENERATION, _WROTE, _DATES, _SINCE, _JOURNAL = "cfkey", "cfgen", "cfw", "cfd", "cfu", "cfj"
 _CHUNK = 1000  # a property's value may have 1024 characters, longer ones are cut without a word
 _MAX_JOURNAL = 24_000  # all properties of an event: 32 kB
 _MAX_NOTES = 8192
+_ENDS = ("start", "end")
 _TEXTS = {"title": "summary", "location": "location", "notes": "description"}
 _BUSY = ("rateLimitExceeded", "userRateLimitExceeded", "quotaExceeded", "dailyLimitExceeded")
 
@@ -170,11 +180,30 @@ def _local(when: Raw, tz: str) -> str:
     return at.astimezone(ZoneInfo(tz)).strftime("%Y-%m-%dT%H:%M")
 
 
-def _when(at: str, tz: str) -> Raw:
+def _moments(start: str, end: str, tz: str, second: Collection[str] = ()) -> tuple[datetime, datetime]:
+    """In UTC; which one of a time that comes twice, and where one goes that the clocks skip: docs/family.md."""
+    return recur.moments(datetime.fromisoformat(start), datetime.fromisoformat(end), tz, second)
+
+
+def _when(start: str, end: str, tz: str, second: Collection[str] = ()) -> dict[str, Raw]:
     """For a PATCH: null takes the other form away."""
-    if len(at) == 10:
-        return {"date": at, "dateTime": None, "timeZone": None}
-    return {"date": None, "dateTime": at + ":00", "timeZone": tz}
+    if len(start) == 10:
+        return {n: {"date": at, "dateTime": None, "timeZone": None} for n, at in zip(_ENDS, (start, end), strict=True)}
+    at = [t.astimezone(ZoneInfo(tz)).isoformat() for t in _moments(start, end, tz, second)]
+    return {n: {"date": None, "dateTime": t, "timeZone": tz} for n, t in zip(_ENDS, at, strict=True)}
+
+
+def _clock(raw: Raw, tz: str) -> tuple[str, str, list[str]]:
+    """Start, end and `second` of an event in a zone."""
+    return _local(raw["start"], tz), _local(raw["end"], tz), [n for n in _ENDS if _second(raw[n], tz)]
+
+
+def _second(when: Raw, tz: str) -> bool:
+    """Whether it is in the hour that is there twice, the second time."""
+    if when.get("date"):
+        return False
+    at = datetime.fromisoformat(when["dateTime"])
+    return at.tzinfo is not None and _instant(_local(when, tz), tz) != at.astimezone(UTC).replace(second=0)
 
 
 def _without_nulls(when: Raw) -> Raw:
@@ -202,18 +231,21 @@ class _Group:
     dates: dict[str, tuple[Raw, dict[str, Any]]] = field(default_factory=dict)  # what each exception is now
     skipped: set[str] = field(default_factory=set)  # by EXDATE
     strays: list[Raw] = field(default_factory=list)  # alive, but at a time the series no longer has
+    astray: dict[str, dict[str, Any]] = field(default_factory=dict)  # of these: what they say of a date it still has
 
     def __post_init__(self) -> None:
         self.read()
 
     def read(self) -> None:
-        m, self.dates, self.skipped, self.strays = self.master, {}, set(), []
+        m, self.dates, self.skipped, self.strays, self.astray = self.master, {}, set(), [], {}
         tz = _zone(m["start"].get("timeZone")) or self.home
         lines = [x.strip() for x in m.get("recurrence") or []]
         rule = next((x for x in lines if x.upper().startswith("RRULE:")), "")
         s = Series(
             start=_local(m["start"], tz), end=_local(m["end"], tz), all_day="date" in m["start"], tz=tz, rrule=rule
         )
+        if not lines:
+            s.second = _clock(m, tz)[2]
         for f, v in _texts(m).items():
             setattr(s, f, v)
         self.series = s = canonical.canon(s, self.home) or s
@@ -226,9 +258,21 @@ class _Group:
             original, dead = raw.get("originalStartTime") or {}, raw.get("status") == "cancelled"
             day = self._day(original)
             if day and canonical.has_date(s, day):
-                self.dates[day] = (raw, CANCELLED if dead else self._content(raw))
+                self.dates[day] = (raw, CANCELLED if dead else self._content(raw, day))
             elif not dead:
                 self.strays.append(raw)
+        for raw in sorted(self.strays, key=_stamp):  # the last one said it last
+            day = self._old_day(raw.get("originalStartTime") or {})
+            if day and day not in self.dates and day not in self.skipped and canonical.has_date(s, day):
+                self.astray[day] = self._content(raw, day)
+
+    def _old_day(self, original: Raw) -> str | None:
+        """The date an exception stood for before the series was moved."""
+        if original.get("date"):
+            return original["date"]
+        if not original.get("dateTime"):
+            return None
+        return _local(original, _zone(original.get("timeZone")) or self.series.tz or self.home)[:10]
 
     def _day(self, original: Raw) -> str | None:
         """The date in the pattern an exception stands for. None when the series has since moved to another time: Google
@@ -241,8 +285,11 @@ class _Group:
         if at.tzinfo is None:
             at = at.replace(tzinfo=ZoneInfo(_zone(original.get("timeZone")) or self.home))
         local = at.astimezone(ZoneInfo(self.series.tz))
-        for day in {local.date(), local.date() - timedelta(days=1)}:  # the day before: a time the clock change skips
-            if _instant(day.isoformat() + self.series.start[10:], self.series.tz) == at:
+        zone = ZoneInfo(self.series.tz)
+        for day in (local.date(), local.date() - timedelta(days=1)):  # the day before: a time the clock change skips
+            there = datetime.fromisoformat(day.isoformat() + self.series.start[10:])
+            # Which one of a time that is there twice, and where one that is skipped goes, is Google's affair
+            if at in [there.replace(tzinfo=zone, fold=f).astimezone(UTC) for f in (0, 1)]:
                 return day.isoformat()
         return None
 
@@ -262,9 +309,14 @@ class _Group:
                 out.append({"dateTime": f"{day}T{m[4]}:{m[5]}:{m[6]}", "timeZone": tz})
         return [d for d in map(self._day, out) if d]
 
-    def _content(self, raw: Raw) -> dict[str, Any]:
+    def _content(self, raw: Raw, day: str = "") -> dict[str, Any]:
         tz = self.series.tz or self.home
-        return _texts(raw) | {"start": _local(raw["start"], tz), "end": _local(raw["end"], tz)}
+        start, end, second = _clock(raw, tz)
+        if day:  # as the series has it, though the clocks skip that time on this date
+            pattern = self.pattern(day)
+            if (start, end, second) == canonical.on_the_clock(pattern["start"], pattern["end"], tz):
+                start, end, second = pattern["start"], pattern["end"], []
+        return _texts(raw) | {"start": start, "end": end} | ({"second": second} if second else {})
 
     def pattern(self, day: str) -> dict[str, Any]:
         s = self.series
@@ -285,12 +337,20 @@ class _Group:
         s.overrides |= {d: dict(content) for d, (_, content) in self.dates.items()}
         return canonical.canon(s, self.home) or s
 
+    def right(self) -> Series:
+        """With the changes that were left behind back on their dates."""
+        s = self.whole()
+        s.overrides |= {d: dict(content) for d, content in self.astray.items()}
+        return canonical.canon(s, self.home) or s
+
     def print(self, content: dict[str, Any]) -> str:
         """A fingerprint that stays the same when the series gets another time zone."""
         if content == CANCELLED or len(content["start"]) == 10:
             return _print(content)
         tz = self.series.tz or self.home
-        return _print(content | {x: _instant(content[x], tz).isoformat() for x in ("start", "end")})
+        at = _moments(content["start"], content["end"], tz, content.get("second") or ())
+        plain = {k: v for k, v in content.items() if k != "second"}
+        return _print(plain | {n: t.isoformat() for n, t in zip(_ENDS, at, strict=True)})
 
     def journal(self) -> dict[str, Any] | None:
         p = _private(self.master)
@@ -301,7 +361,7 @@ class _Group:
             return json.loads(zlib.decompress(base64.b64decode(packed)))
         except (KeyError, ValueError, zlib.error):
             log.warning("google: the journal of %s cannot be read", self.master.get("id"))
-            return {"dates": {}, "known": [], "lost": True}
+            return {"dates": {}, "known": [], "at": None, "lost": True}
 
     def parts(self) -> list[Raw]:
         """The exceptions; none for an event that does not repeat, whatever is left of a time when it did."""
@@ -315,9 +375,15 @@ class _Group:
         """A fingerprint of what the single dates are now."""
         return _print(sorted((day, self.print(content)) for day, (_, content) in self.dates.items()))
 
+    def all(self) -> str:
+        return _print([_fields(self.series), self.all_dates()])
+
     def updated(self) -> float:
         own = _private(self.master)
         at = 0.0 if own.get(_WROTE) == _print(_fields(self.series)) else _stamp(self.master)
+        since, _, content = own.get(_SINCE, "").partition(" ")
+        if at and content and content == self.all():
+            return float(since)  # we have put it right since, and changed nothing
         if own.get(_DATES) == self.all_dates():
             return at
         for raw, content in self.dates.values():
@@ -327,11 +393,14 @@ class _Group:
 
 
 def _fields(s: Series) -> list[Any]:
-    return [s.title, s.start, s.end, s.all_day, s.tz, s.location, s.notes, s.rrule]
+    return [s.title, s.start, s.end, s.all_day, s.tz, s.location, s.notes, s.rrule, *s.second]
 
 
-def _pack(dates: Mapping[str, Any], known: list[str], old: Mapping[str, str]) -> dict[str, str | None]:
-    plain = json.dumps({"dates": dates, "known": known}, separators=(",", ":"), ensure_ascii=False)
+def _pack(
+    dates: Mapping[str, Any], known: list[str], old: Mapping[str, str], at: float | None = None
+) -> dict[str, str | None]:
+    """The journal. `at`: when the person did what is only put right here."""
+    plain = json.dumps({"dates": dates, "known": known, "at": at}, separators=(",", ":"), ensure_ascii=False)
     packed = base64.b64encode(zlib.compress(plain.encode(), 9)).decode()
     chunks = [packed[i : i + _CHUNK] for i in range(0, len(packed), _CHUNK)]
     return _no_journal(old) | {_JOURNAL: str(len(chunks))} | {f"{_JOURNAL}{i}": c for i, c in enumerate(chunks)}
@@ -379,12 +448,14 @@ class GoogleCalendar:
             elif not raw.get("recurrence"):
                 out.append(self._settled(_Group(raw, {}, self._home())))
             else:  # the exceptions that did not change are not in the answer
-                group = self._read(mid)
+                group = self._read(mid, singles.get(mid, {}))
                 out.append(self._settled(group) if group else self._deleted(raw))
         for mid in singles.keys() - masters.keys():
-            group = None if full else self._read(mid)
+            group = None if full else self._read(mid, singles[mid])
             if group:
                 out.append(self._settled(group))
+                continue
+            if not full and self._is_deleted(mid):  # just now: the next list says so
                 continue
             # Invited to single dates of somebody's series: each is an event of its own here
             for raw in singles[mid].values():
@@ -396,7 +467,8 @@ class GoogleCalendar:
 
     def get(self, remote_id: str) -> Remote | None:
         group = self._read(remote_id)
-        return self._settled(group) if group else None
+        remote = self._settled(group) if group else None
+        return None if remote is None or remote.deleted else remote
 
     def create(self, key: str, series: Series) -> Remote:
         want = self._want(series)
@@ -413,18 +485,27 @@ class GoogleCalendar:
                 "summary": want.title,
                 "location": want.location,
                 "description": notes_for_google(want.notes),
-                "start": _without_nulls(_when(want.start, want.tz)),
-                "end": _without_nulls(_when(want.end, want.tz)),
+                **{n: _without_nulls(w) for n, w in _when(want.start, want.end, want.tz, want.second).items()},
                 "extendedProperties": {"private": private},
             }
             if want.rrule:
                 body["recurrence"] = ["RRULE:" + canonical.rule_for_ical(want.rrule, want.start, want.tz)]
-            made = self._call("POST", "", body=body, allow=(409,))
-            if made is not None:
-                return self._settled(_Group(made, {}, self._home()))
-            group = self._read(body["id"])
-            if group:
-                return self._settled(group)
+            try:
+                made = self._call("POST", "", body=body, allow=(409,))
+            except _Gone as e:
+                raise self._closed(e) from None
+            if made and generation and (old := self._read(event_id(key, generation - 1))):
+                # A person has restored the one before in this very moment: that one stays, and not two
+                with contextlib.suppress(_Gone, _Conflict):
+                    self._call("DELETE", made["id"], etag=made.get("etag"))
+                    remote = self._settled(old)
+                    if not remote.deleted:
+                        return remote
+                    continue
+            group = self._read(body["id"]) if made is None else _Group(made, {}, self._home())
+            remote = self._settled(group) if group else None
+            if remote and not remote.deleted:
+                return remote
             # Made once and deleted since: its id is used up
         raise Refused("Google has deleted this event too many times to make it again.")
 
@@ -492,25 +573,35 @@ class GoogleCalendar:
                         raise ServiceDown("Google's answer was cut off")
             except (_Gone, Refused) as e:
                 if not token:
-                    raise Denied(f"This calendar is no longer open to the Google account ({e}).") from None
+                    raise self._closed(e) from None
                 log.info("google: reading %s from the start (%s)", self.calendar_id, e)
                 token = None
 
     def _list(self, params: dict[str, Any], path: str = "") -> Raw:
-        page = self._call("GET", path, params=params) or {}
+        try:
+            page = self._call("GET", path, params=params) or {}
+        except _Gone as e:
+            if path or "syncToken" in params:
+                raise
+            raise self._closed(e) from None  # the calendar, not an event
         if page.get("kind") != "calendar#events" or not isinstance(page.get("items"), list):
             raise ServiceDown("That was not an answer from Google Calendar")
         self._tz = _zone(page.get("timeZone")) or self._tz or "UTC"
         self._role = page.get("accessRole") or self._role
         return page
 
+    @staticmethod
+    def _closed(e: Exception) -> Denied:
+        return Denied(f"This calendar is no longer open to the Google account ({e}).")
+
     def _home(self) -> str:
         if not self._tz:
             self._list({"maxResults": 1})
         return self._tz
 
-    def _read(self, event: str) -> _Group | None:
-        """The event as it is now, with its single dates. None: deleted, or it is a date of a series we can read."""
+    def _read(self, event: str, news: Mapping[str, Raw] | None = None) -> _Group | None:
+        """The event as it is now, with its single dates. None: deleted, or it is a date of a series we can read.
+        `news`: single dates that a list of changes has just told of."""
         try:
             raw = self._call("GET", event)
         except _Gone:
@@ -519,7 +610,27 @@ class GoogleCalendar:
             return None
         if raw.get("recurringEventId"):
             return None if self._read(raw["recurringEventId"]) else _Group(raw, {}, self._home())
-        return self._regroup(raw, {}) if raw.get("recurrence") else _Group(raw, {}, self._home())
+        if not raw.get("recurrence"):
+            return _Group(raw, {}, self._home())
+        try:
+            group = self._regroup(raw, {})
+        except _Gone:
+            return None
+        for i, told in (news or {}).items():  # the list of all may be older than the news, or newer
+            if group.singles.get(i, {}).get("etag") != told.get("etag"):
+                group.singles.pop(i, None)
+                with contextlib.suppress(_Gone):
+                    now = self._call("GET", i)
+                    if now and now.get("recurringEventId") == event and now.get("etag"):
+                        group.singles[i] = now
+        group.read()
+        return group
+
+    def _is_deleted(self, event: str) -> bool:
+        try:
+            return (self._call("GET", event) or {}).get("status") == "cancelled"
+        except _Gone:
+            return False  # or it is somebody else's, which one cannot tell
 
     def _regroup(self, master: Raw, fresh: dict[str, Raw]) -> _Group:
         """All of a series in one list, not older than `master`. `fresh`: what our own writes were answered with, should
@@ -535,7 +646,11 @@ class GoogleCalendar:
                     break
                 params["pageToken"] = page["nextPageToken"]
             there = found.get(mid)
-            if there and (there.get("status") == "cancelled" or _stamp(there) >= _stamp(master)):
+            if there and there.get("status") == "cancelled":
+                if self._is_deleted(mid):
+                    raise _Gone("deleted meanwhile")
+                # the list is older than its being restored
+            elif there and _stamp(there) >= _stamp(master):
                 break
             self._sleep(0.2 * 2**attempt)
         else:
@@ -543,8 +658,6 @@ class GoogleCalendar:
         for i, raw in fresh.items():
             if i not in found or 0 < _stamp(found[i]) < _stamp(raw):
                 found[i] = raw
-        if found[mid].get("status") == "cancelled":
-            raise _Gone("deleted meanwhile")
         singles = {i: r for i, r in found.items() if r.get("recurringEventId") == mid}
         return _Group(found[mid], singles, self._home())
 
@@ -581,23 +694,44 @@ class GoogleCalendar:
             raise Refused(why, read_only=True)
 
     def _settled(self, group: _Group) -> Remote:
-        """The Remote, after finishing what an update left half done."""
-        journal = group.journal()
-        if journal is None:
-            return self._remote(group)
-        try:
-            group, _ = self._finish(group)
-        except _Gone:
-            return self._deleted(group.master)
-        except Refused as e:  # no longer ours to write: say what was meant, not what was left behind
-            log.warning("google: %s stays half written: %s", group.master["id"], e)
-            meant = {d: group.meant(d, journal["dates"]) for d in journal["dates"]}
-            remote = self._remote(group)
-            remote.series = canonical.canon(replace(group.series, overrides=meant), group.home)
-            return remote
-        return self._remote(group)
+        """The Remote, after finishing what an update left half done and bringing back what a move left behind."""
+        for attempt in range(8):
+            journal = group.journal()
+            if journal is None and not group.strays:
+                return self._remote(group)
+            meant = group.right()
+            if journal is None and (self._why_not(group.master) or self.fits(meant)):
+                return self._remote(group, meant)
+            try:
+                if journal is None:
+                    group = self._journalled(group, meant)
+                group, _ = self._finish(group)
+                continue  # a person may have moved it again in between
+            except _Gone:
+                return self._deleted(group.master)
+            except _Conflict:
+                self._sleep(0.1 * 2**attempt)
+                again = self._read(group.master["id"])
+                if again is None:
+                    return self._deleted(group.master)
+                group = again
+            except Refused as e:  # no longer ours to write: say what was meant, not what was left behind
+                log.warning("google: %s stays half written: %s", group.master["id"], e)
+                if journal is not None:
+                    dates = {d: group.meant(d, journal["dates"]) for d in journal["dates"]}
+                    meant = canonical.canon(replace(group.series, overrides=dates), group.home) or meant
+                return self._remote(group, meant)
+        raise ServiceDown("The event keeps changing in Google")
 
-    def _remote(self, group: _Group) -> Remote:
+    def _journalled(self, group: _Group, meant: Series) -> _Group:
+        """Begins to put right what was left behind when a person moved the series."""
+        log.info("google: %s was moved, and %d of its dates were not", group.master["id"], len(group.strays))
+        body = {"extendedProperties": {"private": self._journal_for(group, {}, meant, group.updated())}}
+        made = self._call("PATCH", group.master["id"], body=body, etag=group.master.get("etag"))
+        assert made is not None
+        return self._regroup(made, {})
+
+    def _remote(self, group: _Group, series: Series | None = None) -> Remote:
         m = group.master
         uid = m.get("iCalUID") or ""
         if m.get("recurringEventId"):  # a date of a series we cannot see; there may be more of them, all with one UID
@@ -608,7 +742,7 @@ class GoogleCalendar:
             key=self._key(m),
             uid=uid,
             updated=group.updated(),
-            series=group.whole(),
+            series=series or group.whole(),
             raw={"event": m, "exceptions": group.parts(), "read_only": self._why_not(m) or ""},
         )
 
@@ -636,6 +770,15 @@ class GoogleCalendar:
             raise Refused(why)
         want = canonical.canon(series, self._home())
         assert want is not None  # fits() has looked
+        start, end, _ = canonical.on_the_clock(want.start, want.end, want.tz)
+        rule, until = want.rrule, re.search(r"UNTIL=(\d{8})", want.rrule)
+        if not rule:
+            return want
+        if until and until[1] < (first := start[:10].replace("-", "")):
+            # Moved past its own end: the first date is what is left, and Google does not say that it keeps that
+            rule = rule.replace(until[0], f"UNTIL={first}")
+        if (start, end, rule) != (want.start, want.end, want.rrule):  # a skipped first time: Google has all like it
+            want = canonical.canon(replace(want, start=start, end=end, rrule=rule), self._home()) or want
         return want
 
     def _write(self, group: _Group, want: Series) -> Remote:
@@ -690,11 +833,11 @@ class GoogleCalendar:
                 body[name] = notes_for_google(v) if f == "notes" else v
         lines = group.master.get("recurrence") or []
         rules = [x for x in lines if x.upper().startswith("RRULE:")]
-        moved = (have.start, have.end, have.tz) != (want.start, want.end, want.tz)
+        moved = (have.start, have.end, have.second, have.tz) != (want.start, want.end, want.second, want.tz)
         if moved or (
             want.rrule and not lines and not want.all_day
         ):  # a series must name its zone, a single event need not
-            body["start"], body["end"] = _when(want.start, want.tz), _when(want.end, want.tz)
+            body |= _when(want.start, want.end, want.tz, want.second)
         # UNTIL is a moment there: with a new time of day it can mean another last date
         rule = canonical.rule(rules[0], want.start, want.tz) if rules else ""
         if have.all_day != want.all_day and "UNTIL" in rule:
@@ -710,7 +853,7 @@ class GoogleCalendar:
                 body["recurrence"] = []
         return body
 
-    def _journal_for(self, group: _Group, body: Raw, want: Series) -> dict[str, str | None]:
+    def _journal_for(self, group: _Group, body: Raw, want: Series, at: float | None = None) -> dict[str, str | None]:
         """What was meant, and how the dates may look that nobody but Google has touched: as before, or with the
         changed fields of the series written over their own."""
         over = {f: getattr(want, f) for f, name in _TEXTS.items() if name in body}
@@ -721,9 +864,15 @@ class GoogleCalendar:
                 contents.append(CANCELLED if raw.get("status") == "cancelled" else group._content(raw))
         if "start" in body or "recurrence" in body:  # a series that moves leaves its old exceptions behind as cancelled
             contents.append(CANCELLED)
+        moved = _Group(group.master, {}, group.home)
+        moved.series = want
+        for day, (_, content) in group.dates.items():  # Google may let those go along that were at the series' own time
+            old = group.pattern(day)
+            if content != CANCELLED and all(content[n] == old[n] for n in _ENDS) and canonical.has_date(want, day):
+                contents.append(content | {n: moved.pattern(day)[n] for n in _ENDS})
         for content in contents:
             known |= {group.print(content), group.print(content if content == CANCELLED else content | over)}
-        return _pack(want.overrides, sorted(known), _private(group.master))
+        return _pack(want.overrides, sorted(known), _private(group.master), at)
 
     def _finish(self, group: _Group) -> tuple[_Group, bool]:
         """Bring the single dates to what the journal says, then take it away. Also: whether a person had been there."""
@@ -734,13 +883,16 @@ class GoogleCalendar:
                 return group, False
             foreign, at = bool(journal.get("lost")), ""
             try:
-                for day in sorted({*journal["dates"], *group.dates, *group.skipped}):
-                    if journal.get("lost") or not canonical.has_date(group.series, day):
+                # One left behind that a person has changed since: it is what they want for its date
+                since = {d: c for d, c in group.astray.items() if group.print(c) not in journal["known"]}
+                foreign = foreign or bool(since)
+                for day in sorted({*journal["dates"], *group.dates, *group.skipped, *since}):
+                    if (journal.get("lost") and day not in since) or not canonical.has_date(group.series, day):
                         continue
-                    now, meant = group.now(day), group.meant(day, journal["dates"])
+                    now, meant = group.now(day), since.get(day) or group.meant(day, journal["dates"])
                     if now == meant:
                         continue
-                    if day in group.dates and now != group.pattern(day) and group.print(now) not in journal["known"]:
+                    if day in group.dates and group.print(now) not in journal["known"]:
                         foreign = True
                         continue
                     at = group.dates[day][0]["id"] if day in group.dates else ""
@@ -751,6 +903,7 @@ class GoogleCalendar:
                     raw = self._call("PATCH", stray["id"], body={"status": "cancelled"}, etag=stray.get("etag"))
                     fresh[stray["id"]] = group.singles[stray["id"]] = raw or stray
                 private = _no_journal(_private(group.master)) | {_DATES: None if foreign else group.all_dates()}
+                private[_SINCE] = f"{journal['at']} {group.all()}" if journal.get("at") and not foreign else None
                 body = {"extendedProperties": {"private": private}}
                 master = self._call("PATCH", group.master["id"], body=body, etag=group.master.get("etag"))
                 assert master is not None
@@ -779,9 +932,10 @@ class GoogleCalendar:
             for f, name in _TEXTS.items():
                 if back or now[f] != meant[f]:
                     body[name] = notes_for_google(meant[f]) if f == "notes" else meant[f]
-            if back or (now["start"], now["end"]) != (meant["start"], meant["end"]):
-                tz = group.series.tz or group.home
-                body["start"], body["end"] = _when(meant["start"], tz), _when(meant["end"], tz)
+            tz = group.series.tz or group.home
+            when = meant["start"], meant["end"], tz, meant.get("second") or ()
+            if back or not raw.get("start") or _clock(raw, tz) != canonical.on_the_clock(*when):
+                body |= _when(*when)
         body["extendedProperties"] = {"private": {_WROTE: group.print(meant)}}
         made = self._call("PATCH", raw["id"], body=body, etag=raw.get("etag")) or raw
         group.singles[made["id"]] = made
@@ -948,10 +1102,10 @@ def home_address(address: str) -> str:
 
 
 class GoogleLogin:
-    """OAuth for a server at home, authorization code with PKCE (docs/family-google.md, Logging in).
+    """OAuth for a server at home, authorization code with PKCE (docs/family-google.md, For one home).
 
-    `client_secret` is in every copy of the app and so is no secret; what protects a login is the PKCE verifier, which
-    never leaves this server, and `state`, which works once.
+    Each home has its own registration. What protects a login is the PKCE verifier, which never leaves this server, and
+    `state`, which works once.
     """
 
     def __init__(
