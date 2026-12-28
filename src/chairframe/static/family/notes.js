@@ -2328,7 +2328,7 @@ var Notes = (function () {
       if ([said, around[0], around[1]].some(function (q) { return !IF.test(q) && !/(?:kan|may|might) (?:[a-zæøå]+ )?(?:bli|be)(?![a-z])/i.test(q) && (CANCELLED.test(q) || DROPPED.test(q) || MOVED.test(q) || CHANGES.test(q)); })) { return 'moved'; }
       if (!announced(x, a, b) || BACK.test(around[1])) { return 'doubt'; }
       if (!(d.wd !== null || span || items2.length > 1 || x.kind !== 'dates' || IS.test(said) || eventful(it.title) || !it.all_day || rows(x))) { return 'told'; }
-      if (wordless(x, dates) || heading(x, it, dates)) { return 'written'; }
+      if (signed(x, dates) || heading(x, it, dates)) { return 'written'; }
       // nothing in the way the note is laid out had to be interpreted
       if (gridRows > 1 && !f.fits || !oneRow(x, row) || weekAt[x.line] && weekAt[x.line].x !== x && weekAt[x.line].x.kind === 'week' && !f.fits || x.kind === 'dates' && monthAt[x.line] && monthAt[x.line].m !== parts(f.day).m) { return 'layout'; }
       if (/(?:^|[^a-zæøå])(?:hver|kvar|every|each|annenhver|ukentlig|weekly|monthly|månedlig|from now|week (?:commencing|beginning)|w\/c)(?![a-zæøå])/i.test(said) || one && /(?:fra og med|frå og med|f\.? ?o\.? ?m)/i.test(said)) { return 'repeats'; }
@@ -2394,28 +2394,13 @@ var Notes = (function () {
     }
     // A date that opens the text, or stands beside a place or a sender, is the date of the text itself, unless there is
     // plainly something on that day
-    // The first date of a note is when the text was put out, unless words of its own say what happens then: an event or a plan
-    // joined to it, a label ("Når:"), or hours from – to. A headline over it, a name or a role beside it do not say that.
-    function wordless(x, dates) {
-      if (x.kind !== 'dates' || dates[0] !== x || x.items.length > 1 || rows(x)) { return false; } // a time from – to, or several days, is no such date
-      var d = x.items[0], a = starts[x.line], b = starts[x.lastLine] + lines[x.lastLine].length, prose, left, right, own, wide = x.sentence;
-      // a sentence that runs over the end of the line
-      if (wide[0] < a && x.line && lines[x.line - 1].trim().split(/\s+/).length > 5 && /^\s*[a-zæøå0-9]/.test(lines[x.line])) { a = wide[0]; }
-      if (wide[1] > b && lines[x.lastLine].trim().split(/\s+/).length > 5) { b = wide[1]; }
-      left = hidden.slice(Math.max(a, wide[0]), x.i);
-      right = hidden.slice(x.e, Math.min(b, wide[1]));
-      if (/^\W*(?:når|dato|tid|tidspunkt|when|date|time)\s*:/i.test(left)) { return false; }
-      if (/^\W*(?:kl\.?\s*)?\d{1,2}(?:[.:]\d\d)?\s*(?:[ap]m)?\s*(?:[-–]|til|to)\s*\d/i.test(lines[x.lastLine + 1] || '') || times.some(function (t) { return t.to > t.from && !t.guess && t.i >= a && t.e <= b && /[-–]|til|to/i.test(text.slice(t.i, t.e)); })) { return false; }
-      if (/^\W*(?:sted|stad|hvor|kor|where|place|venue|tid|klokkeslett|time)\s*:/i.test(lines[x.lastLine + 1] || '')) { return false; }
-      prose = lines.slice(x.lastLine + 1).some(function (l) { return l.trim().split(/\s+/).length > 7 || /^\W*\S+(?: \S+){2,}[.!?](?:\s|$)/.test(l); });
-      own = prose ? left.split(/[|·•(]|\s[-–—]\s/).pop() + ' ' + right.split(/[|·•)]|\s[-–—]\s/)[0] : left + ' ' + right;
-      // it opens the text: with a year, or before a story of what was
-      if (!/[a-zæøå]/i.test(hidden.slice(0, x.i)) && !IS.test(right) && !SAYS.test(right.replace(/^\s+/, '')) && !PLANNED.test(right) && (d.y && (prose || /[.!?]\s+\S+ \S+ \S/.test(hidden.slice(x.e, b))) ||
-        prose && /(?:^|\s)(?:was|were|had|ble|blei|vart|var|hadde)\s/i.test(lines[x.lastLine + 1] || ''))) { return true; }
-      // words right up against the date, with no comma or bar between, that are not who wrote it or what kind of text it is
-      var by = clean(left.split(/[|·•(,]|\s[-–—]\s/).pop()) || clean(right.split(/[|·•),.]|\s[-–—]\s/)[0]), many = by.split(/\s+/);
-      if (/[a-zæøå]{3}/i.test(by) && !BYLINE.test(by) && !(many.length > 1 && many.length < 4 && many.every(function (w) { return /^[A-ZÆØÅ]/.test(w); })) && (d.y ? many.length > 2 : true)) { return false; }
-      return !(eventful(clean(own)) || IS.test(own) || SAYS.test(right.replace(/^\s+/, '')) || PLANNED.test(own));
+    // who wrote it or what kind of text it is, alone beside the first date: "Rektor | 11. februar 2027", "11 Feb 2027 — Club secretary"
+    function signed(x, dates) {
+      if (x.kind !== 'dates' || dates[0] !== x || x.items.length > 1 || rows(x)) { return false; }
+      return [hidden.slice(starts[x.line], x.i), hidden.slice(x.e, starts[x.lastLine] + lines[x.lastLine].length)].some(function (side) {
+        var by = clean(side);
+        return BYLINE.test(by) && by.split(/\s+/).length < 4 && (!eventful(by) || BYLINE.test(by.split(/\s+/).pop())) && !/(?:^|\s)(?:på|i|ved|hos|med|til|at|in|with|to)\s/i.test(side);
+      });
     }
     function heading(x, it, dates) {
       var d = found[items.indexOf(it)].d, left = hidden.slice(starts[x.line], x.i), said = hidden.slice(x.sentence[0], x.sentence[1]), opens = !/[a-zæøå]/i.test(hidden.slice(0, x.i).replace(/(?:^|\s)(?:on|på|den)\s*$/i, ''));
