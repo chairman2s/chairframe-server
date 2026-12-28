@@ -105,12 +105,13 @@
     lists: "M5 8h14l-1.300 12H6.300zM9 8V6a3 3 0 016 0v2", note: "M4 8h3.500l1.500-2.500h6L16.500 8H20v11H4zM12 16.500a3.200 3.200 0 100-6.400 3.200 3.200 0 000 6.400z", more: "M5 12h.01M12 12h.01M19 12h.01", phone: "M7.500 3h9v18h-9zM11 18h2",
     star: "M12 3.500l2.600 5.400 5.900.8-4.300 4.100 1 5.900-5.200-2.800-5.200 2.800 1-5.900L3.500 9.700l5.900-.8z", pin: "M12 21s6-5.600 6-10.500a6 6 0 00-12 0C6 15.400 12 21 12 21zM12 12.500a2 2 0 100-4 2 2 0 000 4z", loop: "M5 12a7 7 0 0112-5l2 2M19 5v4h-4M19 12a7 7 0 01-12 5l-2-2M5 19v-4h4"
   };
+  F.icons = function (more) { for (var k in more) ICONS[k] = more[k]; };
   F.icon = function (name) {
     var ns = "http://www.w3.org/2000/svg", s = document.createElementNS(ns, "svg"), p = document.createElementNS(ns, "path");
     s.setAttribute("viewBox", "0 0 24 24");
     s.setAttribute("class", "icon i-" + name);
     s.setAttribute("aria-hidden", "true");
-    p.setAttribute("d", ICONS[name]);
+    p.setAttribute("d", ICONS[name] || "");
     s.appendChild(p);
     return s;
   };

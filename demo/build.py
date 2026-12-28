@@ -14,9 +14,10 @@ TITLES = {"wall": "Wall", "phone": "Phone", "tv": "TV", "eink": "E-ink"}
 
 def main(out: Path, npm: Path | None) -> None:
     out.mkdir(parents=True, exist_ok=True)
-    for f in ("index.html", "page.css", "page.js", "server.js", "status.js", "bridge.js"):
-        shutil.copy(HERE / f, out / f)
-    for f in (*PAGES.glob("*.js"), PAGES / "app.css", *HERE.glob("*.jpg")):
+    names = ("index.html", "page.css", "page.js", "status.js", "bridge.js")
+    for f in (*(HERE / x for x in names), *HERE.glob("server*.js")):
+        shutil.copy(f, out / f.name)
+    for f in (*PAGES.glob("*.js"), *PAGES.glob("*.css"), *HERE.glob("*.jpg")):
         shutil.copy(f, out / f.name)
     shutil.copytree(PAGES / "fonts", out / "fonts", dirs_exist_ok=True)
     page = re.sub(r"\?v=\{\{VERSION\}\}", "", (PAGES / "index.html").read_text()).replace("/family/static/", "")

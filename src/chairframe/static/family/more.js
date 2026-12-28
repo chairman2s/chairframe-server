@@ -5,22 +5,25 @@
 
   F.more = function () {
     var v = F.view, set = v.settings;
-    return h("div.scroll.settings", { "data-scroll": "more" },
+    return h("div.scroll", { "data-scroll": "more" }, h("div.settings", null, // the columns are as high as they need: only the outside scrolls
       h("section", null, h("h2", null, t("note")), h("p", null, t("note_help")), h("button.act.main", { "data-nav": "1", onclick: F.note }, icon("note"), t("take_photo"))),
       h("section", null, h("h2", null, t("phone")), h("p", null, t("phone_help")), h("button.act", { "data-nav": "1", onclick: F.phoneCode }, icon("phone"), t("phone"))),
+      S.screen === "phone" && F.editMessage ? h("section", null, h("h2", null, t("messages")), h("p", null, t("msg_help")), h("button.act", { "data-nav": "1", onclick: function () { F.editMessage(null); } }, icon("message"), t("new_message"))) : null,
       h("section", null, h("h2", null, t("family")), v.people.map(function (p) {
         return h("button.row", { "data-nav": "1", onclick: function () { F.editPerson(p); } }, F.tag(p), h("span", null, p.name));
       }), h("button.act", { "data-nav": "1", onclick: function () { F.editPerson(null); } }, icon("plus"), t("new_person"))),
-      h("section", null, h("h2", null, t("calendars")), v.accounts.length ? v.accounts.map(account) : h("p", null, t("none_linked")),
-        F.connect ? h("button.act", { "data-nav": "1", onclick: function () { F.connect(); } }, icon("plus"), t("connect")) : null),
+      h("section", null, h("h2", null, t("calendars")), v.accounts.length ? v.accounts.map(account) : h("p", null, t("none_linked")), F.feedRows(),
+        F.connect ? h("button.act", { "data-nav": "1", onclick: function () { F.connect(); } }, icon("plus"), t("connect")) : null, h("button.act", { "data-nav": "1", onclick: function () { F.editFeed(null); } }, icon("link"), t("add_feed"))),
+      F.daySettings(),
       h("section", null, h("h2", null, t("screens")), h("button.act", { "data-nav": "1", onclick: letIn }, icon("plus"), t("let_in")), h("button.act", { "data-nav": "1", onclick: devices }, t("screens"))),
+      F.safety ? F.safety() : null,
       h("section", null, h("h2", null, t("language")), h("div.pick", null, [["en", "English"], ["nb", "Norsk"]].map(function (l) {
         return h("button.chip.dayc", { "data-nav": "1", "aria-pressed": set.lang === l[0] ? "true" : "false", onclick: function () {
           F.lang = l[0];
           F.view.settings.lang = l[0];
           F.ops([{ coll: "settings", key: "family", set: { lang: l[0] } }]);
         } }, l[1]);
-      }))));
+      })))));
   };
   var SERVICE = { google: "Google", outlook: "Outlook", apple: "Apple", caldav: "CalDAV" };
   function clock(at) { var d = new Date(at * 1000); return ("0" + d.getHours()).slice(-2) + ":" + ("0" + d.getMinutes()).slice(-2); }

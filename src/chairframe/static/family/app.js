@@ -1,7 +1,7 @@
 /* Which screen this is, drawing it, and moving about with arrow keys. */
 (function (F) {
   "use strict";
-  var S = F.S, app = document.getElementById("app"), served = 0;
+  var S = F.S, app = document.getElementById("app"), served = 0, last = null, hidden = false, touched = Date.now();
 
   function choose() {
     var m = /[?&]screen=(wall|phone|tv|eink)/.exec(location.search), kept = F.saved("family.screen"), ua = navigator.userAgent;
@@ -13,7 +13,7 @@
 
   F.draw = function () {
     var v = F.view, scroll = {}, focus, act = document.activeElement, kids, i, typing = F.typing, val;
-    if (!v || F.busy) return;
+    if (!v || F.busy || hidden) return;
     F.typing = null;
     if (v.settings.lang) F.lang = v.settings.lang;
     F.weekStartsOn = v.settings.week_start || 0;
@@ -21,16 +21,18 @@
     if (!S.day) S.day = v.today;
     Array.prototype.forEach.call(app.querySelectorAll("[data-scroll]"), function (e) { scroll[e.getAttribute("data-scroll")] = e.scrollTop; });
     if (act && app.contains(act)) { focus = Array.prototype.indexOf.call(app.querySelectorAll("[data-nav]"), act); if (act.tagName === "INPUT") { typing = typing || act.id; val = act.value; } }
+    F.shade();
     kids = S.screen === "tv" ? F.drawTv() : S.screen === "eink" ? F.drawEink() : F.drawMain();
     app.className = S.screen + " tab-" + S.tab;
     app.innerHTML = "";
     for (i = 0; i < kids.length; i++) if (kids[i]) app.appendChild(kids[i]);
     Array.prototype.forEach.call(app.querySelectorAll("[data-scroll]"), function (e) { var y = scroll[e.getAttribute("data-scroll")]; if (y) e.scrollTop = y; });
-    if (S.screen === "wall") F.fit();
+    if (S.screen !== "tv" && S.screen !== "eink") F.fit();
     if (S.screen === "eink") F.fitInk();
+    if (S.screen === "tv") F.fitTv();
     if (typing && (act = document.getElementById(typing))) { act.focus(); if (val && !act.value) act.value = val; }
     else if (focus >= 0 && F.keys) { act = app.querySelectorAll("[data-nav]")[focus]; if (act) act.focus(); }
-    else if (S.screen === "tv") { act = app.querySelector(".tvev"); if (act) act.focus(); }
+    else if (S.screen === "tv") { act = app.querySelector(".tvev:not(.gone)") || app.querySelector(".tvev"); if (act) act.focus(); }
   };
 
   F.onview = function (v) {
@@ -40,8 +42,10 @@
       return;
     }
     var first = !served;
-    served = Date.now();
+    if (v !== last) { last = v; served = Date.now(); F.viewAt = v.at || served; }
     F.draw();
+    F.arrive();
+    F.dueTick();
     if (first) { F.toToday(); F.returned(); }
   };
   F.onlocked = function () { if (app.className !== "welcome") F.locked(); };
@@ -52,9 +56,9 @@
       if (status === 200 && r && !r.known) return F.locked();
       var today = r && r.today || local(), w;
       if (r && r.week_start !== undefined) F.weekStartsOn = r.week_start;
-      w = F.weekStart(today);
-      if (S.screen === "eink") F.load(today, F.add(today, 7));
-      else F.load(w, F.add(w, 7));
+      if (!S.day) S.day = today;
+      w = F.range(S.day, today);
+      F.load(w.from, w.to);
       if (!started) { started = true; F.start(); }
     });
   };
@@ -62,21 +66,58 @@
   function local() { var d = new Date(); return d.getFullYear() + "-" + ("0" + (d.getMonth() + 1)).slice(-2) + "-" + ("0" + d.getDate()).slice(-2); }
 
   // the clock between answers from the server; a new day turns the page by itself
-  setInterval(function () {
-    if (!F.view || !served) return;
-    var now = F.plus(F.view.now, Math.floor((Date.now() - served) / 60000)), e = document.getElementById("clock"), was = F.view.today;
+  function tick() {
+    if (!F.view || !served || hidden) return;
+    var now = F.nowLocal(), e = document.getElementById("clock"), was = F.view.today, w;
     if (e) e.textContent = F.time(now);
+    F.shade();
+    F.dueTick();
+    if (F.nowLine) F.nowLine(now);
     if (F.day(now) !== was && !F.busy) {
       if (S.day === was) S.day = F.day(now);
-      var here = S.screen === "eink" ? F.day(now) : F.window.from === F.weekStart(was) ? F.weekStart(F.day(now)) : F.window.from;
-      F.load(here, F.add(here, 7));
+      F.view.today = F.day(now); // the server may be away
+      w = F.range(S.day, F.day(now));
+      F.load(w.from, w.to);
+    } else if (S.screen === "wall" && Date.now() - touched > 300000) { touched = Date.now(); home(); } // whoever looks up at the wall wants today
+  }
+  setInterval(tick, 10000);
+
+  /* Back to today, and away with what is half open: but never with something somebody has written in. */
+  function home() {
+    var layer = document.getElementById("layer"), i;
+    for (i = 0; i < layer.children.length; i++) if (layer.children[i].written) return;
+    while (F.closeTop()) { /* the next one */ }
+    if (!F.view || S.screen === "eink") return;
+    if (S.filter || S.hit || S.tab !== "week" || S.day !== F.day(F.nowLocal()) || F.window.from > F.view.today || F.window.to <= F.view.today) {
+      S.tab = "week";
+      S.filter = S.hit = "";
+      F.go(0);
     }
-  }, 10000);
+  }
+  function writing(e) { // in a sheet: a field, or a choice between people, days or switches
+    var x = e.target, chose = e.type !== "click";
+    while (x && x.getAttribute && x.parentNode && x.parentNode.id !== "layer") { chose = chose || x.getAttribute("aria-pressed") || x.getAttribute("role") === "switch"; x = x.parentNode; }
+    if (chose && x && x.parentNode && e.target.id !== "search" && e.target.id !== "place") x.written = true;
+  }
+  ["input", "change", "click"].forEach(function (k) { document.getElementById("layer").addEventListener(k, writing, true); });
+  ["keydown", "mousedown", "touchstart"].forEach(function (k) { document.addEventListener(k, function () { touched = Date.now(); if (S.hit) S.hit = ""; }, true); });
+
+  /* The player page has the calendar in a frame, and says when the photos cover it (docs/family-screens.md). */
+  window.addEventListener("message", function (e) {
+    if (e.origin !== location.origin || !e.data) return;
+    if (e.data.chairframe === "hidden") hidden = true;
+    else if (e.data.chairframe === "shown") {
+      hidden = false;
+      home();
+      F.draw();
+      tick();
+    }
+  });
 
   // ---- arrow keys and remotes: to the nearest thing in that direction ----
   function box(e) { return e.getBoundingClientRect(); }
   function nearest(code) {
-    var root = document.getElementById("layer").lastChild || app, all = root.querySelectorAll("[data-nav]"), now = document.activeElement, a, i, b, best = null, low = 1e9, dx, dy, along, across, cost;
+    var root = document.getElementById("layer").lastChild || document.body, all = root.querySelectorAll("[data-nav]"), now = document.activeElement, a, i, b, best = null, low = 1e9, dx, dy, along, across, cost;
     if (!now || !root.contains(now)) return all[0];
     a = box(now);
     for (i = 0; i < all.length; i++) {
@@ -98,7 +139,8 @@
     var c = e.keyCode, tag = (e.target.tagName || ""), type = e.target.type, to;
     if (c === 27 || c === 461 || c === 10009 || (c === 8 && tag !== "INPUT" && tag !== "TEXTAREA")) { // Escape, or Back on a TV
       if (F.closeTop()) e.preventDefault();
-      else if (S.tab !== "week" && S.screen !== "tv") { e.preventDefault(); F.tab("week"); }
+      else if (S.screen !== "tv" && S.tab !== "week") { e.preventDefault(); F.tab("week"); }
+      else if (S.screen !== "tv" && S.day !== F.view.today) { e.preventDefault(); F.go(0); }
       return;
     }
     if (c < 37 || c > 40) return;
@@ -116,6 +158,8 @@
   window.addEventListener("resize", function () { clearTimeout(wide); wide = setTimeout(F.draw, 150); });
 
   S.screen = F.screen || choose();
+  S.view = F.saved("family.look") || "week";
+  F.shade();
   app.className = "loading";
   app.textContent = F.t("loading");
   F.boot();

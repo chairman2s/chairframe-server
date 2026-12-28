@@ -53,10 +53,10 @@ var Family = window.Family || {};
         list = v.lists[i].items;
         for (x = 0; x < list.length; x++) if (list[x].key === op.key) {
           if (op["delete"]) list.splice(x, 1);
-          else { if ("done" in s) list[x].done = s.done; if ("text" in s) list[x].text = s.text; }
+          else for (i in s) if (i !== "list") list[x][i] = s[i];
           return;
         }
-        if (!op["delete"] && v.lists[i].key === s.list) list.push({ key: op.key, text: s.text || "", done: !!s.done });
+        if (!op["delete"] && v.lists[i].key === s.list) list.push({ key: op.key, text: s.text || "", done: !!s.done, person: s.person || "", due: s.due || "", shelf: s.shelf || "" });
       }
     } else if (op.coll === "meals") {
       if (op["delete"]) delete v.meals[op.key];
@@ -81,6 +81,27 @@ var Family = window.Family || {};
         if (s.cancelled) v.events.splice(i, 1);
         else for (x in s) v.events[i][x] = s[x];
       }
+    } else if (op.coll === "messages" || op.coll === "recipes" || op.coll === "lists") {
+      list = v[op.coll] || (v[op.coll] = []);
+      for (i = 0; i < list.length; i++) if (list[i].key === op.key) {
+        if (op["delete"]) list.splice(i, 1);
+        else for (x in s) list[i][x] = s[x];
+        return;
+      }
+      if (op["delete"]) return;
+      x = { key: op.key, items: [] };
+      for (i in s) x[i] = s[i];
+      if (x.title || x.text) list.push(x);
+    } else if (op.coll === "settings") {
+      for (x in s) v.settings[x] = s[x];
+    } else if (op.coll === "feeds" || op.coll === "people") {
+      list = v[op.coll] || (v[op.coll] = []);
+      for (i = 0; i < list.length; i++) if (list[i].key === op.key) {
+        if (op["delete"]) list.splice(i, 1);
+        else for (x in s) if (x !== "url") list[i][x] = s[x]; // a feed's address never comes back
+        return;
+      }
+      if (op.coll === "feeds" && s.url) list.push({ key: op.key, name: s.name || "", color: s.color || "", person: s.person || "", state: "new", read_at: null, problem: "" });
     }
   }
 
@@ -108,7 +129,10 @@ var Family = window.Family || {};
         return;
       }
       F.offline = false;
-      put(CACHE, v);
+      v.from = w.from; // which days this knows about
+      v.to = w.to;
+      v.at = Date.now();
+      if (v.today >= w.from && v.today < w.to) put(CACHE, v); // after a power cut with the server away: today, not some week in March
       show(v);
     });
   };

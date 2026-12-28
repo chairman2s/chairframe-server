@@ -2,7 +2,7 @@
    It knows simple repeating events only; the real one is src/chairframe/family/. */
 var Pretend = (function () {
   "use strict";
-  var DAY = 86400000, KEY = "chairframe.demo.2", db = { rev: 1, coll: {} }, waiting = [], seen = {};
+  var DAY = 86400000, KEY = "chairframe.demo.2", db = { rev: 1, coll: {} }, waiting = [], seen = {}, parts = [];
   function ms(d) { return Date.UTC(+d.slice(0, 4), +d.slice(5, 7) - 1, +d.slice(8, 10)); }
   function add(d, n) { return new Date(ms(d) + n * DAY).toISOString().slice(0, 10); }
   function wd(d) { return (new Date(ms(d)).getUTCDay() + 6) % 7; }
@@ -51,13 +51,15 @@ var Pretend = (function () {
     live("spent").forEach(function (d) { stars[d.person] = (stars[d.person] || 0) - d.cost; });
     var done = coll("done"), items = live("items"), meals = {};
     live("meals").forEach(function (m) { if (m.key >= from && m.key < to) meals[m.key] = m; });
-    return {
+    var v = {
       rev: db.rev, now: now(), today: now().slice(0, 10), settings: Object.assign({ tz: "Europe/Oslo", lang: "en", week_start: 0 }, (coll("settings").family || { f: {} }).f),
       people: live("people").map(function (p) { return Object.assign({ child: false }, p, { stars: stars[p.key] || 0 }); }), events: events,
       chores: live("chores").map(function (c) { var o = {}, k, d; for (k in done) if (!done[k].gone && k.split("@")[0] === c.key) { d = k.split("@")[1]; if (d >= from && d < to) o[d] = done[k].f.person || "?"; } return Object.assign({ days: [], stars: 0, person: "" }, c, { done: o }); }),
       rewards: live("rewards"), meals: meals, lists: live("lists").map(function (l) { return { key: l.key, title: l.title, items: items.filter(function (i) { return i.list === l.key; }).map(function (i) { return { key: i.key, text: i.text, done: !!i.done }; }) }; }),
       accounts: [{ key: "a1", service: "google", name: "Family", state: "ok", synced_at: Date.now() / 1000 - 40, problem: "" }, { key: "a2", service: "outlook", name: "Work", state: "ok", synced_at: Date.now() / 1000 - 55, problem: "" }, { key: "a3", service: "apple", name: "Home", state: "ok", synced_at: Date.now() / 1000 - 20, problem: "" }]
     };
+    parts.forEach(function (x) { if (x.view) x.view(v, from, to); });
+    return v;
   }
   function until(e, day) { return e.rrule.replace(/;?(UNTIL|COUNT)=[^;]*/g, "") + ";UNTIL=" + add(day, -1).replace(/-/g, "") + (e.all_day ? "" : "T235959"); }
   function shiftDays(r, n) { var names = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]; return (r || "").replace(/BYDAY=([A-Z,]+)/, function (_, l) { return "BYDAY=" + l.split(",").map(function (x) { return names[((names.indexOf(x) + n) % 7 + 7) % 7]; }).join(","); }); }
@@ -98,10 +100,11 @@ var Pretend = (function () {
       return setTimeout(f, 25000);
     }
     if (p === "/ops") {
-      var res = body.ops.map(function (op) { if (!seen[op.id]) { apply(op); seen[op.id] = db.rev; } return { id: op.id, rev: seen[op.id] }; });
+      var res = body.ops.map(function (op) { if (!seen[op.id]) { parts.forEach(function (x) { if (x.before) x.before(op, body.client); }); apply(op); seen[op.id] = db.rev; } return { id: op.id, rev: seen[op.id] }; });
       done(200, { rev: db.rev, results: res });
       return told();
     }
+    if (parts.some(function (x) { return x.request && x.request(method, p, q, body, done); })) return;
     if (p === "/notes") return api.readPhoto(body, done);
     if (p === "/join") return done(200, { url: "http://192.168.1.13:8090/family/join/…", qr: api.qr });
     if (p === "/devices") return done(200, { devices: [{ id: "1", name: "Kitchen wall", me: true }, { id: "2", name: "Ida's phone", me: false }] });
@@ -144,7 +147,15 @@ var Pretend = (function () {
     ["Milk", "Oat bread", "Bananas", "Yoghurt", "Coffee"].forEach(function (x, i) { write("items", "i" + i, { list: "l1", text: x, done: i === 4, order: i }); });
     ["Light bulbs, E14", "Picture hooks"].forEach(function (x, i) { write("items", "j" + i, { list: "l2", text: x, done: false, order: i }); });
   }
-  var api = { request: request, reset: function () { fill(); db.rev += 1e6 + Math.floor(Math.random() * 1e6); told(); }, readPhoto: function (b, done) { done(501, { detail: "" }); }, qr: "" };
+  /* The other parts of the pretend server (server-*.js) hang on here: name, fill() for their invented data, view(v, from, to) adds to an answer,
+     before(op, client) sees an edit before it is made, and request(method, path, query, body, done) says true when the question was theirs. */
+  function extend(part) {
+    parts.push(part);
+    if (part.fill && !coll("parts")[part.name]) { part.fill(); write("parts", part.name, {}); }
+  }
+  function refill() { fill(); parts.forEach(function (x) { if (x.fill) { x.fill(); write("parts", x.name, {}); } }); }
+  var kit = { add: add, wd: wd, gap: gap, now: now, coll: coll, live: live, write: write, told: told, dates: dates, view: view };
+  var api = { extend: extend, kit: kit, request: request, reset: function () { refill(); db.rev += 1e6 + Math.floor(Math.random() * 1e6); told(); }, readPhoto: function (b, done) { done(501, { detail: "" }); }, qr: "" };
   try { db = JSON.parse(localStorage.getItem(KEY)) || db; } catch (e) { /* first visit */ }
   if (!db.coll.people) fill();
   return api;

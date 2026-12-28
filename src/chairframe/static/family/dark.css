@@ -1,0 +1,17 @@
+/* The same calendar at night. Yellow still means now, but as a mark, not as a lamp: today is a deep brown with a yellow edge. */
+.dark{--bg:#16181a;--ink:#f7f7f5;--soft:#b0b5b9;--line:#33373a;--field:#26292c;--wrong:#ff9c92;--holiday:#ff9c92;--nowarea:#38310f;--nowareaink:#fbf6e0;color-scheme:dark}
+.dark body{background:var(--bg);color:var(--ink)}
+.dark .day.today,.dark .aday.today,.dark .dinner.today{background:var(--nowarea);color:var(--nowareaink)}
+.dark .today .dayhead b,.dark .mday.today .mhead b,.dark .dinner.today .d b{color:var(--now)}
+.dark .day.today{box-shadow:inset 0 4px 0 var(--now)}.dark .day.today.over{box-shadow:inset 0 0 0 4px var(--ink)}.dark .aday.today,.dark .dinner.today,.dark .dayview aside.today{box-shadow:inset 4px 0 0 var(--now)}.dark .mday.today{box-shadow:inset 0 3px 0 var(--now)}
+.dark .pday.today b{color:var(--nowink)}
+.dark .more{background:rgba(255,255,255,.14)}
+.dark .sheet{background:#202326;--field:#303438;--line:#43484c}.dark .shade{background:rgba(0,0,0,.66)}
+.dark .ghost{box-shadow:0 12px 30px #000}
+.dark .check{border-color:#8f9599}.dark .chore.done .check{border-color:transparent}
+.dark .switch i{background:#5d6266}.dark .switch[aria-checked=true] i{background:#1d7848}
+.dark #toast button{color:#1b1d1f;text-decoration:underline}
+.dark .found.yes,.dark .found.doubt.yes{border-color:#3fa870}
+.dark .noteboard img{opacity:.92}
+.dark .qr img{padding:0;border-radius:8px}
+.dark #app.welcome{background:var(--bg);color:var(--ink)}.dark .first .act{background:var(--field)}.dark .first .act.main{background:var(--now);color:#1b1d1f}.dark .newperson .chip{background:var(--field);color:var(--ink)}.dark .newperson .chip[aria-pressed=true]{background:var(--now);color:#1b1d1f}.dark .newperson input{background:var(--field);color:var(--ink)}
