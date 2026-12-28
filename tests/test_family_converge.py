@@ -451,7 +451,9 @@ class Chaos:
             return False
         if report.state == "check":
             self.sync.answer(account, "accept")
-        return report.quiet
+        # An event the account says it cannot keep up to date is tried again now and then: that is peace too
+        waits = next(x["wall_only"] for x in self.sync.accounts() if x["key"] == account)
+        return report.quiet or (report.state == "ok" and not report.hub and 0 < report.failed <= waits)
 
     def hub_series(self, key: str) -> Series:
         e = self.store.get("events", key)

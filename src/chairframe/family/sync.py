@@ -287,6 +287,8 @@ class Syncer:
             for statement in _SCHEMA.split(";"):
                 if statement.strip():
                     db.execute(statement)
+            if "said" not in {row[1] for row in db.execute("PRAGMA table_info(sync_accounts)")}:  # from before it
+                db.execute("ALTER TABLE sync_accounts ADD COLUMN said TEXT NOT NULL DEFAULT '{}'")
             if "reread" not in {row[1] for row in db.execute("PRAGMA table_info(sync_links)")}:  # from before it
                 db.execute("ALTER TABLE sync_links ADD COLUMN reread INTEGER NOT NULL DEFAULT 0")
 
@@ -319,6 +321,13 @@ class Syncer:
         with self._tx() as db:
             db.execute(f"UPDATE sync_accounts SET {names} WHERE key=?", (*values.values(), key))
 
+    def _say(
+        self, key: str, state: str, code: str, problem: str, args: dict[str, Any] | None = None, **values: Any
+    ) -> None:
+        """The state, and what is wrong: in words, and as a code for pages in another language."""
+        said = json.dumps({"problem": problem, "code": code, "args": args or {}}, ensure_ascii=False)
+        self._set_account(key, state=state, problem=problem, said=said, **values)
+
     def account(self, key: str) -> Account | None:
         with self._tx() as db:
             return self._account(db, key)
@@ -326,6 +335,7 @@ class Syncer:
     def accounts(self) -> list[dict[str, Any]]:
         """For the pages. Nothing secret."""
         with self._tx() as db:
+            said = {k: json.loads(v) for k, v in db.execute("SELECT key, said FROM sync_accounts").fetchall()}
             counts = {
                 r[0]: r[1:]
                 for r in db.execute(
@@ -342,6 +352,7 @@ class Syncer:
                 "state": a.state,
                 "synced_at": a.synced_at,
                 "problem": a.problem,
+                **_code(a, said.get(a.key) or {}),
                 "events": (counts.get(a.key) or (0, 0))[0],
                 "wall_only": (counts.get(a.key) or (0, 0))[1],
             }
@@ -448,26 +459,26 @@ class Syncer:
                 report.state = "gone"
             except _Check as e:
                 report.state = "check"
-                self._set_account(a.key, state="check", problem=str(e), answer="")
+                self._say(a.key, "check", e.code, str(e), e.about, answer="")
             except Denied as e:
                 report.state = "login"
-                self._set_account(a.key, state="login", problem=str(e) or "Log in again.")
+                self._say(a.key, "login", "login", str(e) or "Log in again.")
             except (ServiceDown, _Stop) as e:
                 report.state = "away"
                 self._away(a, str(e), getattr(e, "retry_after", None))
             except Exception as e:  # a fault here must not stop the other calendars, nor spin
                 log.exception("family sync: a step failed")
                 report.state = "away"
-                self._away(a, f"Something went wrong here ({type(e).__name__}).", None)
+                self._away(a, f"Something went wrong here ({type(e).__name__}).", None, "fault")
             return report
 
-    def _away(self, a: Account, why: str, retry_after: float | None) -> None:
+    def _away(self, a: Account, why: str, retry_after: float | None, code: str = "away") -> None:
         first, most = BACKOFF if retry_after is None else BACKOFF_ASKED
         wait = min(most, first * 2 ** min(a.tries, 12)) * self.rng.uniform(0.5, 1.0)
         if retry_after:  # never before that, and not all homes in the same second after it
             wait = max(wait, retry_after * self.rng.uniform(1.0, 1.25))
         problem = (why or "The calendar did not answer.") + " Trying again by itself."
-        self._set_account(a.key, state="away", problem=problem, tries=a.tries + 1, next_at=self.clock() + wait)
+        self._say(a.key, "away", code, problem, tries=a.tries + 1, next_at=self.clock() + wait)
 
     def _next_poll(self) -> float:
         now = self.clock()
@@ -592,6 +603,17 @@ class _Leave(Exception):
 class _Check(Exception):
     """People must say whether this many deletions are meant."""
 
+    def __init__(self, message: str, code: str, args: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.code, self.about = code, args
+
+
+def _code(a: Account, said: dict[str, Any]) -> dict[str, Any]:
+    """The code of an account's problem. One that another part of the server wrote has the code of its state."""
+    if a.problem and said.get("problem") == a.problem:
+        return {"code": said["code"], "code_args": said["args"]}
+    return {"code": a.state if a.problem else "", "code_args": {}}
+
 
 _PASS = (ServiceDown, Denied, _Leave, _Stop, _Check, sqlite3.Error)  # not about one event
 
@@ -603,6 +625,7 @@ class _Run:
         self.s, self.a, self.service, self.report = syncer, a, service, report
         self.home = syncer.home()
         self.in_a_row = 0
+        self.dropped: set[str] = set()  # copies of ours taken away in this round: the list still has them
         self.again = False  # something was left lying: read the same news once more next time
 
     def go(self) -> None:
@@ -645,7 +668,9 @@ class _Run:
             ).fetchall()
         gone_ids = set(gone)
         for remote in items.values():
-            if remote.deleted or remote.series is None:  # or it turned into something that is no event: leave it
+            if (
+                remote.deleted or remote.series is None or remote.remote_id in self.dropped
+            ):  # or it turned into something that is no event: leave it
                 continue
             self._take(remote, gone_ids)
         # Made by us after the token and deleted by someone since: a list of changes may well say nothing about it
@@ -899,12 +924,20 @@ class _Run:
                 key = row[0] if row else ""
             key = key or _made_key(remote.uid or f"{a.service} {a.calendar} {remote.remote_id}")
             old = s._link(db, "account=? AND key=?", a.key, key)
+            same = old and old.state == "gone" and (old.remote_id, old.etag) == (remote.remote_id, remote.etag)
+            if same and _read_only(remote):
+                return key  # it was deleted here, and could not be there: no news, unless it has changed (_fresh)
             heir = "" if old and old.state in ("new", "live") else self._heir(db, key, loose=True)
-            # Someone copied it there, our mark and all, before it was deleted. A restored one keeps the UID, a copy does
-            # not; with a create of ours that has no answer yet nobody knows.
+            # Someone copied it there, our mark and all, before it was deleted. A restored one keeps the UID, a copy
+            # does not; with a create of ours that has no answer yet nobody knows.
             known = old.uid if old and old.state != "new" else ""
             copied = remote.key and remote.uid and known not in ("", remote.uid)
-            if heir or copied:  # the key means another event
+            if heir and not copied:  # put back there by someone, but the key means another event now
+                again = self._again(db, key)
+                link = s._link(db, "account=? AND key=?", a.key, again)
+                if link is None or link.state != "live":
+                    return again
+            if heir or copied:
                 return _made_key(f"{remote.uid} {a.calendar} {remote.remote_id}")
         if old is None or old.state != "live":
             return key
@@ -918,6 +951,7 @@ class _Run:
                 self.service.delete(there)
             except Changed:
                 return ""  # next time
+            self.dropped.add(old.remote_id)
         else:
             other = _made_key(f"{remote.uid} {a.calendar} {remote.remote_id}")
             with s._tx() as db:
@@ -936,6 +970,18 @@ class _Run:
         """Reads, merges and writes until both sides have the same, or it is somebody else's turn."""
         if self.s._stopping.is_set() or self.a.key in self.s._removed:
             raise _Leave
+        if seen is UNSEEN and self.a.mirror:
+            with self.s._tx() as db:
+                link = self.s._link(db, "account=? AND key=?", self.a.key, key)
+                back = link and link.state == "gone" and link.remote_id and self._hub(key)
+            if link and back:  # put back here: perhaps it could not be deleted there, or is back there too
+                try:
+                    seen = self._ask(link.remote_id) or UNSEEN
+                except _PASS:
+                    raise
+                except Exception as e:
+                    self._aside(key, None, e)
+                    return
         for _ in range(_TRIES):
             try:
                 plan = self._meet(key, seen)
@@ -988,7 +1034,7 @@ class _Run:
                 self._aside(key, got, e)
                 return
             seen = got
-        self.report.failed += 1  # they keep changing it: next time
+        self._failed(key, "It keeps changing there while it is being written.")  # next time, and later now and then
 
     def _write(self, key: str, plan: _Plan) -> Remote | None:
         if plan.kind == "delete":
@@ -1071,6 +1117,14 @@ class _Run:
         link.sh, link.sr, link.raw, link.rewrites = {}, {}, None, {}
         self.s._save(db, link)
 
+    def _again(self, db: sqlite3.Connection, key: str) -> str:
+        """Another key for an event that is back, when edits of its own key would go to the event it became. The same
+        in each calendar, and what is known of the event there goes with it: an invitation that could not be deleted
+        is still in every calendar."""
+        again = _made_key(f"{key} again")
+        db.execute("UPDATE OR IGNORE sync_links SET key=? WHERE key=? AND state='gone'", (again, key))
+        return again
+
     def _import(self, db: sqlite3.Connection, link: _Link, remote: Remote) -> None:
         """The event as it is there comes in here, whatever is here."""
         series = canon(remote.series, self.home) if remote.series else None
@@ -1078,7 +1132,7 @@ class _Run:
             raise _Odd("it has no time")
         if self._hub(link.key) is None and self._heir(db, link.key, loose=True):  # edits of this key would go astray
             db.execute("DELETE FROM sync_links WHERE account=? AND key=?", (link.account, link.key))
-            link.key = _made_key(f"{remote.uid} {self.a.calendar} {remote.remote_id}")
+            link.key = self._again(db, link.key)
         got = self._bring(link.key, self._hub(link.key), series, not remote.key, remote.updated)
         self._know(link, remote)
         self._agree(link, units(got), units(series))
@@ -1151,7 +1205,8 @@ class _Run:
         if hub is None:
             self._gone(db, link)
             return None
-        edited = changed(hub.series, link.sh)
+        # {}: we asked for it to be deleted, and it has been put back here since
+        edited = changed(hub.series, link.sh) or {} in link.intents
         elsewhere = db.execute(
             "SELECT MAX(linked_at) FROM sync_links WHERE key=? AND account!=? AND state='live' AND NOT made",
             (link.key, link.account),
@@ -1172,6 +1227,12 @@ class _Run:
         self, db: sqlite3.Connection, link: _Link, hub: _Hub | None, remote: Remote, there: Series
     ) -> _Plan | None:
         r = units(there)
+        if link.state == "new" and link.intents and not link.sr and remote.key:
+            # Our create did arrive, and someone may have changed it since. What was sent is where both began. A date it
+            # does not have is one that was not sent yet, rather than one taken away.
+            sent = max(link.intents, key=lambda i: sum(r.get(n) == v for n, v in i.items()))
+            link.sh, link.sr = ({n: v for n, v in sent.items() if n in r} for _ in range(2))
+            link.made = True
         for n in _names(r, link.sr):  # what we sent without hearing back did arrive
             if n in r and r[n] != link.sr.get(n) and any(r[n] == i.get(n) for i in link.intents):
                 link.sh[n] = link.sr[n] = r[n]
@@ -1180,8 +1241,11 @@ class _Run:
                 link.sr.pop(n, None)
         if hub is None:
             if link.state != "gone" and link.sr and not changed(there, link.sr):
+                if link.why and link.next_at > self.s.clock() and link.etag == remote.etag:
+                    return None  # it was refused; later
                 self._know(link, remote)
                 link.pending = True
+                self._will_delete(link)
                 self.s._save(db, link)
                 return _Plan("delete", remote, None)
             if heir := self._heir(db, link.key):
@@ -1190,6 +1254,7 @@ class _Run:
                 if there_now := self._hub(heir):
                     self._merge(link, heir, there_now, remote, there, r)
                 link.sh, link.sr, link.pending = dict(r), dict(r), True
+                self._will_delete(link)
                 self.s._save(db, link)
                 return _Plan("delete", remote, None)
             self._import(db, link, remote)
@@ -1204,6 +1269,11 @@ class _Run:
             self.s._save(db, link)
             return None
         return self._send(db, link, got, remote)
+
+    def _will_delete(self, link: _Link) -> None:
+        """Saved before it is asked for, as what we send is: should the answer be lost, it was not a person."""
+        if {} not in link.intents:
+            link.intents = [*link.intents, {}][-6:]
 
     def _merge(self, link: _Link, key: str, hub: _Hub, remote: Remote, there: Series, r: Units) -> Series:
         """Merges what is there into the event `key` here. What that became."""
@@ -1254,13 +1324,16 @@ class _Run:
                 (a.key,),
             ).fetchall()
         problem = ""
-        if n := sum(count for _, count in unfit):
+        n = sum(count for _, count in unfit)
+        if n:
             reasons = "; ".join(why.strip().rstrip(".") for why, _ in unfit[:2]) + ("; and more" if unfit[2:] else "")
             problem = f"{n} {'event is' if n == 1 else 'events are'} not up to date there. {reasons}."
-        s._set_account(
+        s._say(
             a.key,
-            state="ok",
-            problem=problem,
+            "ok",
+            "events" if n else "",
+            problem,
+            {"n": n} if n else {},
             synced_at=s.clock(),
             token=token,
             hub_rev=rev,
@@ -1300,4 +1373,8 @@ class _Run:
                         self._import(db, link, items.get(link.remote_id) or link.remote())
             return
         where = f"in the calendar {a.name}" if side == "there" else "here"
-        raise _Check(f"{len(keys_gone)} of {len(live)} events were deleted {where}. Is that right?")
+        raise _Check(
+            f"{len(keys_gone)} of {len(live)} events were deleted {where}. Is that right?",
+            f"deleted_{side}",
+            {"n": len(keys_gone), "of": len(live)},
+        )

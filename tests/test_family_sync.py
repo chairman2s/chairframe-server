@@ -494,6 +494,185 @@ def test_a_series_split_once_and_deleted_later_meets_an_edit_there(house: House)
     assert house.hub()["e9"] == before and len(other.events()) == 2
 
 
+def test_an_event_whose_create_got_no_answer_is_edited_there_and_here(house: House) -> None:
+    """The clock there is slow: only what was sent tells who changed what."""
+    house.football()
+    dav, a = house.link()
+    dav.fault = lambda m, p: "after" if m == "PUT" else None
+    house.step(a)
+    dav.fault = lambda m, p: None
+    house.edit("events", "e1", title="Ours")
+    house.now -= 3000
+    dav.edit(href(dav), set_(location="Theirs"))
+    house.now += 7200
+    s = house.one()
+    assert (s.title, s.location) == ("Ours", "Theirs")
+
+
+def test_a_meeting_that_stayed_there_is_not_made_twice(tmp_path: Path) -> None:
+    from test_family_converge import Outlook
+
+    house = House(tmp_path)
+    there = Outlook(house.clock)
+    house.sync.services["outlook"] = lambda _: there.service()
+    a = house.sync.add_account("outlook", "", "Outlook")
+    when = {
+        "start": {"dateTime": "2027-01-07T09:00:00", "timeZone": "UTC"},
+        "end": {"dateTime": "2027-01-07T10:00:00", "timeZone": "UTC"},
+    }
+    there.o.person_makes(subject="Meeting", isOrganizer=False, **when)
+
+    def rounds() -> None:
+        for _ in range(3):
+            house.now += 90
+            assert house.step(a).state == "ok"
+
+    rounds()
+    (key,) = house.hub()
+    house.store.apply("wall", [{"coll": "events", "key": key, "delete": True}])
+    rounds()
+    assert not house.hub()
+    house.edit("events", key, title="Meeting, really")
+    rounds()
+    assert len(there.o.live()) == 1 and [s.title for s in house.hub().values()] == ["Meeting, really"]
+    assert "1 event is" in house.sync.accounts()[0]["problem"]
+
+
+def test_a_meeting_that_may_not_be_deleted_there_is_told_and_asked_for_seldom(
+    house: House, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Refused(Exception):
+        read_only = True
+
+    house.football()
+    house.football("e2")
+    _, a = house.link()
+    house.same()
+    tried = []
+
+    def never(remote: Any) -> None:
+        tried.append(remote)
+        raise Refused("Only the person who made this invitation can change it.")
+
+    monkeypatch.setattr(house.sync._made[a], "delete", never)
+    house.store.apply("wall", [{"coll": "events", "key": "e1", "delete": True}])
+    for _ in range(4):
+        house.now += 90
+        assert house.step(a).state == "ok"
+    with house.store.transaction() as db:
+        db.execute("UPDATE sync_accounts SET token=NULL")  # everything is read again
+    house.step(a)
+    assert len(tried) == 1 and list(house.hub()) == ["e2"] and len(house.there()) == 2
+    assert "Only the person who made" in house.sync.accounts()[0]["problem"]
+    house.now += 7 * 3600
+    house.step(a)
+    assert len(tried) == 2
+
+
+def test_a_meeting_deleted_after_a_split_stays_away_and_is_not_doubled(tmp_path: Path) -> None:
+    """Its key leads to another event by now, and it cannot be deleted in Outlook."""
+    from test_family_converge import Outlook
+
+    house = House(tmp_path)
+    there = Outlook(house.clock)
+    house.sync.services["outlook"] = lambda _: there.service()
+    a = house.sync.add_account("outlook", "", "Outlook")
+    _, b = house.link()
+    there.o.person_makes(
+        subject="Meeting",
+        isOrganizer=False,
+        start={"dateTime": "2027-01-07T09:00:00", "timeZone": "UTC"},
+        end={"dateTime": "2027-01-07T10:00:00", "timeZone": "UTC"},
+    )
+
+    def rounds() -> None:
+        for _ in range(3):
+            house.now += 90
+            assert house.step(a).state == "ok" and house.step(b).state == "ok"
+
+    rounds()
+    (key,) = house.hub()
+    with house.store.transaction() as db:
+        db.execute("INSERT INTO splits (event, day, dest) VALUES (?, '2027-01-01', 'other')", (key,))
+        house.store._splits[key] = {"2027-01-01": "other"}
+    house.store.apply("wall", [{"coll": "events", "key": key, "delete": True}])
+    rounds()
+    with house.store.transaction() as db:
+        db.execute("UPDATE sync_accounts SET token=NULL")  # everything is read again
+    rounds()
+    assert not house.hub() and not house.there()
+    (event,) = there.o.live()
+    event.data["isOrganizer"] = True
+    there.o.person_edits(event.id, subject="Meeting, moved")
+    event.data["isOrganizer"] = False  # news: now it does come back
+    rounds()
+    assert [s.title for s in house.hub().values()] == ["Meeting, moved"] and len(there.o.live()) == 1
+
+
+def test_a_delete_that_got_no_answer_and_is_undone_here(house: House) -> None:
+    """The service has deleted it because we asked: that is no reason to delete it here once more."""
+    house.football()
+    dav, a = house.link()
+    house.same()
+    dav.fault = lambda m, p: "after" if m == "DELETE" else None
+    house.store.apply("wall", [{"coll": "events", "key": "e1", "delete": True}])
+    house.step(a)
+    dav.fault = lambda m, p: None
+    assert not house.there()
+    house.store.apply("wall", [{"coll": "events", "key": "e1", "set": {"title": "Football"}}])
+    house.now += 7200
+    assert [s.title for s in house.same()] == ["Football"]
+
+
+def test_an_event_that_always_changes_as_it_is_written_is_set_aside(
+    house: House, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chairframe.family.model import Changed
+
+    house.football()
+    _, a = house.link()
+    house.same()
+    service = house.sync._made[a]
+    real = service.update
+
+    def never(remote: Any, series: Any) -> Any:
+        raise Changed("again")
+
+    monkeypatch.setattr(service, "update", never)
+    house.edit("events", "e1", title="Ours")
+    for _ in range(5):
+        house.now += 90
+        assert house.step(a).state == "ok"
+    account = house.sync.accounts()[0]
+    assert (account["code"], account["code_args"]) == ("events", {"n": 1})
+    assert "keeps changing" in account["problem"]
+    monkeypatch.setattr(service, "update", real)
+    house.now += 7 * 3600
+    assert [s.title for s in house.same()] == ["Ours"]
+    account = house.sync.accounts()[0]
+    assert (account["code"], account["problem"]) == ("", "")
+
+
+def test_a_problem_has_a_code_for_other_languages(house: House) -> None:
+    for i in range(24):
+        house.football(f"e{i}")
+    dav, a = house.link()
+    house.same()
+    said = lambda: [house.sync.accounts()[0][n] for n in ("state", "code", "code_args")]  # noqa: E731
+    assert said() == ["ok", "", {}]
+    dav.fault = lambda m, p: "before"
+    house.step(a)
+    assert said() == ["away", "away", {}]
+    dav.fault = lambda m, p: None
+    for i in range(20):
+        house.store.apply("wall", [{"coll": "events", "key": f"e{i}", "delete": True}])
+    house.now += 7200
+    house.step(a)
+    assert said() == ["check", "deleted_here", {"n": 20, "of": 24}]
+    house.sync._set_account(a, state="check", problem="An older copy was put back.")  # as backup.py does
+    assert said() == ["check", "check", {}]
+
+
 def test_the_old_event_put_back_there_is_one_of_its_own(house: House) -> None:
     house.football(rrule="FREQ=WEEKLY")
     dav, _ = house.link()
@@ -511,13 +690,13 @@ def test_a_fault_with_one_event_does_not_stop_the_others(
 ) -> None:
     from chairframe.family import sync
 
-    house.football("bad", title="bad")
+    house.football("bad", title="bad")  # the marks are looked for by title: "bad" may be part of a random key
     dav, a = house.link()
     house.same()
     real = getattr(sync._Run, where)
 
     def faulty(run: Any, *args: Any, **kw: Any) -> Any:
-        if "bad" in repr(args):
+        if "='bad" in repr(args) or "': 'bad" in repr(args):
             raise AssertionError("a bug")
         return real(run, *args, **kw)
 
