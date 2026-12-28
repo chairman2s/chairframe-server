@@ -63,6 +63,7 @@ FIRST, LAST = date(2026, 12, 1), date(2029, 2, 1)  # the years looked at
 DAYS = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
 LONG_DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 SERVICES = ("google", "outlook", "apple")
+NIGHTS = (date(2027, 3, 28), date(2027, 10, 31), date(2027, 10, 31))  # the clocks change
 T0 = 1_798_466_400.0
 DAY = timedelta(days=1)
 
@@ -74,27 +75,48 @@ class Crash(BaseException):
 # -- times and repeating -----------------------------------------------------------------------------------------------
 
 
+# A local time is text, "2027-10-31T02:30". Where it comes twice that night, "2027-10-31T02:30*" is the second one.
+
+
+def clean(local: str) -> str:
+    return local.rstrip("*")
+
+
+def twice(local: str, tz: str) -> bool:
+    """Whether the clocks show this time twice."""
+    at = datetime.fromisoformat(clean(local)).replace(tzinfo=ZoneInfo(tz))
+    return len(local) > 10 and at.timestamp() < at.replace(fold=1).timestamp()
+
+
 @lru_cache(200_000)
 def absolute(local: str, tz: str) -> Any:
     """Minutes since 1970, or the date of an all-day time."""
     if len(local) == 10:
         return local
-    return int(datetime.fromisoformat(local).replace(tzinfo=ZoneInfo(tz)).timestamp()) // 60
+    at = datetime.fromisoformat(clean(local)).replace(tzinfo=ZoneInfo(tz), fold=int("*" in local and twice(local, tz)))
+    return int(at.timestamp()) // 60
 
 
 def in_zone(at: datetime, tz: str) -> str:
-    return at.astimezone(ZoneInfo(tz)).strftime("%Y-%m-%dT%H:%M")
+    there = at.astimezone(ZoneInfo(tz))
+    return there.strftime("%Y-%m-%dT%H:%M") + "*" * there.fold
 
 
 def convert(local: str, a: str, b: str) -> str:
     if len(local) == 10 or a == b:
         return local
-    return in_zone(datetime.fromisoformat(local).replace(tzinfo=ZoneInfo(a)), b)
+    return in_zone(datetime.fromtimestamp(absolute(local, a) * 60, UTC), b)
 
 
 def real(local: str, tz: str) -> bool:
     """Whether the clocks show this time."""
     return convert(local, tz, "UTC") and convert(convert(local, tz, "UTC"), "UTC", tz) == local
+
+
+def settled(local: str, tz: str) -> str:
+    """The time a clock shows for it, when it skips this one. A calendar service does so with the start and the end of
+    a single event each on its own (RFC 5545, 3.3.5); that both move together is the rule for our own records."""
+    return local if len(local) == 10 else convert(convert(local, tz, "UTC"), "UTC", tz)
 
 
 def risky(local: str) -> bool:
@@ -104,12 +126,14 @@ def risky(local: str) -> bool:
 
 
 def plus(local: str, by: timedelta) -> str:
-    out = datetime.fromisoformat(local) + by
+    if not by:
+        return local
+    out = datetime.fromisoformat(clean(local)) + by
     return out.date().isoformat() if len(local) == 10 else out.isoformat(timespec="minutes")
 
 
 def length(start: str, end: str) -> timedelta:
-    return datetime.fromisoformat(end) - datetime.fromisoformat(start)
+    return datetime.fromisoformat(clean(end)) - datetime.fromisoformat(clean(start))
 
 
 @lru_cache(20_000)
@@ -120,7 +144,7 @@ def pattern(rule: str, start: str, tz: str, first_counts: bool = True) -> tuple[
         return (start[:10],)
     parts = dict(p.split("=", 1) for p in rule.upper().removeprefix("RRULE:").split(";") if p)
     until, count = parts.pop("UNTIL", None), int(parts.pop("COUNT", 0))
-    begin = datetime.fromisoformat(start)
+    begin = datetime.fromisoformat(clean(start))
     stop = datetime.combine(LAST, datetime.min.time())
     if until:
         end = datetime.strptime(until[:8], "%Y%m%d")
@@ -159,10 +183,35 @@ def spans(rule: str, start: str, end: str, tz: str, first_counts: bool) -> dict[
 
 
 def span(start: str, end: str, tz: str) -> tuple[Any, Any]:
-    a, b = absolute(start, tz), absolute(end, tz)
-    if len(start) > 10 and b < a:  # the clocks skip the start and not the end
-        b = a + int(length(start, end).total_seconds()) // 60
+    """When it begins and ends: docs/family.md, "The nights the clocks change", 1 and 2."""
+    a = absolute(start, tz)
+    if len(start) == 10:
+        return a, absolute(end, tz)
+    later = length(clean(start), clean(convert(convert(start, tz, "UTC"), "UTC", tz)))
+    if later > timedelta():  # it is skipped: so much later, and the end with it
+        end = plus(end, later)
+    b = absolute(end, tz)
+    if b < a and twice(end, tz):  # an end that would else be before the start is the second
+        b = absolute(clean(end) + "*", tz)
+    if b < a:
+        b = a + max(0, int(length(start, end).total_seconds()) // 60)
     return a, b
+
+
+def settled_span(put: dict[str, Any], tz: str, to: str) -> tuple[str, str]:
+    a, b = (in_zone(datetime.fromtimestamp(x * 60, UTC), to) for x in span(put["start"], put["end"], tz))
+    return a, b
+
+
+def on_the_wall(a: Any, b: Any) -> tuple[str, str, int | None]:
+    """What the wall says of an event from one moment to another: the same, 3 and 4."""
+    if isinstance(a, str):
+        return a, b, None
+    start, end = (clean(in_zone(datetime.fromtimestamp(x * 60, UTC), HOME)) for x in (a, b))
+    real_length = timedelta(minutes=b - a)
+    if end < start:
+        end = plus(start, real_length)
+    return start, end, None if length(start, end) == real_length else b - a
 
 
 def clocks(tz: str) -> tuple[Any, ...]:
@@ -264,8 +313,9 @@ def read_hub(store: Store, key: str) -> Ev | None:
     f = store.get("events", key)
     if f is None:
         return None
-    e = Ev(key, f.get("title", ""), f.get("location", ""), f.get("notes", ""), f["start"], f["end"],
-           f.get("tz") or HOME, f.get("rrule", ""))  # fmt: skip
+    second = f.get("second", ())
+    e = Ev(key, f.get("title", ""), f.get("location", ""), f.get("notes", ""), f["start"] + "*" * ("start" in second),
+           f["end"] + "*" * ("end" in second), f.get("tz") or HOME, f.get("rrule", ""))  # fmt: skip
     there = pattern(e.rule, e.start, e.tz) if e.rule else ()
     for d, o in store.overrides(key).items():
         if d not in there:
@@ -281,7 +331,10 @@ def read_hub(store: Store, key: str) -> Ev | None:
             start = start[:10] if all_day else start if len(start) > 10 else start + "T00:00"
             same = all_day == (len(e.start) == 10)
             long = length(e.start, e.end) if same else DAY if all_day else timedelta(hours=1)
-            x["start"], x["end"] = start, o.get("end") or plus(start, long)
+            end = o.get("end") or plus(start, long)
+            if not all_day:
+                start, end = start + "*" * ("start" in o.get("second", ())), end + "*" * ("end" in o.get("second", ()))
+            x["start"], x["end"] = start, end
         e.dates[d] = x
     return e
 
@@ -349,7 +402,7 @@ def read_google(g: FakeGoogle, only: str = "") -> dict[str, Ev]:
             }
             if d:
                 e.dates[d] = x
-            else:
+            elif (o.get("date") or google_local(o, tz))[:10] <= LAST.isoformat():  # as far as the pattern is followed
                 e.strays.append(x)
     return out
 
@@ -392,13 +445,16 @@ def read_outlook(o: OutlookFake, only: str = "") -> dict[str, Ev]:
         all_day = x.data["isAllDay"]
         zone = TO_IANA[x.zone]
 
-        def text(at: datetime, tz: str, day: bool, to: str = HOME if all_day else zone) -> str:
-            return at.date().isoformat() if day else convert(at.isoformat(timespec="minutes"), tz, to)
+        def text(at: datetime, tz: str, day: bool, single: bool, to: str = HOME if all_day else zone) -> str:
+            if day:
+                return at.date().isoformat()
+            shown = at.isoformat(timespec="minutes")
+            return convert(settled(shown, tz) if single else shown, tz, to)
 
         start = x.start
         rule = graph_rule(x.recurrence["pattern"], x.recurrence["range"], start) if x.recurrence else ""
         e = Ev(i, x.data["subject"], x.data["location"]["displayName"], plain(x.data["body"]["content"]),
-               text(start, zone, all_day), text(x.end, zone, all_day), HOME if all_day else zone, rule,
+               text(start, zone, all_day, not rule), text(x.end, zone, all_day, not rule), HOME if all_day else zone, rule,  # noqa: E501
                first_counts=False)  # fmt: skip
         out[i] = e
         there = e.spans()
@@ -411,12 +467,12 @@ def read_outlook(o: OutlookFake, only: str = "") -> dict[str, Ev]:
                 "title": s.own.get("subject", x.data["subject"]),
                 "location": s.own.get("location", x.data["location"])["displayName"],
                 "notes": plain(s.own.get("body", x.data["body"])["content"]),
-                "start": text(s.start, TO_IANA[s.zone], day),
-                "end": text(s.end, TO_IANA[s.zone], day),
+                "start": text(s.start, TO_IANA[s.zone], day, True),
+                "end": text(s.end, TO_IANA[s.zone], day, True),
             }
             if d.isoformat() in there:
                 e.dates[d.isoformat()] = y
-            else:
+            elif d <= LAST:
                 e.strays.append(y)
     return out
 
@@ -468,10 +524,11 @@ def read_ics(i: str, text: str) -> Ev:
 
     def when(c: dict[str, Any], name: str, tz: str) -> str:
         at, zone = _ics_when(*c[name][0])
-        return convert(at, zone, tz) if zone else at
+        return convert(at if "RRULE" in c else settled(at, zone), zone, tz) if zone else at
 
     start, tz = _ics_when(*m["DTSTART"][0])
     tz = tz or HOME
+    start = start if "RRULE" in m or len(start) == 10 else settled(start, tz)
     e = Ev(i, *texts(m), start, when(m, "DTEND", tz), tz, m["RRULE"][0][1] if "RRULE" in m else "")
     if not e.rule:
         assert len(all_) == 1, text
@@ -481,12 +538,13 @@ def read_ics(i: str, text: str) -> Ev:
         for v in values.split(","):
             at, zone = _ics_when(props, v)
             at = convert(at, zone, tz) if zone else at
-            if at[10:] == start[10:] and at[:10] in there:
+            if clean(at)[10:] == clean(start)[10:] and at[:10] in there:
                 e.dates[at[:10]] = None
     for c in all_:
         if c is m:
             continue
-        d = when(c, "RECURRENCE-ID", tz)
+        at, zone = _ics_when(*c["RECURRENCE-ID"][0])
+        d = convert(at, zone, tz) if zone else at
         t = texts(c)
         x = {
             "title": t[0],
@@ -495,9 +553,9 @@ def read_ics(i: str, text: str) -> Ev:
             "start": when(c, "DTSTART", tz),
             "end": when(c, "DTEND", tz),
         }
-        if d[10:] == start[10:] and d[:10] in there:
+        if clean(d)[10:] == clean(start)[10:] and d[:10] in there:
             e.dates[d[:10]] = x
-        else:
+        elif d[:10] <= LAST.isoformat():
             e.strays.append(x)
     return e
 
@@ -506,6 +564,8 @@ def write_ics(e: Ev, uid: str, now: float, extra: str = "") -> str:
     stamp = datetime.fromtimestamp(now, UTC).strftime("%Y%m%dT%H%M%SZ")
 
     def when(name: str, at: str) -> str:
+        if "*" in at or (e.tz == "UTC" and len(at) > 10):  # the zone's name does not tell which of the two
+            return f"{name}:{convert(at, e.tz, 'UTC').replace('-', '').replace(':', '')}00Z"
         v = at.replace("-", "").replace(":", "")
         return f"{name};VALUE=DATE:{v}" if len(at) == 10 else f"{name};TZID={e.tz}:{v}00"
 
@@ -516,13 +576,14 @@ def write_ics(e: Ev, uid: str, now: float, extra: str = "") -> str:
         out += [f"DESCRIPTION:{_escape(x['notes'])}"] if x["notes"] else []
         return [*out, *([extra] if extra else []), "END:VEVENT"]
 
-    whole = {"title": e.title, "location": e.location, "notes": e.notes, "start": e.start, "end": e.end}
+    start, end = (clean(e.start), clean(e.end)) if e.rule else (e.start, e.end)
+    whole = {"title": e.title, "location": e.location, "notes": e.notes, "start": start, "end": end}
     more = [f"RRULE:{e.rule}"] if e.rule else []
-    more += [when("EXDATE", d + e.start[10:]) for d, x in sorted(e.dates.items()) if x is None]
+    more += [when("EXDATE", d + clean(e.start)[10:]) for d, x in sorted(e.dates.items()) if x is None]
     out = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Apple Inc.//macOS 15.0//EN", *event(whole, more)]
     for d, x in sorted(e.dates.items()):
         if x is not None:
-            out += event(x, [when("RECURRENCE-ID", d + e.start[10:])])
+            out += event(x, [when("RECURRENCE-ID", d + clean(e.start)[10:])])
     return "\r\n".join([*out, "END:VCALENDAR", ""])
 
 
@@ -551,6 +612,8 @@ class Maker:
 
     def day(self) -> date:
         x = self.r.random()
+        if self.gaps and x < 0.04:
+            return self.r.choice(NIGHTS)
         if x < 0.15:
             return date(2027, 3, 24) + timedelta(days=self.r.randrange(8))
         if x < 0.3:
@@ -564,8 +627,12 @@ class Maker:
     def span(self, day: date | None = None, all_day: bool | None = None) -> tuple[str, str]:
         while True:
             out = self._span(day, all_day)
-            if self.gaps or len(out[0]) == 10 or not any(risky(x) for x in out):
-                return out
+            if not self.gaps and len(out[0]) > 10 and any(risky(x) for x in out):
+                continue
+            start, end = (  # the second of the two, said so
+                x + "*" * (self.r.random() < 0.4) if self.gaps and any(twice(x, z) for z in ZONES) else x for x in out
+            )
+            return start, end
 
     def _span(self, day: date | None, all_day: bool | None) -> tuple[str, str]:
         day = day or self.day()
@@ -574,6 +641,8 @@ class Maker:
         if all_day:
             return day.isoformat(), (day + timedelta(days=self.r.choice((1, 1, 1, 2, 3)))).isoformat()
         hour = self.r.choice((0, 1, 2, 3, 7, 9, 12, 16, 17, 18, 20, 23))
+        if self.gaps and day in NIGHTS:
+            hour = self.r.choice((0, 1, 1, 2, 2, 2, 3, hour))
         start = f"{day}T{hour:02}:{self.r.choice((0, 0, 15, 30)):02}"
         return start, plus(start, timedelta(minutes=self.r.choice((0, 15, 30, 60, 60, 90, 120, 600))))
 
@@ -664,6 +733,13 @@ class Wall:
         if not self.away and r.random() < 0.8 and not self.outbox:
             self.look()
         if op := self.make():
+            put = op.get("set", {})
+            f = self.events.get(op["key"], {}) if op["coll"] == "events" else {}
+            again = [k for k in ("start", "end") if "*" in (put.get(k) or "")]
+            for k in again:
+                put[k] = clean(put[k])
+            if again and not put.get("rrule", f.get("rrule")):  # a series has none, a date of it can
+                put["second"] = again
             self.n += 1
             self.outbox.append({"id": f"{self.name}-{self.n}", "base": self.base, **op})
         if not self.away:
@@ -841,6 +917,7 @@ class There:
         e = Ev("", f"{self.h.mark()} {self.m.words()}", self.r.choice(("", self.m.words())), notes, start, end, tz)
         if self.r.random() < 0.55:
             e.rule = self.m.rfc(self.m.rule(start), start, tz)
+            e.start, e.end = clean(start), clean(end)
         return e
 
     def some(self, e: Ev, day: str | None) -> dict[str, Any]:
@@ -861,12 +938,15 @@ class There:
         y = r.random()
         if y < 0.4:  # another time of day
             start, end = self.m.span(date.fromisoformat(e.start[:10]), len(e.start) == 10)
+            start, end = (clean(start), clean(end)) if e.rule else (start, end)
             return out | {"start": start, "end": end, "tz": e.tz, "rule": e.rule}
         if y < 0.5 and len(e.start) > 10:
             return out | {"start": e.start, "end": e.end, "tz": r.choice(ZONES), "rule": e.rule}
         start, end = self.m.span()
         tz = e.tz if r.random() < 0.7 else r.choice(ZONES)
-        return out | {"start": start, "end": end, "tz": tz, "rule": "new" if e.rule or r.random() < 0.3 else ""}
+        rule = "new" if e.rule or r.random() < 0.3 else ""
+        start, end = (clean(start), clean(end)) if rule else (start, end)
+        return out | {"start": start, "end": end, "tz": tz, "rule": rule}
 
     def locked(self, i: str) -> bool:
         return False
@@ -917,6 +997,11 @@ class InGoogle(There):
         for k in ("start", "end"):
             if k in put:
                 v, day = put[k], len(put[k]) == 10
+                if "*" in put["start"] + put["end"]:  # with its offset
+                    at = datetime.fromtimestamp(span(put["start"], put["end"], tz)[k == "end"] * 60, ZoneInfo(tz))
+                    at = at.isoformat()
+                    out[k] = {"dateTime": at, "timeZone": tz, "date": None}
+                    continue
                 out[k] = {"date": v, "dateTime": None, "timeZone": None} if day else {"dateTime": v + ":00", "timeZone": tz, "date": None}  # fmt: skip # noqa: E501
         return out
 
@@ -930,9 +1015,12 @@ class InGoogle(There):
 
     def create(self, e: Ev) -> str:
         more = {"recurrence": [f"RRULE:{e.rule}"]} if e.rule else {}
-        return self.g.person.add(
-            e.title, e.start, e.end, e.tz, location=e.location, description=self.html(e.notes), **more
+        i = self.g.person.add(
+            e.title, clean(e.start), clean(e.end), e.tz, location=e.location, description=self.html(e.notes), **more
         )
+        if "*" in e.start + e.end:
+            self.g.person.edit(i, **self.body({"start": e.start, "end": e.end}, e.tz))
+        return i
 
     def change(self, e: Ev, put: dict[str, Any]) -> None:
         tz = put.get("tz", e.tz)
@@ -1015,6 +1103,10 @@ class InOutlook(There):
         for k in ("start", "end"):
             if k in put:
                 day = len(put[k]) == 10
+                if "*" in put["start"] + put["end"]:
+                    out[k] = {"dateTime": settled_span(put, tz, "UTC")[k == "end"] + ":00", "timeZone": "UTC"}
+                    out["isAllDay"] = False
+                    continue
                 out[k] = {"dateTime": put[k] + ("T00:00:00" if day else ":00"), "timeZone": TO_WINDOWS[tz]}
                 out["isAllDay"] = day
         return out
@@ -1315,6 +1407,19 @@ class Oracle:
                 out.append(("back", mark, "deleted in an earlier round"))
         return out
 
+    @staticmethod
+    def _cut_short(parts: dict[str, list[Said]], want: Any, got: Any) -> bool:
+        """Whether the series only begins later than said because people cancelled each of its dates until then. What
+        there is to see is the same, and `compare` looks at that."""
+        if not want[0] or not got[0] or isinstance(want[0][0], str) or want[1] != got[1] or not got[2]:
+            return False
+        before = [d for d in want[2] if d < got[2][0]]
+        return (
+            want[2][len(before) :] == got[2]
+            and want[0][1] - want[0][0] == got[0][1] - got[0][0]
+            and all(f"{d} gone" in parts and parts[f"{d} gone"][-1].after for d in before)
+        )
+
     def _parts(self, mark: str, e: Ev) -> Iterator[tuple[str, str, str]] | list[tuple[str, str, str]]:
         out, now = [], e.said()
         parts = self.said.get(mark, {})
@@ -1355,6 +1460,8 @@ class Oracle:
                     if want is None or got is None:  # as the series has it
                         base = e.spans()[day] if name == "time" else now[name]
                         want, got = want or base, got or base
+            if part == "time" and got != want and self._cut_short(parts, want, got):
+                continue
             if got != want:
                 out.append(("edit lost", mark, f"{part} is {got!r}, not {want!r}: {edits}"))
         return out
@@ -1907,19 +2014,15 @@ class House:
         first = FIRST + timedelta(days=self.r.randrange(500))
         last = first + timedelta(days=60)
         shown = Counter(
-            (e["start"], e["end"], e["title"], e["location"], e["notes"])
+            (e["start"], e["end"], e["title"], e["location"], e["notes"], e.get("minutes"))
             for e in View(self.store, self.clock).read(first, last)["events"]
         )
-
-        def local(x: Any) -> str:
-            return x if isinstance(x, str) else in_zone(datetime.fromtimestamp(x * 60, UTC), HOME)
-
-        want: Counter[tuple[str, ...]] = Counter()
+        want: Counter[tuple[Any, ...]] = Counter()
         for e in hub:
             for a, b, *texts in e.occurrences():
-                a, b = local(a), local(b)
+                a, b, minutes = on_the_wall(a, b)
                 if a[:10] < last.isoformat() and (b[:10] if b[11:] != "00:00" else b[:10] + " ") > first.isoformat():
-                    want[a, b, *texts] += 1
+                    want[a, b, *texts, minutes] += 1
         edge = {first.isoformat(), last.isoformat()}  # which side of midnight counts is the wall's affair
         less = [x for x in (want - shown).elements() if not {x[0][:10], x[1][:10]} & edge]
         more = [x for x in (shown - want).elements() if not {x[0][:10], x[1][:10]} & edge]
