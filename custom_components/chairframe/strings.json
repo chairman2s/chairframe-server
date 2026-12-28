@@ -26,16 +26,62 @@
         "data": {
           "frame_token": "Access code (the frame's control page password)"
         }
+      },
+      "family": {
+        "title": "The family calendar",
+        "description": "This server has a family calendar. Home Assistant can show and change its events and lists, once a person has let it in.",
+        "menu_options": {
+          "calendar": "Use the family calendar",
+          "without": "Go on without it"
+        }
+      },
+      "calendar": {
+        "title": "The family calendar",
+        "description": "Type this code on a screen or phone that has the family calendar ({url}), under **Let a screen in**:\n\n# {code}\n\nThen press Submit here. The code works for ten minutes."
       }
     },
     "error": {
       "cannot_connect": "Cannot reach ChairFrame-Server at that address.",
       "cannot_connect_frame": "Cannot reach the frame at that address.",
-      "invalid_auth": "The frame refused that access code."
+      "invalid_auth": "The frame refused that access code.",
+      "not_let_in_yet": "The code has not been typed on a screen yet.",
+      "code_too_old": "That code was too old. This is a new one."
     },
     "abort": {
       "already_configured": "This server is set up already.",
-      "reauth_successful": "The access code works again."
+      "reauth_successful": "The access code works again.",
+      "no_calendar": "The family calendar is not set up on this server yet: open /family there first.",
+      "cannot_connect": "Cannot reach the family calendar on ChairFrame-Server."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "The family calendar",
+        "menu_options": {
+          "calendar": "Let Home Assistant in again",
+          "forget": "Stop using the family calendar"
+        }
+      },
+      "calendar": {
+        "title": "The family calendar",
+        "description": "Type this code on a screen or phone that has the family calendar ({url}), under **Let a screen in**:\n\n# {code}\n\nThen press Submit here. The code works for ten minutes."
+      }
+    },
+    "error": {
+      "not_let_in_yet": "The code has not been typed on a screen yet.",
+      "code_too_old": "That code was too old. This is a new one.",
+      "cannot_connect": "Cannot reach ChairFrame-Server."
+    },
+    "abort": {
+      "no_calendar": "The family calendar is not set up on this server yet: open /family there first.",
+      "cannot_connect": "Cannot reach the family calendar on ChairFrame-Server."
+    }
+  },
+  "issues": {
+    "not_let_in": {
+      "title": "The family calendar does not let Home Assistant in any more",
+      "description": "It was taken away under the calendar's screens and phones. To use the calendar again: Settings, Devices & services, ChairFrame, Configure. The frames go on as before."
     }
   },
   "entity": {

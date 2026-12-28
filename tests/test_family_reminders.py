@@ -284,6 +284,31 @@ def test_not_when_it_is_no_longer_true(home, why):
     assert home.told() == []
 
 
+def test_one_is_enough_when_several_are_late(home):
+    home.event(remind=[20, 15, 1])
+    home.until("2026-12-28T16:39")
+    home.restart(away=7 * 60)
+    home.until("2026-12-28T16:50")
+    assert home.told() == [("Football", "17:00")]
+    home.until("2026-12-28T17:30")
+    assert len(home.told()) == 2
+
+
+def test_a_dark_screen_keeps_only_the_last(home):
+    home.event(remind=[60, 30, 15])
+    home.event("other", title="Choir", remind=[20])
+    wall = home.screens["wall"]
+    wall.on = False
+    home.until("2026-12-28T16:50")
+    assert [n.title for n in wall.notes.waiting()] == ["Choir", "Football"]
+    home.restart()
+    wall = home.screens["wall"]
+    assert not wall.notes.waiting()
+    wall.on = True
+    home.until("2026-12-28T17:30")
+    assert sorted(t for t, _ in home.told()) == ["Football"]  # the other was more than ten minutes late by then
+
+
 def test_a_full_queue(home):
     wall = home.screens["wall"]
     for i in range(5):

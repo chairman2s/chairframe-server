@@ -48,6 +48,7 @@ def mock_server(aioclient_mock, *others, status=EXIBEL_STATUS):
     # last: an address without a query also answers for one with a query
     aioclient_mock.get(f"{SERVER}/api/ui/status", json=STATUS)
     aioclient_mock.get(f"{SERVER}/api/ui/devices", json={"devices": [EO1_VIEW, *others]})
+    aioclient_mock.get(f"{SERVER}/api/family/hello", json={"set_up": False, "known": False})
 
 
 def mock_all(aioclient_mock, frame=FRAME):

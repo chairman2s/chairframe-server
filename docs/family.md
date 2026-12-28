@@ -19,6 +19,7 @@ This file is the contract between the parts. Where the code and this file disagr
 | One file per service | `family/caldav.py` (its text form: `family/ical.py`), `family/google.py`, `family/outlook.py` |
 | Linking a calendar | `family/accounts_api.py` |
 | Who may open it | `family/access.py` |
+| History, backup, reminders | `family/history.py`, `backup.py`, `reminders.py`; HTTP: `records_api.py`; see [`family-more.md`](family-more.md) |
 | HTTP | `family/api.py`: `router(...)`, included by `app.py` |
 | Reading a school note | `family/ocr.py` (picture → text), `static/family/notes.js` (text → dates) |
 | The e-ink page | `family/eink.py`; it and the other screens: [`family-screens.md`](family-screens.md) |

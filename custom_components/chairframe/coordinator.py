@@ -6,7 +6,7 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -15,6 +15,9 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .api import AuthError, Eo1Error, Frame, NotFound, Server
 from .const import DOMAIN, EO1, FRAME_INTERVAL_S, LANDSCAPE, SERVER_INTERVAL_S
+
+if TYPE_CHECKING:
+    from .family import FamilyCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -25,6 +28,7 @@ class Eo1Data:
     server_coordinator: ServerCoordinator
     frame: Frame | None = None
     frame_coordinator: FrameCoordinator | None = None
+    family: FamilyCoordinator | None = None  # the family calendar, when it has let us in
 
 
 type Eo1ConfigEntry = ConfigEntry[Eo1Data]

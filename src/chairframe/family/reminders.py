@@ -97,6 +97,7 @@ class Reminders:
         self._events: list[tuple[str, str, dict[str, Any], recur.Expanded]] = []
         # (reminder, frame) that wait on a frame -> its time, and what it says there
         self._posted: dict[tuple[str, str], tuple[float, str]] = {}
+        self._waits_for: dict[str, tuple[str, str]] = {}  # those reminders -> the occurrence and its start
         self._bell, self._stopping = threading.Event(), threading.Event()
         self._thread: threading.Thread | None = None
         with store.transaction() as db:
@@ -170,7 +171,12 @@ class Reminders:
             told = set(db.execute("SELECT key, frame FROM reminded WHERE at > ?", (now - 2 * LATE,)).fetchall())
         todo = [(r, frame) for r in due for frame in frames.values() if (r.key, frame.id) not in told]
         missing = False
+        newest = {(r.id, r.start): r for r in due}  # by time: the last one counts
         for r, frame in todo:
+            if newest[r.id, r.start] is not r:  # two of one event, both late: one is enough
+                with self._store.transaction() as db:
+                    db.execute("INSERT OR REPLACE INTO reminded VALUES (?, ?, ?, 1)", (r.key, frame.id, r.at))
+                continue
             text = self._text(r, now)
             # Written down first: a server that dies between the two has told nobody, and tells it when it is back.
             with self._store.transaction() as db:
@@ -178,11 +184,23 @@ class Reminders:
                 db.execute("INSERT OR REPLACE INTO reminded VALUES (?, ?, ?, 0)", (r.key, frame.id, r.at))
             if frame.post(_tag(r.key), r.title or "…", text, SHOWN_SECONDS):
                 self._posted[r.key, frame.id] = (r.at, r.title + "\n" + text)
+                self._instead_of_earlier(r, frame)
             else:
                 missing = True
                 with self._store.transaction() as db:
                     db.execute("DELETE FROM reminded WHERE key = ? AND frame = ?", (r.key, frame.id))
         return missing
+
+    def _instead_of_earlier(self, r: Reminder, frame: Frame) -> None:
+        """An earlier one of the same event still waits for the screen: now there is no use in it."""
+        for key, id_ in list(self._posted):
+            if id_ == frame.id and key != r.key and self._waits_for.get(key) == (r.id, r.start):
+                frame.clear(_tag(key))
+                del self._posted[key, id_]
+                with self._store.transaction() as db:
+                    db.execute("UPDATE reminded SET shown = 1 WHERE key = ? AND frame = ?", (key, id_))
+        self._waits_for = {k: v for k, v in self._waits_for.items() if any(k == key for key, _ in self._posted)}
+        self._waits_for[r.key] = (r.id, r.start)
 
     def _look_after(self, frames: dict[str, Frame], now: float) -> None:
         """Those that wait on a frame, because its screen is off or another is showing."""
