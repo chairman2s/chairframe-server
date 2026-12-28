@@ -83,5 +83,6 @@
   $("need").innerHTML = STATUS.need.map(([a, b]) => `<li><strong>${esc(a)}</strong>${esc(b)}</li>`).join("");
   $("checks").innerHTML = STATUS.checks.map(([a, ok, b]) => `<li><strong>${esc(a)}</strong><em class="${ok ? "" : "no"}">${ok ? "Passed" : "Not yet"}</em> ${esc(b)}</li>`).join("");
   $("pretend").innerHTML = STATUS.pretend.map(([a, b]) => `<li><strong>${esc(a)}</strong>${esc(b)}</li>`).join("");
+  $("next").innerHTML = STATUS.next.map((a) => `<li>${esc(a)}</li>`).join("");
   $("foot").textContent = STATUS.updated;
 }

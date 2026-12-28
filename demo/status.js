@@ -3,10 +3,17 @@ const STATUS = {
   updated: "Updated 28 December 2026. The code is on the branch claude/amazing-babbage-cbj2dj of chairframe-server. No connection to Skylight, Google, Microsoft or Apple.",
   need: [
     ["May phones and screens be let in with a code?", "The photos have no login today. A calendar shows when a house is empty, so I built it so that each phone scans a code once. Say so if you want it open to everyone on the home network."],
-    ["Test accounts at Google, Microsoft and Apple", "One calendar account at each, with no real family in it, and a developer registration at Google and Microsoft in your name. Both are free. Google also wants a web address you own (about $10 a year) with a home page and a privacy page, and a review that can take ten days; before it, only 100 people can connect. Without these, sync with them is only tested against stand-ins."],
+    ["Test accounts at Google, Microsoft and Apple", "One calendar account at each, with no real family in it, and a free developer registration at Google and Microsoft in your name. Without them, sync with them is only tested against stand-ins."],
     ["Real school notes", "Ten or more in Norwegian and English, with names covered. They go to a separate tester; I only hear pass or fail."],
-    ["A touch screen on a wall, and two or three families", "For the one-week run on 1 GB of memory, and for timing a first setup without help."],
-    ["Where it is sold", "A seller account that handles the $49 and the tax, such as Paddle, Polar or Google Play. They take about $3 to $7 of each sale."]
+    ["A touch screen on a wall, and two or three families", "For the one-week run on 1 GB of memory, and for timing a first setup without help."]
+  ],
+  next: [
+    "Month and day views, search, and a dark look at night",
+    "Weather, public holidays, birthdays and countdowns in the week",
+    "Reminders on the wall, and to phones through Home Assistant",
+    "Calendars by link, such as a football club's",
+    "Recipes, chores in turn, lists sorted by shelf, and messages on the wall",
+    "A history where anything can be put back, and a backup in one file"
   ],
   checks: [
     ["This page on wall, phone, TV and e-ink", true, "Opened and used in a desktop browser at each size."],
