@@ -12,23 +12,29 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import logging
 import re
 import secrets
 import threading
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException, Request
 from fastapi.responses import Response
 
+from . import outside
 from .store import Store
+
+log = logging.getLogger(__name__)
 
 COOKIE, ASK_COOKIE = "chairframe_family", "chairframe_ask"
 COOKIE_SECONDS = 400 * 86_400  # the most a browser keeps one
 RENEW_SECONDS = 30 * 86_400
 CODE_SECONDS = 600
+TAKEN_OUT = "family-taken-out.json"
 _EINK = "eink:"  # before the hash of an e-ink frame's token: no cookie can have such a hash
 TRIES = 20  # wrong codes from one address in CODE_SECONDS
 ALL_TRIES = 500  # and from everywhere
@@ -56,6 +62,17 @@ class _Ask:
     secret: str  # the hash of what the asking screen holds: the code itself is there for everyone to see
     address: str
     token: str = ""  # its cookie, once somebody has let it in
+
+
+def taken_out(path: Path) -> set[str]:
+    """The hashes of all that were ever taken out. Beside the database, so that no older copy lets one in again."""
+    if not path.exists():
+        return set()
+    hashes = (outside.kept(path) or {}).get("hashes")
+    if not isinstance(hashes, list):
+        log.error("%s cannot be read: look under Screens and phones for some that were taken out", path)
+        return set()
+    return {h for h in hashes if isinstance(h, str)}
 
 
 @dataclass(slots=True)
@@ -140,7 +157,11 @@ class Access(Door):
                 " renewed REAL NOT NULL)"
             )
             rows = db.execute("SELECT hash, id, name, added, seen, renewed FROM devices").fetchall()
-        self._devices = {h: Device(*rest, eink=h.startswith(_EINK)) for h, *rest in rows}
+            # A copy from before one was taken out has it still.
+            self._out = store.path.with_name(TAKEN_OUT)
+            out = taken_out(self._out)
+            db.executemany("DELETE FROM devices WHERE hash = ?", [(h,) for h, *_ in rows if h in out])
+        self._devices = {h: Device(*rest, eink=h.startswith(_EINK)) for h, *rest in rows if h not in out}
 
     # ---- one of ours? ----
 
@@ -217,6 +238,8 @@ class Access(Door):
         d = Device(secrets.token_hex(6), plain_name(name), now, now, now, h.startswith(_EINK))
         with self.store.transaction() as db:
             db.execute("INSERT INTO devices VALUES (?, ?, ?, ?, ?, ?)", (d.id, h, d.name, now, now, now))
+            if h in (out := taken_out(self._out)):  # an e-ink frame that is let in again
+                outside.keep(self._out, {"hashes": sorted(out - {h})})
         self._devices[h] = d
 
     def renew(self, response: Response, request: Request) -> None:
@@ -238,6 +261,7 @@ class Access(Door):
             if not others and not self.open and not self._devices[found[0]].eink:
                 raise HTTPException(409, "this is the only one: without it nobody could get in")
             with self.store.transaction() as db:
+                outside.keep(self._out, {"hashes": sorted(taken_out(self._out) | set(found))})
                 db.execute("DELETE FROM devices WHERE id = ?", (id_,))
             for h in found:
                 del self._devices[h]

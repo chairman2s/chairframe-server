@@ -38,6 +38,10 @@ class Screen:
     def waiting(self, tag):
         return any(n.tag == tag for n in self.notes.waiting())
 
+    def showing(self, tag):
+        n = self.notes.showing()
+        return n is not None and n.tag == tag
+
     def clear(self, tag):
         self.notes.clear(tag)
 
@@ -388,6 +392,24 @@ def test_the_thread_wakes_for_an_edit(tmp_path):
     finally:
         home.reminders.stop()
         home.store.close()
+
+
+def test_one_on_the_screen_goes_with_its_event(tmp_path):
+    home = Home(tmp_path)
+    wall = home.screens["wall"]
+    for key, change in (("gone", {"delete": True}), ("moved", {"set": {"start": "2026-12-28T20:00"}}), ("same", None)):
+        home.event(key)
+        home.clock.t = at("2026-12-28T16:45")
+        home.reminders.step()
+        wall.look()
+        home.clock.advance(20)
+        home.reminders.step()
+        assert wall.notes.showing()
+        if change:
+            home.do("events", key, **change)
+        home.reminders.step()
+        assert bool(wall.notes.showing()) == (change is None), key
+    home.store.close()
 
 
 def test_over_http(tmp_path):

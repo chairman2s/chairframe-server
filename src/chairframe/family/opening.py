@@ -33,7 +33,7 @@ from fastapi.responses import HTMLResponse, Response
 from starlette.routing import BaseRoute, Match
 from starlette.types import Receive, Scope, Send
 
-from .access import COOKIE, Door, _hash
+from .access import COOKIE, TAKEN_OUT, Door, _hash, taken_out
 from .store import copies
 
 log = logging.getLogger(__name__)
@@ -148,12 +148,14 @@ class Opening:
     # ---- going back ----
 
     def _knows(self, path: Path, request: Request) -> bool:
-        """Whether whoever asks was let in when this copy was made."""
+        """Whether whoever asks was let in when this copy was made, and not taken out since."""
         try:
             with closing(_read_only(path)) as db:
                 if self._open:
                     return True
                 token = _hash(request.cookies.get(COOKIE, ""))
+                if token in taken_out(self._dir / TAKEN_OUT):
+                    return False
                 return db.execute("SELECT 1 FROM devices WHERE hash = ?", (token,)).fetchone() is not None
         except sqlite3.Error:
             return False
@@ -161,10 +163,13 @@ class Opening:
     def _mine(self, request: Request) -> list[Path]:
         return [p for p in self._copies() if self._knows(p, request)]
 
-    def go_back(self, request: Request, name: str) -> None:
+    def go_back(self, request: Request, name: str) -> bool:
+        """Whether it had been done already."""
         with self._lock:
+            if self._done(request):
+                return True
             path = next((p for p in self._mine(request) if p.stem == name), None)
-            if self.family or path is None:
+            if path is None:
                 raise HTTPException(404, "there is no such copy, or this screen had not been let in then")
             part = self._file.with_suffix(".part")
             part.unlink(missing_ok=True)
@@ -183,10 +188,13 @@ class Opening:
             part.replace(self._file)
             log.warning("the family calendar goes back to %s", path.name)
             self._reopen()
+            return False
 
-    def begin_anew(self, request: Request) -> None:
+    def begin_anew(self, request: Request) -> bool:
         with self._lock:
-            if self.family or not self._mine(request):
+            if self._done(request):
+                return True
+            if not self._mine(request):
                 raise HTTPException(401, "only a screen that had been let in can do this")
             self._lay_aside()
             folder = self._dir / "family-backups"
@@ -197,6 +205,16 @@ class Opening:
             log.warning("a new family calendar; the copies of the one before are in %s", earlier)
             self._anew()
             self._reopen()
+            return False
+
+    def _done(self, request: Request) -> bool:
+        """The calendar is there: someone else was quicker, or pressed twice."""
+        if self.family is None:
+            return False
+        access = self.family.access
+        if access.set_up and not access.open and access.device(request) is None:
+            raise HTTPException(401, "the calendar is back already, but this screen has not been let in")
+        return True
 
     def _reopen(self) -> None:
         self.why = ""
@@ -239,18 +257,18 @@ class Opening:
             if not isinstance(body, dict) or not (isinstance(body.get("copy"), str) or body.get("new") is True):
                 raise HTTPException(422, "copy: the name of one, or new: true")
 
-            def do() -> None:
+            def do() -> bool:
+                """Whether someone else had done it already."""
                 try:
                     if body.get("new") is True:
-                        self.begin_anew(request)
-                    else:
-                        self.go_back(request, body["copy"])
+                        return self.begin_anew(request)
+                    return self.go_back(request, body["copy"])
                 except OSError as e:
                     log.error("the family calendar could not be put back: %s", e)
                     raise HTTPException(503, "the server could not do it: is its disk full?") from None
 
-            await run_in_threadpool(do)
-            return Response('{"ok":true}', media_type="application/json", headers=_NO_STORE)
+            out = {"ok": True, "already": await run_in_threadpool(do)}
+            return Response(json.dumps(out), media_type="application/json", headers=_NO_STORE)
 
         @api.get("/family{rest:path}")
         def page(request: Request, rest: str) -> Response:
@@ -287,7 +305,9 @@ class _Way(BaseRoute):
             await send(message)
 
         try:
-            await (o.family.router if o.family else o._closed)(scope, receive, sending)
+            # /recover is asked again by whoever pressed a moment after another one did.
+            here = o.family and scope["path"] != "/api/family/recover"
+            await (o.family.router if here else o._closed)(scope, receive, sending)
         except sqlite3.Error as e:
             log.exception("the family calendar's file")
             if begun:

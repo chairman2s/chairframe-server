@@ -86,6 +86,10 @@ class Frame(Protocol):
         """It has not been on the screen yet."""
         ...
 
+    def showing(self, tag: str) -> bool:
+        """It is on the screen now."""
+        ...
+
     def clear(self, tag: str) -> None: ...
 
 
@@ -99,6 +103,7 @@ class Reminders:
         self._events: list[tuple[str, str, dict[str, Any], recur.Expanded]] = []
         # (reminder, frame) that wait on a frame -> its time, and what it says there
         self._posted: dict[tuple[str, str], tuple[float, str]] = {}
+        self._on: dict[tuple[str, str], float] = {}  # those that are on a screen now -> their time
         self._waits_for: dict[str, tuple[str, str]] = {}  # those reminders -> the occurrence and its start
         self._bell, self._stopping = threading.Event(), threading.Event()
         self._thread: threading.Thread | None = None
@@ -218,11 +223,12 @@ class Reminders:
         self._waits_for[r.key] = (r.id, r.start)
 
     def _look_after(self, frames: dict[str, Frame], now: float) -> None:
-        """Those that wait on a frame, because its screen is off or another is showing."""
-        if not self._posted:
+        """Those that wait on a frame, because its screen is off or another is showing, and those that it shows."""
+        if not self._posted and not self._on:
             return
-        first = min(at for at, _ in self._posted.values())
-        due = {r.key: r for r in self.between(first - 1, now) if now < max(r.at + LATE, r.until)}
+        first = min([at for at, _ in self._posted.values()] + list(self._on.values()))
+        there = {r.key: r for r in self.between(first - 1, now)}
+        due = {key: r for key, r in there.items() if now < max(r.at + LATE, r.until)}
         done, dropped = [], []
         for (key, id_), (at, said) in list(self._posted.items()):
             frame, r = frames.get(id_), due.get(key)
@@ -235,6 +241,15 @@ class Reminders:
                     self._posted[key, id_] = (at, text)
                 continue
             done.append((key, id_))
+            self._on[key, id_] = at
+        for key, id_ in list(self._on):  # until it is over; at once when the event was deleted or moved
+            frame = frames.get(id_)
+            on = frame is not None and frame.showing(_tag(key))
+            if frame and on and key not in there:
+                frame.clear(_tag(key))
+                on = False
+            if not on:
+                del self._on[key, id_]
         for one in done + dropped:
             del self._posted[one]
         if done or dropped:

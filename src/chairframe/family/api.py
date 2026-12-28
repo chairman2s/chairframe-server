@@ -296,7 +296,11 @@ def router(
 
     @api.delete("/api/family/devices/{id_}", dependencies=ours)
     def take_out(id_: str) -> Response:
-        access.take_out(id_)
+        try:
+            access.take_out(id_)
+        except OSError as e:
+            log.error("a screen could not be taken out: %s", e)
+            raise HTTPException(503, "the server could not save it: is its disk full?") from None
         return _json({"ok": True})
 
     # ---- a school note ----
@@ -466,6 +470,7 @@ class Family:
     ) -> None:
         self.store = Store(data_dir / "family.sqlite3", clock=clock, durable=durable)
         try:
+            self.store.mend()
             self.access = Access(self.store, open_=open_, hosts=hosts, clock=clock)
             sync = _part("sync")
             self.syncer = sync.Syncer(self.store, data_dir) if sync else None

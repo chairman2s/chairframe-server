@@ -96,4 +96,5 @@ The store writes down every edit, whoever made it: the revision, the time, the d
   **Whoever tells people keeps the keys it has told, and tells each once.** `at` is in Unix seconds; `start` as in `/view`.
 - On frames, only those that show photos **and where someone who was let in turned them on** get one in their queue, for 2 minutes: [everyone on the network can read it there](family.md#what-a-guest-sees); a wall that only shows the calendar has the strip. One that waits for a dark screen follows the event: it changes
   with it, and goes when the event is moved, deleted or has begun, or when the next reminder of the same event comes.
+- One that is on a frame's screen goes when its event is deleted or moved: at once here, on the frame when it asks next (10 s at most).
 - What was shown is written down within a second. Only a power cut in that second can make one come twice.

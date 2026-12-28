@@ -794,6 +794,10 @@ def create_app(
         def waiting(self, tag: str) -> bool:
             return any(n.tag == tag for n in self._d.player.notes.waiting())
 
+        def showing(self, tag: str) -> bool:
+            note = self._d.player.notes.showing()
+            return note is not None and note.tag == tag
+
         def clear(self, tag: str) -> None:
             self._d.player.notes.clear(tag)
             self._d.player.note_changed()

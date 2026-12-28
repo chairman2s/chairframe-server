@@ -386,6 +386,17 @@ class Store:
                 return said
         return {"rev": self._rev}  # it was done; what was said of it is damaged
 
+    def mend(self) -> None:
+        """Items whose list is not there were taken once and never shown: their lists come back."""
+        with self.transaction():
+            lists = self._data["lists"]
+            lost = {r.fields["list"] for r in self._data["items"].values() if not r.gone}
+            lost = {k for k in lost if k not in lists or lists[k].gone}
+            if lost:
+                with self.work("server") as work:
+                    for key in sorted(lost):
+                        work.shelter("lists", key, self._rev)
+
     @contextmanager
     def work(self, client: str, who: str = "") -> Iterator[_Work]:
         """One edit under one revision, made with `write` of whole records, which must be good ones."""
@@ -594,6 +605,9 @@ class _Work:
         self.rev = store._rev + 1
         self.new: dict[tuple[str, str], Record] = {}
         self.splits: list[tuple[str, str, str]] = []
+        # A linked calendar is merged with what is here, and tells its dates before or after their event: what it writes
+        # is not somebody's text that could get lost, and must bring back nothing by itself.
+        self.merging = client.startswith("sync:")
         self.kept = False  # a delete that gave way to an edit
 
     def find(self, coll: str, key: str) -> Record | None:
@@ -674,25 +688,54 @@ class _Work:
                 if old and not old.gone and before.keys() - {"cancelled"} and not old.seen(base, self.client):
                     self.kept = True  # taking one date away is a delete, and an edit beats it
                     return
-            elif others and "cancelled" not in new and old and not old.seen(base, self.client):
+            elif others and "cancelled" not in new and not (self.merging and (not old or old.seen(base, self.client))):
                 new = new | {"cancelled": None}
+            if event is None and not others and not self.merging:
+                return  # there is nothing to take away
         elif coll == "done":
             new = self.done(key, before, new)
         elif coll == "spent":
             new = self.taken(key, before if old and not old.gone else {}, new)
+        elif coll == "meals" and (to := new.get("recipe")) and not (before | new).get("title"):
+            there = self.lives("recipes", to)
+            if not there:  # nothing of the dinner would be seen
+                raise Bad("recipe: there is no such recipe", "gone", field="recipe")
         out = f.whole(coll, before, new, self.household())
         if coll == "overrides" and out.get("cancelled") is False:
             del out["cancelled"]
         self.write(coll, key, out)
         if old and old.gone:
             self.revive_under(coll, key, old.gone)
-        only_away = coll == "overrides" and new.get("cancelled")
-        if coll in ("overrides", "items") and not only_away:
-            parent = ("events", key[:-11]) if coll == "overrides" else ("lists", out["list"])
-            above = self.find(*parent)
-            if above and above.gone and not above.seen(base, self.client):
-                self.write(*parent, above.fields)
-                self.revive_under(*parent, above.gone)
+        if coll == "items":
+            self.shelter("lists", out["list"], base)
+        elif coll == "overrides" and not new.get("cancelled"):
+            above = self.find("events", key[:-11])
+            if self.merging and (above is None or not above.gone or above.seen(base, self.client)):
+                return
+            self.shelter("events", key[:-11], base)
+            if self.merging:
+                return
+            above = self.find("events", key[:-11])
+            if above is None or not above.fields.get("rrule") or not recur.occurs_on(above.fields, key[-10:]):
+                raise Bad("key: the event is not on this date any more", "no_date", field="key")
+
+    def lives(self, coll: str, key: str) -> bool:
+        return (r := self.find(coll, key)) is not None and not r.gone
+
+    def shelter(self, coll: str, key: str, base: int | None = None) -> None:
+        """What was just written belongs to this, and is seen only with it (docs/family.md, What belongs to something).
+        A deleted one comes back: with all that went with it, or alone when the client knew that it was deleted. A list
+        that was never here, as after going back to a copy, is made."""
+        above = self.find(coll, key)
+        if above is None:
+            if coll == "events":
+                raise Bad("key: no such event", "gone", field="key")
+            title = {"nb": "Liste"}.get(self.store.settings()["lang"], "List")
+            self.write(coll, key, f.whole(coll, {}, {"title": title}, self.household()))
+        elif above.gone:
+            self.write(coll, key, above.fields)
+            if not above.seen(base, self.client):
+                self.revive_under(coll, key, above.gone)
 
     def done(self, key: str, old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
         chore = self.find("chores", key[:-11])
@@ -704,7 +747,11 @@ class _Work:
                 due = chores.who(chore.fields, on, on + recur.DAY, self.store.all("people"), week_start)
                 whose = due.get(on.isoformat(), "")
             fill |= {"person": whose, "stars": chore.fields.get("stars", 1)}
-        return {k: v for k, v in fill.items() if k not in old} | new
+        out = {k: v for k, v in fill.items() if k not in old} | new
+        # Of a chore that was deleted meanwhile the stars are still earned, and seen; else nothing would be.
+        if chore is None or (chore.gone and not (out.get("stars") and self.lives("people", out.get("person") or ""))):
+            raise Bad("key: no such chore", "gone", field="key")
+        return out
 
     def taken(self, key: str, old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
         """A reward is paid for with stars that are there, also when two take one at the same moment."""
@@ -712,6 +759,8 @@ class _Work:
         if reward and not old:
             new = {k: reward.fields[k] for k in ("title", "cost") if k in reward.fields} | new
         whose, cost = ((new.get(k) if k in new else old.get(k)) for k in ("person", "cost"))
+        if not cost and not self.lives("rewards", new.get("reward") or old.get("reward") or ""):
+            raise Bad("reward: there is no such reward", "gone", field="reward")
         if not cost or (old.get("person") == whose and old.get("cost", 0) >= cost):
             return new
         data = self.store._data

@@ -104,6 +104,74 @@ def test_a_lost_file_is_no_new_home(server, data, code):
     server.run(lambda c: shown(c).index("New"))
 
 
+def test_taken_out_stays_out_whatever_copy_comes_back(server):
+    """`other` is in every copy, and was taken out after them."""
+    other = {}
+
+    def let_in(c):
+        code = c.post("/api/family/join", json={}).json()["code"]
+        c.cookies.clear()
+        r = c.get(f"/family/join/{code}", follow_redirects=False)
+        c.cookies.clear()
+        c.cookies.update(mine)
+        other["Cookie"] = r.headers["set-cookie"].split(";")[0]
+        server.clock.advance(DAY)
+        ops(c, {"coll": "events", "key": "g", "set": {"title": "X", "start": "2026-12-30"}})  # a copy with it in
+
+    # Its own client, so that the family's cookie is not mixed up with it
+    mine = dict(server.cookies)
+    server.run(let_in)
+
+    def as_other(c, *a, **k):
+        kept = dict(c.cookies)
+        c.cookies.clear()
+        r = c.request(*a, headers=other, **k)
+        c.cookies.clear()
+        c.cookies.update(kept)
+        return r
+
+    def take_out(c):
+        assert as_other(c, "GET", WEEK).status_code == 200
+        [d] = [d for d in c.get("/api/family/devices").json()["devices"] if not d["me"]]
+        assert c.delete(f"/api/family/devices/{d['id']}").status_code == 200
+
+    server.run(take_out)
+    server.write(b"A" * 9000)
+
+    def back(c):
+        said = as_other(c, "GET", "/api/family/hello").json()
+        assert (said["known"], said["copies"]) == (False, [])
+        name = c.get("/api/family/hello").json()["copies"][0]["name"]
+        assert as_other(c, "POST", "/api/family/recover", json={"copy": name}).status_code == 404
+        assert as_other(c, "POST", "/api/family/recover", json={"new": True}).status_code == 401
+        assert c.post("/api/family/recover", json={"copy": name}).json() == {"ok": True, "already": False}
+        assert as_other(c, "GET", WEEK).status_code == 401 and c.get(WEEK).status_code == 200
+        assert len(c.get("/api/family/devices").json()["devices"]) == 1
+        # Pressed again, and by one who is not in
+        assert c.post("/api/family/recover", json={"copy": name}).json() == {"ok": True, "already": True}
+        assert as_other(c, "POST", "/api/family/recover", json={"copy": name}).status_code == 401
+
+    server.run(back)
+
+
+def test_two_go_back_at_once(server):
+    server.write(b"")
+
+    def work(c):
+        name, got = c.get("/api/family/hello").json()["copies"][0]["name"], []
+        ways = [{"copy": name}, {"copy": name}, {"copy": name}]
+        threads = [
+            threading.Thread(target=lambda b=b: got.append(c.post("/api/family/recover", json=b).json())) for b in ways
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert sorted(r["already"] for r in got) == [False, True, True]
+
+    server.run(work)
+
+
 def test_a_new_one_after_all(server):
     server.write(b"")
     server.run(lambda c: c.post("/api/family/recover", json={"new": True}).raise_for_status())

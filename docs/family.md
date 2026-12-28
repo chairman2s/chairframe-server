@@ -86,6 +86,7 @@ in place. An override whose date the pattern no longer has is dormant: kept, not
 - A client knows its own edits: a delete right after one's own change needs no newer `base`. An edit of one date or one item keeps the whole event or list
   from a delete that did not know of it, and `cancelled` counts as a delete of that date. A delete that gave way has `"kept": true` in its result.
 - After a delete the client knew of, a new `set` on an override, a meal or a `done` begins with nothing: these are known by their date, not by who made them.
+- What is written into something that is not there any more is never lost in silence: [see below](#what-belongs-to-something).
 - Edits that meet are made to fit: an end before a start that somebody else moved goes along with it. Only a client that names both gets an error.
 - An edit of a date that a `split` has given to another event since, goes to that event.
 - Moving only the first date (`set` with `start`, no `occurrence`) to a day the rule does not have moves the rule along. A `set` that names `rrule` is
@@ -95,6 +96,24 @@ in place. An override whose date the pattern no longer has is dormant: kept, not
 
 `GET /api/family/rev` → `{"rev": 415, "time": 1798466400.0, "page": "<version of the page>"}`. Cheap; pages ask every 3 s. With `?after=415&wait=25` it
 answers as soon as there is something newer, or after 25 s.
+
+### What belongs to something
+
+A phone may write into something the server has not got: deleted on another screen, or made after the copy one went back to. **What the server takes, it shows; what it cannot show, it refuses**, and the page keeps it under "Not saved".
+
+| | Its parent was deleted | It was never here |
+|---|---|---|
+| `items` → list | the list comes back; with its other items, unless the client knew that it was deleted | a list with that key is made, called "List" / "Liste" |
+| `overrides` → event | the event comes back, the same way | `gone`. Taking a date away: nothing to do |
+| `overrides` on a date the event has not, or has no more | `no_date`. Taking it away: nothing to do | |
+| `split`, `occurrence` → event | the event comes back | `gone` |
+| `done` → chore | taken when it gives stars to someone who is there; else `gone` | `gone` |
+| `spent` → reward | taken when it says its `cost`, and the stars are there; else `gone` | the same |
+| `meals` → recipe | taken when the dinner has a title, which is shown without the recipe; else `gone` | the same |
+| a `person` anywhere | it is nobody's, or everybody's | the same |
+
+The sync is not bound by this: it merges, and what it writes of a date brings back no event.
+A `set` of a few fields of a record that is not here is refused as `missing`, when what it needs is not among them. Items that an earlier version took without their list get one at the next start.
 
 ### What an op can be refused for
 
@@ -116,7 +135,8 @@ answers as soon as there is something newer, or after 25 s.
 | `kind` | | no such `coll` |
 | `revision` | | `base` |
 | `both`, `nothing`, `events_only` | no `field` | `set` with `delete`; neither; `split` or `occurrence` of something else than an event |
-| `gone`, `there_already` | | no such event; `to` is taken |
+| `gone`, `there_already` | | what it is about, or belongs to, is not here (`key`, `reward` or `recipe`); `to` is taken |
+| `no_date` | | the event is not on this date (any more) |
 | `no_repeat`, `no_later` | | `split` of a single event, or after the last date |
 | `stars` | `have`, `cost`, no `field` | |
 | `damaged` | no `field` | only in the log |
@@ -330,7 +350,8 @@ The photos never wait for the calendar. While it is away, everything under `/api
 A page keeps its edits and asks again, as when nobody answers. A 503 without a `code` is a full disk or the like. `known` and `copies` (newest first) are for a browser that was let in when that copy was made; others get
 `false` and `[]`. `/family` itself answers 503 with a page of its own that says this and has the buttons.
 
-`POST /api/family/recover` with `{"copy": "<name>"}` goes back to that copy, and with `{"new": true}` begins an empty calendar: 200 `{"ok": true}` and it is there at once, without a restart. 401 or 404: not for this browser. 409: that copy is damaged too.
+`POST /api/family/recover` with `{"copy": "<name>"}` goes back to that copy, and with `{"new": true}` begins an empty calendar: 200 `{"ok": true, "already": false}` and it is there at once, without a restart. `already`: someone else had just done it, and nothing was changed. 401 or 404: not for this browser. 409: that copy is damaged too.
+A screen that was taken out stays out: `DATA_DIR/family-taken-out.json` has the hashes of all that ever were, so it is not let in by an older copy, and cannot use `/recover`. Keep that file when you put a copy back by hand.
 The damaged file is kept as `family-damaged-<time>.sqlite3`; for a new calendar the copies go to `family-backups/earlier-<time>/`. When no browser is known any more, `FAMILY_OPEN=1` lets anyone choose.
 
 **One record** that cannot be read, or is of a kind this version does not know, is not a reason to stop. It is taken from the history or a daily copy when it is there as it was, else kept in the table `aside`, named in the log (never
