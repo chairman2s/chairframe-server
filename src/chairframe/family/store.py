@@ -11,12 +11,14 @@ with store.work(client) as w: ...             one edit made of whole records (hi
 with store.transaction() as db: ...           all of it or nothing, `db`: the connection, for tables of one's own
 store.wait(after, timeout), store.listen(f)   when something is newer
 store.touch()                                 something that is no record is newer
+store.lost                                    (coll, key) that could not be read at this start (docs/family.md, Records)
 
 What it hands out is the store's own: do not change it.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import sqlite3
@@ -38,6 +40,9 @@ log = logging.getLogger(__name__)
 KEEP_ANSWERS = 30 * 86_400  # an edit sent again after this is a new one
 KEEP_BACKUPS = 7
 KEEP_HISTORY = 90 * 86_400
+DAY = 86_400
+STEADY = DAY  # the server has to be up so long with a clock that goes evenly, after its date has made a leap
+LEAP = 7 * DAY  # a date further than this after the last one we were sure of is such a leap
 MAX_HISTORY = 100_000, 48 * 1024 * 1024  # records and bytes; the oldest go first
 DEFAULTS = {"name": "", "tz": "UTC", "lang": "en", "week_start": 0}
 # Known by a date or the like, not by a made-up key: after a delete, the next one there has nothing to do with it.
@@ -55,7 +60,11 @@ CREATE TABLE IF NOT EXISTS answers (id TEXT PRIMARY KEY, at REAL NOT NULL, answe
 CREATE INDEX IF NOT EXISTS answers_at ON answers (at);
 CREATE TABLE IF NOT EXISTS splits (event TEXT NOT NULL, day TEXT NOT NULL, dest TEXT NOT NULL, PRIMARY KEY (event, day))
 WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS aside (
+    coll, key, fields, times, rev, at, client, other, gone, created, why TEXT, PRIMARY KEY (coll, key)
+);
 """
+_COLUMNS = "coll, key, fields, times, rev, at, client, other, gone, created"
 # Every change, for history.py: the records of one edit in their order, the one it was about first (n = 0). `before` and
 # `after` are the fields as JSON; NULL: it was not there. `who` is the device's or the linked calendar's name.
 _HISTORY = """
@@ -101,6 +110,7 @@ class Store:
         self._listeners: list[Callable[[], None]] = []
         self.path.parent.mkdir(parents=True, exist_ok=True)
         db = self._db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None, timeout=30)
+        db.text_factory = _text
         try:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute(f"PRAGMA synchronous={'FULL' if durable else 'OFF'}")
@@ -110,13 +120,16 @@ class Store:
             self._data: dict[str, dict[str, Record]] = {coll: {} for coll in f.FIELDS}
             self._changed = dict.fromkeys(f.FIELDS, 0)
             self._under: dict[str, set[str]] = {}  # event -> keys of its overrides, deleted ones too
-            for coll, key, fields, times, *rest in db.execute(
-                "SELECT coll, key, fields, times, rev, at, client, other, gone, created FROM records"
-            ):
-                r = Record(json.loads(fields), {k: (t[0], t[1]) for k, t in json.loads(times).items()}, *rest)
-                self._put(coll, key, r)
-            row = db.execute("SELECT value FROM meta WHERE name = 'rev'").fetchone()
-            self._rev: int = row[0] if row else 0
+            self.lost: list[tuple[str, str]] = []
+            self._load(db)
+            # Never lower than something that has it: pages and linked calendars remember revisions.
+            self._rev: int = max(
+                row[0] if isinstance(row[0], int) else 0
+                for row in db.execute(
+                    "SELECT (SELECT value FROM meta WHERE name = 'rev') UNION ALL SELECT MAX(rev) FROM records"
+                    " UNION ALL SELECT MAX(rev) FROM aside UNION ALL SELECT MAX(rev) FROM history"
+                )
+            )
             self._splits: dict[str, dict[str, str]] = {}
             for event, day, dest in db.execute("SELECT event, day, dest FROM splits"):
                 self._splits.setdefault(event, {})[day] = dest
@@ -129,7 +142,9 @@ class Store:
         self._undo: list[tuple[str, str, Record | None]] = []
         self._before = (self._rev, dict(self._changed), self._history)
         self.name_of: Callable[[str], str] = lambda client: ""  # who a client is, when an edit does not say
-        self._backed_up = max((p.stem[-10:] for p in self._backups.glob("family-*.sqlite3")), default="")
+        today = _day(clock())
+        self._backed_up = today if (self._backups / f"family-{today}.sqlite3").exists() else ""
+        self._even = (clock(), _ticks())  # since when the clock has gone evenly
         self._backup: threading.Thread | None = None
 
     def close(self) -> None:
@@ -137,6 +152,85 @@ class Store:
             self._backup.join()
         with self._lock:
             self._db.close()
+
+    def _load(self, db: sqlite3.Connection) -> None:
+        """One that cannot be read costs only itself: it is as it was in the history or a copy, else it is set aside,
+        whole, and tried again at each start. A newer version may have made it, or a disk that fails."""
+        bad: list[tuple[Any, ...]] = []
+        for row in db.execute(f"SELECT {_COLUMNS} FROM records"):
+            try:
+                self._put(row[0], row[1], _record(row))
+            except Exception as e:
+                bad.append((*row, str(e)[:200] or type(e).__name__))
+        waiting = db.execute(f"SELECT {_COLUMNS} FROM aside").fetchall()
+        back = []
+        for row in waiting:
+            try:
+                r = _record(row)
+            except Exception:
+                continue
+            if row[1] not in self._data[row[0]]:
+                self._put(row[0], row[1], r)
+                back.append(row)
+                log.info("family calendar: %s %s can be read again", row[0], row[1])
+        if not bad and not back:
+            return
+        found = self._as_it_was(db, bad)
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            for row in bad:
+                if better := found.get(row[:2]):
+                    log.warning("family calendar: %s %s could not be read (%s): taken from a copy", *row[:2], row[-1])
+                    db.execute("DELETE FROM records WHERE coll IS ? AND key IS ?", row[:2])
+                    db.execute("INSERT INTO records VALUES (?,?,?,?,?,?,?,?,?,?)", better)
+                    continue
+                log.error("family calendar: %s %s cannot be read and is set aside: %s", *row[:2], row[-1])
+                db.execute("INSERT OR REPLACE INTO aside VALUES (?,?,?,?,?,?,?,?,?,?,?)", row)
+                db.execute("DELETE FROM records WHERE coll IS ? AND key IS ?", row[:2])
+            for row in back:
+                db.execute("INSERT OR REPLACE INTO records VALUES (?,?,?,?,?,?,?,?,?,?)", row)
+                db.execute("DELETE FROM aside WHERE coll IS ? AND key IS ?", row[:2])
+            db.execute("COMMIT")
+        except sqlite3.Error as e:  # they stay where they are, and are not shown
+            log.error("family calendar: what cannot be read could not be moved: %s", e)
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+        self.lost = [row[:2] for row in bad if row[:2] not in found]
+
+    def _as_it_was(self, db: sqlite3.Connection, bad: list[tuple[Any, ...]]) -> dict[Any, tuple[Any, ...]]:
+        """The same revision of these from the history or a copy, so nothing older comes back. Only the household's
+        settings may be older: without them, all times would be wrong."""
+        out: dict[Any, tuple[Any, ...]] = {}
+        want = [row[:10] for row in bad if row[0] in f.FIELDS]
+
+        def take(row: tuple[Any, ...]) -> None:
+            try:
+                self._put(row[0], row[1], _record(row))
+                out[row[:2]] = row
+            except Exception:  # no better than what we have
+                pass
+
+        for row in want:
+            sql = "SELECT COALESCE(after, before) FROM history WHERE rev = ? AND coll = ? AND key = ?"
+            if isinstance(row[4], int) and (had := db.execute(sql, (row[4], *row[:2])).fetchone()):
+                take((*row[:2], had[0], *row[3:]))
+        for path in copies(self._backups) if len(out) < len(want) else ():
+            try:
+                old = sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True)
+            except sqlite3.Error:
+                continue
+            try:
+                for row in want:
+                    if row[:2] in out:
+                        continue
+                    had = old.execute(f"SELECT {_COLUMNS} FROM records WHERE coll = ? AND key = ?", row[:2]).fetchone()
+                    if had and (had[4] == row[4] or row[0] == "settings"):
+                        take(had)
+            except sqlite3.Error as e:
+                log.warning("family calendar: %s cannot be read: %s", path.name, e)
+            finally:
+                old.close()
+        return out
 
     # ---- reading ----
 
@@ -236,7 +330,10 @@ class Store:
                 self._depth -= 1
             news = outer and self._rev != self._before[0]
             if news:
-                self._back_up()
+                try:
+                    self._back_up()
+                except sqlite3.Error:  # the edit itself is saved
+                    log.exception("no backup of the family calendar today")
         if news:
             with self._news:
                 self._news.notify_all()
@@ -268,7 +365,7 @@ class Store:
                         out.append({"id": None, "error": "id: not a key"})
                         continue
                     if row := db.execute("SELECT answer FROM answers WHERE id = ?", (id_,)).fetchone():
-                        out.append({"id": id_} | json.loads(row[0]))
+                        out.append({"id": id_} | self._answered(row[0]))
                         continue
                 work = _Work(self, client, wall if now is None else now, tz, who)
                 try:
@@ -277,11 +374,17 @@ class Store:
                     if work.kept:
                         answer["kept"] = True
                 except Bad as e:
-                    answer = {"error": str(e)}
+                    answer = {"error": str(e)} | ({"code": e.code, "code_args": e.code_args} if e.code else {})
                 if id_ is not None:
                     db.execute("INSERT INTO answers VALUES (?, ?, ?)", (id_, wall, json.dumps(answer)))
                 out.append({"id": id_} | answer)
         return out
+
+    def _answered(self, answer: Any) -> dict[str, Any]:
+        with contextlib.suppress(ValueError, TypeError):
+            if isinstance(said := json.loads(answer), dict):
+                return said
+        return {"rev": self._rev}  # it was done; what was said of it is damaged
 
     @contextmanager
     def work(self, client: str, who: str = "") -> Iterator[_Work]:
@@ -323,20 +426,27 @@ class Store:
             self._splits.setdefault(event, {})[day] = dest
         return self._rev
 
-    def _forget(self, newest: int, before: float | None = None) -> None:
-        """Takes the oldest edits out of the history: those made `before`, or enough to be a tenth below its bounds.
-        The newest stays, however big. Holding a transaction."""
-        rows, size = self._history
+    def _forget(self, newest: int, now: float | None = None) -> None:
+        """Takes the oldest edits out of the history: those that are KEEP_HISTORY old at `now`, or enough to be a tenth
+        below its bounds. The newest stays, however big. Holding a transaction."""
+        rows, size = left = self._history
         last = 0
         for rev, at, n, big in self._db.execute(
             "SELECT rev, MAX(at), COUNT(*), SUM(size) FROM history WHERE rev < ? GROUP BY rev ORDER BY rev", (newest,)
         ):
-            if at >= before if before is not None else rows <= MAX_HISTORY[0] * 0.9 and size <= MAX_HISTORY[1] * 0.9:
+            if now is None:
+                if rows <= MAX_HISTORY[0] * 0.9 and size <= MAX_HISTORY[1] * 0.9:
+                    break
+            elif now - KEEP_HISTORY <= at <= now + DAY:
                 break
-            last, rows, size = rev, rows - n, size - big
+            rows, size = rows - n, size - big
+            if (
+                now is None or at <= now
+            ):  # one from a day to come was made by a wrong clock: it goes with its neighbours
+                last, left = rev, (rows, size)
         if last:
             self._db.execute("DELETE FROM history WHERE rev <= ?", (last,))
-            self._history = (rows, size)
+            self._history = left
 
     def _put(self, coll: str, key: str, r: Record | None) -> None:
         if r is None:
@@ -351,28 +461,53 @@ class Store:
 
     def _back_up(self) -> None:
         """Once a day, beside the work. Holding the lock."""
-        now = self._clock()
-        today = datetime.fromtimestamp(now).date().isoformat()
+        now, ticks = self._time()
+        today = _day(now)
         if today == self._backed_up:
             return
         self._backed_up = today
-        self._db.execute("DELETE FROM answers WHERE at < ?", (now - KEEP_ANSWERS,))
-        self._forget(self._rev + 1, now - KEEP_HISTORY)
+        if sure := self._sure(now, ticks):
+            self._db.execute("DELETE FROM answers WHERE at < ?", (now - KEEP_ANSWERS,))
+            self._forget(self._rev + 1, now)
         if self._backup:
             self._backup.join()
-        self._backup = threading.Thread(target=self._copy, args=(today,), name="family-backup")
+        self._backup = threading.Thread(target=self._copy, args=(today, sure), name="family-backup")
         self._backup.start()
 
-    def _copy(self, today: str) -> None:
+    def sure(self) -> bool:
+        """Whether this is the time, so that what is old by it may go. A server can have a wrong clock for a while, as
+        after a power cut: a date far from the last one is believed only after a day."""
+        with self.transaction():
+            return self._sure(*self._time())
+
+    def _time(self) -> tuple[float, float]:
+        now, ticks = self._clock(), _ticks()
+        if abs((now - self._even[0]) - (ticks - self._even[1])) > 600:
+            self._even = (now, ticks)
+        return now, ticks
+
+    def _sure(self, now: float, ticks: float) -> bool:
+        row = self._db.execute("SELECT value FROM meta WHERE name = 'clock'").fetchone()
+        known = row[0] if row and isinstance(row[0], int | float) else None
+        sure = (known is not None and 0 <= now - known <= LEAP) or ticks - self._even[1] >= STEADY
+        if sure or known is None:
+            self._db.execute("INSERT OR REPLACE INTO meta VALUES ('clock', ?)", (now,))
+        return sure
+
+    def _copy(self, today: str, sure: bool) -> None:
         try:
-            self.copy(f"family-{today}")
-            for old in sorted(self._backups.glob("family-*.sqlite3"))[:-KEEP_BACKUPS]:
-                old.unlink(missing_ok=True)
+            made = self.copy(f"family-{today}", check=True)
+            if not sure:
+                return
+            # One from a day to come was made while the clock was wrong: it goes before the others.
+            old = sorted(self._backups.glob("family-*.sqlite3"), key=lambda p: (p.stem <= made.stem, p.stem))
+            for path in old[:-KEEP_BACKUPS]:
+                path.unlink(missing_ok=True)
         except Exception:
             log.exception("no backup of the family calendar today")
 
-    def copy(self, name: str) -> Path:
-        """A copy of what is saved, whole by itself, among the daily ones."""
+    def copy(self, name: str, check: bool = False) -> Path:
+        """A copy of what is saved, whole by itself, among the daily ones. `check`: raises when it is damaged."""
         part, to = self._backups / f"{name}.tmp", self._backups / f"{name}.sqlite3"
         self._backups.mkdir(parents=True, exist_ok=True)
         part.unlink(missing_ok=True)
@@ -380,11 +515,48 @@ class Store:
         try:
             src.backup(dst)
             dst.execute("PRAGMA journal_mode=DELETE")  # one file
+            if check and (said := dst.execute("PRAGMA quick_check(1)").fetchone()[0]) != "ok":
+                raise sqlite3.DatabaseError(f"family.sqlite3 is damaged: {said}")
         finally:
             src.close()
             dst.close()
         part.replace(to)
         return to
+
+
+def copies(folder: Path) -> list[Path]:
+    """The daily ones, the newest first."""
+    return sorted(folder.glob("family-????-??-??.sqlite3"), reverse=True)
+
+
+def _day(now: float) -> str:
+    return datetime.fromtimestamp(now).date().isoformat()
+
+
+def _ticks() -> float:
+    """Seconds that no one can set, and that go on while the machine sleeps."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME) if hasattr(time, "CLOCK_BOOTTIME") else time.monotonic()
+
+
+def _text(raw: bytes) -> str:
+    """A letter that is damaged is no reason to lose the rest."""
+    return raw.decode("utf-8", "replace")
+
+
+def _record(row: tuple[Any, ...]) -> Record:
+    """Raises whatever, when it is not a good one."""
+    coll, key, fields, times, *rest = row
+    rev, at, client, other, gone, created = rest
+    fields = json.loads(fields)
+    f.sound(coll, key, fields)
+    if not all(type(n) is int for n in (rev, other, gone, created)) or not isinstance(client, str):
+        raise Bad("its revision is damaged")
+    at = float(at)
+    try:
+        when = {k: (float(t[0]), int(t[1])) for k, t in json.loads(times).items()}
+    except (ValueError, TypeError, LookupError, AttributeError):
+        when = dict.fromkeys(fields, (at, rev))
+    return Record(fields, when, rev, at, client, other, gone, created)
 
 
 def _begin_history(db: sqlite3.Connection, now: float) -> None:
@@ -502,6 +674,8 @@ class _Work:
                 new = new | {"cancelled": None}
         elif coll == "done":
             new = self.done(key, before, new)
+        elif coll == "spent":
+            new = self.taken(key, before if old and not old.gone else {}, new)
         out = f.whole(coll, before, new, self.household())
         if coll == "overrides" and out.get("cancelled") is False:
             del out["cancelled"]
@@ -527,6 +701,27 @@ class _Work:
                 whose = due.get(on.isoformat(), "")
             fill |= {"person": whose, "stars": chore.fields.get("stars", 1)}
         return {k: v for k, v in fill.items() if k not in old} | new
+
+    def taken(self, key: str, old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+        """A reward is paid for with stars that are there, also when two take one at the same moment."""
+        reward = self.find("rewards", new.get("reward") or "")
+        if reward and not old:
+            new = {k: reward.fields[k] for k in ("title", "cost") if k in reward.fields} | new
+        whose, cost = ((new.get(k) if k in new else old.get(k)) for k in ("person", "cost"))
+        if not cost or (old.get("person") == whose and old.get("cost", 0) >= cost):
+            return new
+        data = self.store._data
+        have = sum(
+            r.fields.get("stars", 0) for r in data["done"].values() if not r.gone and r.fields.get("person") == whose
+        )
+        have -= sum(
+            r.fields.get("cost", 0)
+            for k, r in data["spent"].items()
+            if k != key and not r.gone and r.fields.get("person") == whose
+        )
+        if have < cost:
+            raise Bad(f"there are not enough stars: {max(have, 0)} of {cost}", "stars", have=max(have, 0), cost=cost)
+        return new
 
     def under(self, coll: str, key: str) -> list[tuple[str, str, Record]]:
         """What goes when this goes: an event's single dates, a list's items."""

@@ -144,7 +144,7 @@
 
   F.editMeal = function (d, seed) {
     var m = seed || (F.view.meals || {})[d] || {}, recipe = m.recipe || "", known = F.view.recipes || [];
-    var title = form.text(m.title, { id: "meal", maxlength: 200 }), notes = form.text(m.notes, { maxlength: 1000 }), shop = h("textarea", { rows: 4, "data-nav": "1", value: (m.shopping || []).join("\n") }), offers = h("div.offers.tall"), linked = h("div.linked"), earlier = null;
+    var title = form.text(m.title, { id: "meal", maxlength: Limits.of("meals", "title") }), notes = form.text(m.notes, { maxlength: Limits.of("meals", "notes") }), shop = h("textarea", { rows: 4, "data-nav": "1", value: (m.shopping || []).join("\n") }), offers = h("div.offers.tall"), linked = h("div.linked"), earlier = null;
     function name(k) { var r = known.filter(function (x) { return x.key === k; })[0]; return r && r.title; }
     function link() {
       linked.innerHTML = "";
@@ -177,8 +177,7 @@
     function store() {
       var empty = !title.value.trim() && !lines(shop.value).length && !notes.value.trim(), set = { title: title.value.trim(), notes: notes.value.trim(), shopping: lines(shop.value) };
       if (recipe || m.recipe) set.recipe = title.value.trim() ? recipe : "";
-      F.ops([empty ? { coll: "meals", key: d, "delete": true } : { coll: "meals", key: d, set: set }]);
-      s.close();
+      if (F.send([empty ? { coll: "meals", key: d, "delete": true } : { coll: "meals", key: d, set: set }], s)) s.close();
     }
     var fresh = !m.title, s = F.sheet(t("dinner") + ", " + F.long(d), [form.field(t("what"), title), offers, linked, form.field(t("shopping_for"), shop),
       (F.view.lists || []).length ? h("button.act.flat", { "data-nav": "1", onclick: function () { F.toBuy(lines(shop.value)); } }, icon("lists"), t("to_buy")) : null, form.field(t("notes"), notes)],
@@ -202,7 +201,7 @@
     if (!l || !texts.length) return;
     on = texts.map(function (x) { return !STAPLE.test(x.trim()); });
     go = h("button.act.main", { "data-nav": "1", onclick: function () {
-      var have = here(), add = texts.filter(function (x, i) { return on[i] && !have[low(x)]; }), ops = add.map(function (x, i) { return { coll: "items", key: F.id(), set: { list: l.key, text: x, done: false, order: Date.now() + i } }; });
+      var have = here(), add = texts.filter(function (x, i) { return on[i] && !have[low(x)]; }), ops = add.map(function (x, i) { return { coll: "items", key: F.id(), set: { list: l.key, text: x, done: false, order: F.epoch() + i } }; });
       F.save("family.tobuy", l.key);
       if (ops.length) F.ops(ops);
       s.close();
@@ -242,7 +241,7 @@
   };
 
   F.editRecipe = function (r, seed) {
-    var x = r || seed || {}, name = form.text(x.title, { id: "recipe", maxlength: 200 }), n = form.text(x.servings || 4, { type: "number", min: 1, max: 100 }), what = h("textarea", { rows: 7, "data-nav": "1", value: (x.ingredients || []).join("\n") }), how = h("textarea", { rows: 8, "data-nav": "1", value: x.steps || "" }), link = form.text(x.link, { type: "url", maxlength: 1000, placeholder: "https://" }), wrong = h("p.wrong", { role: "alert" });
+    var x = r || seed || {}, name = form.text(x.title, { id: "recipe", maxlength: Limits.of("recipes", "title") }), n = form.text(x.servings || 4, { type: "number", min: 1, max: 1000 }), what = h("textarea", { rows: 7, "data-nav": "1", value: (x.ingredients || []).join("\n") }), how = h("textarea", { rows: 8, "data-nav": "1", value: x.steps || "" }), link = form.text(x.link, { type: "url", maxlength: Limits.of("recipes", "link"), placeholder: "https://" }), wrong = h("p.wrong", { role: "alert" });
     var s = F.sheet(t(r ? "edit_recipe" : "new_recipe"), [h("div.two.first3", null, form.field(t("what"), name), form.field(t("servings"), n)), h("div.two.stackable", null, form.field(t("ingredients_help"), what), form.field(t("steps_help"), how)), form.field(t("r_link"), link), wrong], [
       r ? form.kill(function () {
         F.ops([{ coll: "recipes", key: r.key, "delete": true }]);
@@ -253,10 +252,11 @@
         var url = link.value.trim(), key = r ? r.key : F.id(), set;
         if (!name.value.trim()) { wrong.textContent = t("title_needed"); return name.focus(); }
         if (url && !/^https?:\/\/[^\s]+$/i.test(url)) { wrong.textContent = t("bad_link"); return link.focus(); }
-        set = { title: name.value.trim(), servings: Math.max(1, Math.min(100, Math.round(+n.value) || 4)), ingredients: lines(what.value), steps: how.value.trim(), link: url };
-        F.ops([{ coll: "recipes", key: key, set: set }]);
+        set = { title: name.value.trim(), servings: Math.max(1, Math.min(1000, Math.round(+n.value) || 4)), ingredients: lines(what.value), steps: how.value.trim(), link: url };
+        if (!F.send([{ coll: "recipes", key: key, set: set }], s)) return;
         s.close();
         set.key = key;
+        F.save("family.recipe", keepLast(set)); // to cook from while the server is away
         cook(set, set.servings);
       })], { wide: true, focus: r ? null : "#recipe" });
   };
@@ -286,10 +286,14 @@
 
   F.openRecipe = function (key) {
     F.request("GET", "/recipes/" + encodeURIComponent(key), null, function (status, r) {
-      if (status === 200 && r) { r.key = r.key || key; F.save("family.recipe", keepLast(r)); cook(r, r.servings || 0); return; }
-      r = (F.saved("family.recipe") || []).filter(function (x) { return x.key === key; })[0]; // the server is away: the last ones are here
-      if (r && !status) cook(r, r.servings || 0);
-      else F.toast(t(status ? "recipe_gone" : "no_server"));
+      var own = F.pending("recipes", key), k;
+      if (status !== 200 || !r) r = (F.saved("family.recipe") || []).filter(function (x) { return x.key === key; })[0] || (own && own.title ? {} : null); // the server is away: the last ones are here
+      if (status === 404 && !own) r = null;
+      if (r) for (k in own) r[k] = own[k];
+      if (r && status === 200) { r.key = r.key || key; F.save("family.recipe", keepLast(r)); }
+      if (r) r.key = key;
+      if (r) cook(r, r.servings || 0);
+      else F.toast(t(status === 404 ? "recipe_gone" : "no_server"));
     });
   };
   function keepLast(r) { return [r].concat((F.saved("family.recipe") || []).filter(function (x) { return x.key !== r.key; })).slice(0, 20); }
@@ -308,7 +312,7 @@
       var b = h(tag, { "data-nav": "1", "aria-pressed": on || "false", onclick: function () { b.setAttribute("aria-pressed", b.getAttribute("aria-pressed") === "true" ? "false" : "true"); } }, content);
       return b;
     }
-    function step(by) { now = Math.max(1, Math.min(100, now + by)); draw(); }
+    function step(by) { now = Math.max(1, Math.min(1000, now + by)); draw(); }
     draw();
     var s = F.sheet(r.title, [h("div.cook", null,
       h("section.cookneed", null, h("h3", null, t("ingredients")),
@@ -330,7 +334,7 @@
         d = F.add(from, i);
         box.appendChild((function (d, m) {
           return h("button.row", { "data-nav": "1", onclick: function () {
-            F.ops([{ coll: "meals", key: d, set: { title: r.title, recipe: r.key, shopping: (r.ingredients || []).map(function (x) { return F.scale(x, by); }) } }]);
+            F.ops([{ coll: "meals", key: d, set: { title: r.title, recipe: r.key, shopping: (r.ingredients || []).map(function (x) { return F.scale(x, by).slice(0, Limits.of("meals", "shopping")); }) } }]);
             s.close();
             cooking.close();
             F.toast(t("chosen_for", { t: r.title, d: F.long(d) }), function () { F.ops([m ? { coll: "meals", key: d, set: { title: m.title || "", recipe: m.recipe || "", shopping: m.shopping || [], notes: m.notes || "" } } : { coll: "meals", key: d, "delete": true }]); });

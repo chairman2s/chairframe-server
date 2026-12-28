@@ -254,12 +254,13 @@ def test_it_is_bounded(home, monkeypatch):
 
 def test_ninety_days(home):
     home.do("meals", "2026-12-28", set={"title": "Soup"})
-    home.now += 89 * 86_400
-    home.do("meals", "2026-12-29", set={"title": "Fish"})
-    assert len(home.history.entries()) == 3
+    for n in range(30):  # the days go by: a leap of 90 is a wrong clock until it has lasted
+        home.now += (3 if n else 2) * 86_400
+        home.do("meals", "2026-12-29", set={"title": "Fish" if n == 29 else f"Fish {n}"})
+    assert len(home.history.entries()) == 32
     home.now += 2 * 86_400
     home.do("meals", "2026-12-30", set={"title": "Rice"})
-    assert [e["title"] for e in home.history.entries()] == ["Rice", "Fish"]
+    assert [e["title"] for e in home.history.entries()] == ["Rice", "Fish"] + [f"Fish {n}" for n in range(28, -1, -1)]
 
 
 def test_a_transaction_that_fails_leaves_no_history(home):

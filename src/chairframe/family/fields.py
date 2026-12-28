@@ -29,7 +29,11 @@ MAX_LENGTH = timedelta(days=3700)
 
 
 class Bad(ValueError):
-    """This edit cannot be done; the text says why."""
+    """This edit cannot be done; the text says why. `code` and `args` say the same to a page that has its own words."""
+
+    def __init__(self, text: str = "", code: str = "", **args: Any) -> None:
+        super().__init__(text)
+        self.code, self.code_args = code, args
 
 
 # ---- values ----
@@ -318,6 +322,21 @@ def clean(coll: str, values: Any) -> dict[str, Any]:
             raise Bad(f"{name}: is for the whole series")
         out[name] = None if v is None else _named(name, known.get(name, _anything), v)
     return out
+
+
+def sound(coll: Any, key: Any, fields: Any) -> None:
+    """For a record from the disk: raises Bad when it is not one that an edit here could have made."""
+    check(coll, key)
+    if not isinstance(fields, dict):
+        raise Bad("not an object")
+    names = list(fields)
+    for i in range(0, len(names), 100):
+        clean(coll, {n: fields[n] for n in names[i : i + 100]})
+    for name in (*NEEDED.get(coll, ()), *(("end",) if coll == "events" else ())):
+        if fields.get(name) in (None, ""):
+            raise Bad(f"{name}: is missing")
+    if coll == "events" and len(fields["start"]) != len(fields["end"]):
+        raise Bad("end: is not of the same kind as the start")
 
 
 def dump(fields: dict[str, Any]) -> str:

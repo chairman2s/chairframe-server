@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import itertools
+import secrets
 import threading
 import time
 from collections.abc import Callable
@@ -17,7 +18,10 @@ MAX_WAITING = 5
 DEFAULT_SECONDS = 60.0
 MIN_SECONDS, MAX_SECONDS = 5.0, 3600.0
 
+REMINDER = "reminder-"  # how the tags of the family calendar's reminders start (family/reminders.py)
+
 _counter = itertools.count(1)
+_salt = secrets.token_bytes(16)  # so that nobody can try out what a picture's name would be
 
 
 class QueueFull(Exception):
@@ -44,7 +48,7 @@ class Note:
     def look(self) -> str:
         """Names its picture: changes when its text does."""
         h = hashlib.sha256(f"{self.serial}\0{self.title}\0{self.message}".encode())
-        h.update(self.picture or b"")
+        h.update(_salt + (self.picture or b""))
         return h.hexdigest()[:20]
 
 
@@ -101,6 +105,12 @@ class Notes:
                 self._waiting = [w for w in self._waiting if w.tag != tag]
             return before - len(self._waiting) - (self._showing is not None)
 
+    def clear_reminders(self) -> None:
+        with self._lock:
+            if self._showing and self._showing.tag.startswith(REMINDER):
+                self._showing = None
+            self._waiting = [w for w in self._waiting if not w.tag.startswith(REMINDER)]
+
     def dismiss(self) -> Note | None:
         """Ends the one showing now (a hand on next/previous)."""
         with self._lock:
@@ -139,5 +149,7 @@ class Notes:
 
     def _expire(self) -> None:
         s = self._showing
+        if s is not None and s.shown_at is not None and s.shown_at > self._clock():
+            s.shown_at = self._clock()  # the clock was ahead: else it would stay until then
         if s is not None and s.ends_at is not None and self._clock() >= s.ends_at:
             self._showing = None

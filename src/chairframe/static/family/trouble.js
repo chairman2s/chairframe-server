@@ -1,0 +1,103 @@
+/* What the page says when something is not as it should be: the server away, no room on this device, an edit the server would not take.
+   Nothing somebody has written is ever only a short message that goes away. */
+(function (F) {
+  "use strict";
+  var h = F.h, t = F.t;
+  F.words({
+    no_calendar: ["The home server answers, but not with the calendar ({s}). This is from {t}. Edits are kept here until it is right again.", "Hjemmeserveren svarer, men ikke med kalenderen ({s}). Dette er fra {t}. Endringer tas vare på her til den er i orden igjen."],
+    not_taken: ["The home server cannot save just now ({s}). What you wrote is kept here and sent again.", "Hjemmeserveren kan ikke lagre akkurat nå ({s}). Det du skrev, tas vare på her og sendes på nytt."],
+    unkept: ["This device has no room to keep what you wrote. Do not close this page until it is sent. Not sent: {n}", "Denne enheten har ikke plass til å ta vare på det du skrev. Ikke lukk siden før det er sendt. Ikke sendt: {n}"],
+    n_refused: ["Not saved: {n}", "Ikke lagret: {n}"], look_refused: ["See what was written", "Se det som ble skrevet"], not_saved: ["Not saved", "Ikke lagret"], refused_help: ["The home server did not take this. Nothing you wrote is lost: put right what is marked, and save again.", "Hjemmeserveren tok ikke imot dette. Ingenting av det du skrev er borte: rett det som er merket, og lagre på nytt."],
+    throw_away: ["Throw away", "Kast"], thrown: ["Thrown away", "Kastet"], see_board: ["Not saved. See the top of the page.", "Ikke lagret. Se øverst på siden."],
+    e_long: ["is too long, at most {n} characters", "er for lang, høyst {n} tegn"], e_line: ["line {l} is too long, at most {n} characters", "linje {l} er for lang, høyst {n} tegn"], e_many: ["has too many lines, at most {n}", "har for mange linjer, høyst {n}"], e_empty: ["is empty", "er tom"], e_date: ["is not a date", "er ikke en dato"],
+    e_link: ["is not a link (http or https)", "er ikke en lenke (http eller https)"], e_before: ["is before the start", "er før starten"], e_lasts: ["is too long after the start", "er for lenge etter starten"], e_number: ["is not a whole number from {n} to {to}", "er ikke et helt tall fra {n} til {to}"], e_stars: ["Not enough stars: {n} of {to}", "Ikke nok stjerner: {n} av {to}"], start_at: ["Start", "Start"], end_at: ["End", "Slutt"], servings_: ["Servings", "Porsjoner"]
+  });
+  var LABEL = { shopping: "shopping_for", notes: "notes", location: "place", start: "start_at", end: "end_at", name: "name", ingredients: "ingredients", steps: "steps", link: "r_link", url: "link", servings: "servings", text: "what", title: "what", cost: "cost", stars: "stars", people: "who", person: "who", due: "due", until: "until", birthday: "birthday", days: "which_days", rrule: "repeat", remind: "remind", color: "colour" };
+  function label(field) { return t(LABEL[field] || field).replace(/\s*\(.*\)$/, ""); }
+
+  /* { field, why, n, line } from limits.js, in words. */
+  F.says = function (x) {
+    if (!x.why) return x.field ? label(x.field) + ": " + x.text.replace(/^[^:]*: /, "") : x.text;
+    return label(x.field) + ": " + t(x.why === "long" && x.line ? "e_line" : "e_" + x.why, { n: x.n, to: x.to, l: x.line });
+  };
+  /* Sends the edits of a sheet, unless one holds more than the server takes: then the sheet stays, says which field, and it is false. */
+  F.send = function (ops, sheet) {
+    var i, x;
+    for (i = 0; i < ops.length; i++) if (ops[i].set && (x = Limits.check(ops[i].coll, ops[i].set))) { sheet.say(F.says(x)); return false; }
+    F.ops(ops);
+    return true;
+  };
+
+  function dated(d) { return F.day(d) === F.view.today ? "" : F.long(F.day(d)) + " "; }
+  F.banner = function () {
+    var out = [], at = F.view.now, n = F.waiting;
+    if (F.offline) out.push(h("p", null, t(F.status ? "no_calendar" : "offline", { s: F.status, t: dated(at) + F.time(at) }) + (n ? " " + t("waiting", { n: n }) : "")));
+    else if (F.unsent && n) out.push(h("p", null, t("not_taken", { s: F.unsent }) + " " + t("waiting", { n: n })));
+    if (F.loose && (F.offline || F.unsent || F.late)) out.push(h("p.unkept", null, t("unkept", { n: F.loose })));
+    if (F.refused && F.refused.length) out.push(h("p", null, t("n_refused", { n: F.refused.length }) + " ", F.S.screen === "tv" ? null : h("button", { "data-nav": "1", "data-k": "refused", onclick: F.showRefused }, t("look_refused"))));
+    return out.length ? h("div.banner", { role: "status" }, out) : null;
+  };
+
+  function writable(op) { // something a person wrote, and can write again
+    var k;
+    if (["done", "spent", "settings"].indexOf(op.coll) >= 0 || op["delete"]) return false;
+    for (k in op.set || {}) if (typeof op.set[k] === "string" && op.set[k] && ["title", "text", "name", "notes", "location", "steps", "link", "url"].indexOf(k) >= 0 || Array.isArray(op.set[k]) && op.set[k].length && (k === "shopping" || k === "ingredients")) return true;
+    return false;
+  }
+  var soon = null;
+  F.onfail = function (r) {
+    var op = r.op, x = Limits.parse(op.coll, op.set, r.error);
+    if (!writable(op)) { // a tick, or a move: there is nothing to keep but the reason
+      F.forget(op.id);
+      return F.toast(t("refused", { e: (op.set && op.set.title ? op.set.title + ". " : "") + (r.code === "stars" ? t("e_stars", { n: r.args.have, to: r.args.cost }) : F.says(x)) }));
+    }
+    clearTimeout(soon);
+    soon = setTimeout(function () { if (F.busy || F.S.screen === "tv" || F.S.screen === "eink") F.toast(t("see_board")); else F.showRefused(); }, 50); // all of them at once
+  };
+
+  F.showRefused = function () {
+    var all = F.refused || [], s, forms;
+    if (!all.length) return;
+    forms = all.map(function (r) {
+      var op = r.op, set = op.set || {}, x = Limits.parse(op.coll, set, r.error), inputs = {}, wrong = h("p.wrong", { role: "alert" }, F.says(x)), kind = t("k_" + op.coll), day = /(\d{4}-\d\d-\d\d)$/.exec(op.key || ""), me = { id: op.id, gone: false };
+      var fields = Object.keys(set).map(function (k) {
+        var v = set[k], list = Array.isArray(v), max = (Limits.all[op.coll] || {})[k], bad = k === x.field, el;
+        if (list ? k !== "shopping" && k !== "ingredients" : typeof max !== "number" && !(bad && (typeof v === "string" || typeof v === "number"))) return null;
+        if (!bad && !(list ? v.length : v)) return null; // empty
+        if (list || k === "notes" || k === "steps" || ("" + v).length > 80) el = h("textarea", { rows: list ? 5 : 3, "data-nav": "1", value: list ? v.join("\n") : v });
+        else el = h("input", { "data-nav": "1", autocomplete: "off", type: x.why === "date" || k === "start" || k === "end" ? (v.length > 10 ? "datetime-local" : "date") : typeof v === "number" ? "number" : "text", value: v });
+        if (bad) el.className = "bad";
+        inputs[k] = { el: el, list: list, number: typeof v === "number" };
+        return h("label.field", null, h("span", null, label(k)), el);
+      });
+      me.op = function () { // the same edit again, with what stands there now
+        var o = {}, k, v;
+        for (k in op) if (k !== "id" && k !== "base") o[k] = op[k];
+        o.set = {};
+        for (k in set) o.set[k] = set[k];
+        for (k in inputs) { v = inputs[k].el.value; o.set[k] = inputs[k].list ? v.split("\n").map(function (y) { return y.trim(); }).filter(Boolean) : inputs[k].number ? +v : v.trim(); }
+        if (o.to) o.to = F.id();
+        return o;
+      };
+      me.say = function (y) { wrong.textContent = F.says(y); };
+      me.el = h("section.refused", null, h("h3", null, (kind === "k_" + op.coll ? t("not_saved") : kind) + (day ? ", " + F.long(day[1]) : "")), wrong, fields,
+        h("button.act.kill", { "data-nav": "1", onclick: function () {
+          me.gone = true;
+          me.el.style.display = "none";
+          F.forget(op.id);
+          F.toast(t("thrown"), function () { F.refuse(r); F.render(); });
+          if (forms.every(function (f) { return f.gone; })) s.close();
+        } }, t("throw_away")));
+      return me;
+    });
+    s = F.sheet(t("not_saved"), [h("p", null, t("refused_help")), forms.map(function (f) { return f.el; })], [F.form.save(function () {
+      var here = forms.filter(function (f) { return !f.gone; }), fine = true, ops = here.map(function (f) { var o = f.op(), x = Limits.check(o.coll, o.set); if (x) { fine = false; f.say(x); } return o; });
+      if (!fine) return;
+      F.ops(ops);
+      here.forEach(function (f) { F.forget(f.id); });
+      s.close();
+    })], { keep: true });
+    var bad = document.querySelector("#layer .bad");
+    if (bad) bad.focus();
+  };
+})(Family);

@@ -10,23 +10,40 @@
       days.push(h("div.tvday" + (x === d ? ".on" : "") + (x === v.today ? ".today" : ""), null, h("span", null, F.dayShort(x)), h("b", null, "" + +x.slice(8, 10)),
         h("div.dots", null, F.eventsOn(x).slice(0, 6).map(function (e) { return h("i", { style: F.paintEvent(e) }); })), F.weather(x)));
     }
-    return [F.banner(), h("div.tvweek", null, days), h("main.tv", null,
+    return [F.banner(), h("div.tvweek", null, days), F.tvBoard ? F.tvBoard() : null, h("main.tv", null,
       h("div.tvmain", null, h("h1", null, d === v.today ? t("today") + ", " + (F.lang === "nb" ? F.long(d).toLowerCase() : F.long(d)) : F.long(d)), F.holiday(d), F.birthdays(d),
         h("div.tvevs", { "data-scroll": "tv" }, evs.length ? evs.map(function (e) {
-          return h("button.tvev" + (F.isPast(e) ? ".gone" : ""), { "data-nav": "1", "data-tv": e.id, onclick: function () { detail(e); } }, h("i.mark", { style: F.paintEvent(e) }), h("span.time", null, F.when(e, d)), h("span.title", null, e.title),
+          return h("button.tvev" + (F.isPast(e) ? ".gone" : ""), { "data-nav": "1", "data-tv": e.id, "data-k": "e:" + e.id, onclick: function () { detail(e); } }, h("i.mark", { style: F.paintEvent(e) }), h("span.time", null, F.when(e, d)), h("span.title", null, e.title),
             h("span.names", null, F.people(F.owners(e)).map(function (p) { return p.name; }).join(", ")));
         }) : h("p.nothing", null, F.knows(d) ? t("nothing") : t("not_known")))),
       h("aside", null, h("div.tvclock", { id: "clock" }, F.time(F.nowLocal())),
         h("h2", null, t("dinner")), h("p", null, meal && meal.title ? meal.title : t("no_dinner")),
-        chores.length ? h("h2", null, t("chores")) : null, h("ul", null, chores.map(function (c) {
-          var p = F.person(c.person);
-          return h("li" + (c.done[d] ? ".done" : ""), null, p ? F.tag(p) : null, c.title);
-        })), (v.countdowns || []).length ? h("ul.tvcounts", null, v.countdowns.slice(0, 2).map(function (c) { return h("li", null, h("b", null, F.daysLeft(c.days)), h("span", null, c.title)); })) : null, h("p.keys", null, t("keys"))))];
+        chores.length ? h("h2", null, t("chores")) : null, h("ul", null, chores.map(function (c) { return h("li", null, choreRow(c, d)); })), (v.countdowns || []).length ? h("ul.tvcounts", null, v.countdowns.slice(0, 2).map(function (c) { return h("li", null, h("b", null, F.daysLeft(c.days)), h("span", null, c.title)); })) : null, h("p.keys", null, t("keys"))))];
   };
-  F.fitTv = function () { // chores without room are counted
+  /* OK ticks it, and once more takes the tick away. */
+  function choreRow(c, d) {
+    var p = F.person(c.person), by = c.done[d], doer = by && F.person(by) || p;
+    return h("button.tvchore" + (by ? ".done" : ""), { "data-nav": "1", "data-k": "c:" + c.key, "aria-pressed": by ? "true" : "false", onclick: function () { F.tick(c, d, p); } },
+      h("i.check", { style: by ? "background:" + (doer ? doer.color : F.NOBODY) : "" }, icon("tick")), h("span", null, c.title), p ? F.tag(p) : null);
+  }
+  function allChores(d) {
+    var box = h("div.tvall");
+    function draw() {
+      var act = document.activeElement, at = act && box.contains(act) && act.getAttribute("data-k");
+      box.innerHTML = "";
+      F.choresOn(d).forEach(function (c) {
+        var b = box.appendChild(choreRow(c, d));
+        if (at === "c:" + c.key) b.focus();
+      });
+    }
+    draw();
+    F.sheet(t("chores") + ", " + (d === F.view.today ? t("today").toLowerCase() : F.long(d)), [box], [h("button.act.main", { "data-nav": "1", onclick: function () { F.closeTop(); } }, t("close"))], { redraw: draw });
+  }
+  F.fitTv = function () { // chores without room are counted, and opened from there
     var ul = document.querySelector(".tv aside ul:not(.tvcounts)"), li = ul && ul.children, i, hidden = 0, more;
     if (!ul || ul.scrollHeight <= ul.clientHeight + 1) return;
-    more = ul.appendChild(h("li", null, t("n_more", { n: 1 })));
+    more = h("button.tvchore.rest", { "data-nav": "1", "data-k": "chores", onclick: function () { allChores(S.day); } }, t("n_more", { n: 1 }));
+    ul.appendChild(h("li", null, more));
     for (i = li.length - 2; i >= 0 && ul.scrollHeight > ul.clientHeight + 1; i--) { li[i].style.display = "none"; hidden++; }
     more.textContent = t("n_more", { n: hidden });
   };
@@ -37,6 +54,11 @@
   }
   F.tvKey = function (code) { // left and right move the day; true: taken
     if (F.busy) return false;
+    if (code === 38 || code === 40) { // everything in one line, from the top: what is due, messages, events, chores
+      var all = Array.prototype.filter.call(document.querySelectorAll("#due [data-nav], #app [data-nav]"), function (e) { return e.offsetWidth; }), i = all.indexOf(document.activeElement), to = i < 0 ? document.querySelector(".tvev") || all[0] : all[i + (code === 40 ? 1 : -1)];
+      if (to) { to.focus(); if (to.scrollIntoView) to.scrollIntoView({ block: "nearest" }); }
+      return true;
+    }
     if (code !== 37 && code !== 39) return false;
     S.day = F.add(S.day, code === 39 ? 1 : -1);
     F.seek();

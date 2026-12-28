@@ -412,10 +412,13 @@ def test_on_the_frames_that_show_pictures(tmp_path):
             settings(client, name, shows=shows)
         settings(client, "quiet", notifications=False)
         assert client.post("/api/family/setup", json=SETUP | {"lang": "nb"}).status_code == 200
+        for name in ("photos", "both", "cal", "quiet"):
+            settings(client, name, reminders=True)
+        ask(client, "off")
         event = {"title": "Football", "start": "2026-12-28T17:00", "remind": [15], "location": "Hall"}
         ops(client, {"coll": "events", "key": "e", "set": event})
         app.state.family.reminders.step()
-        for name, there in (("photos", True), ("both", True), ("cal", False), ("quiet", False)):
+        for name, there in (("photos", True), ("both", True), ("cal", False), ("quiet", False), ("off", False)):
             note = ask(client, name, notes=1).get("notification")
             assert (note is not None) == there, name
             assert not note or (note["title"], note["message"]) == ("Football", "17:00 · Hall")

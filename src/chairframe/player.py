@@ -24,7 +24,7 @@ from .cycle import Cycle, Now
 from .features import FEATURES, USUAL_SIZE, DeviceType, Shows, why_not
 from .models import Kind, Orientation, Rendition, Shape, SourceFile
 from .notifiers import NOTIFIERS, Notifier
-from .notify import Note, Notes
+from .notify import REMINDER, Note, Notes
 from .occasions import Occasions
 
 log = logging.getLogger(__name__)
@@ -79,6 +79,7 @@ class Player:
         self.shows, self.photos_after = Shows.PHOTOS, 10  # the family calendar; minutes until the photos, for BOTH
         self.clock_on = self.weather_on = False  # over the art on the player page (overlay.py); the EO1 has neither
         self.videos_on = self.living_on = self.special_days_on = self.notifications_on = True
+        self.reminders_on = False  # the family calendar's; only someone who has the calendar may switch it on (app.py)
         self.cycle = Cycle(config.default_display_seconds, now=clock, rng=self._rng)
         self._synced: tuple | None = None  # (catalog version, album switches version, occasions state) last synced
         self._albums_version = 0
@@ -122,6 +123,7 @@ class Player:
             self.videos_on, self.living_on = bool(s.get("videos", True)), bool(s.get("living", True))
             self.special_days_on = bool(s.get("special_days", True))
             self.notifications_on = bool(s.get("notifications", True))
+            self.reminders_on = s.get("reminders") is True
             try:
                 self.cycle = Cycle.from_dict(data["cycle"], now=self._clock, rng=self._rng)
             except Exception as e:  # an old or damaged cycle: start a fresh one
@@ -159,6 +161,7 @@ class Player:
             "living": self.living_on,
             "special_days": self.special_days_on,
             "notifications": self.notifications_on,
+            "reminders": self.reminders_on,
         }
 
     def _save_quietly(self) -> None:
@@ -204,6 +207,7 @@ class Player:
             "living": self.living_on and self.videos_on,  # a living photo is a video
             "special_days": self.special_days_on,
             "notifications": self.notifications_on,
+            "reminders": self.reminders_on and self.notifications_on,
             "clock": self.clock_on,
             "weather": self.weather_on,
             "night": self.night_on,
@@ -414,6 +418,7 @@ class Player:
         living: bool | None = None,
         special_days: bool | None = None,
         notifications: bool | None = None,
+        reminders: bool | None = None,
     ) -> None:
         with self._lock:
             if display_seconds is not None:
@@ -446,6 +451,11 @@ class Player:
                 self.notifications_on = notifications
                 if not notifications:
                     self.notes.clear()
+                    self._note_step(start=False)
+            if reminders is not None:
+                self.reminders_on = reminders
+                if not reminders:
+                    self.notes.clear_reminders()
                     self._note_step(start=False)
             if videos is not None or special_days is not None:
                 self._albums_version += 1  # something else can play now
@@ -605,9 +615,9 @@ class Player:
             "scan": {"last_at": self.catalog.last_scan_at, "running": self.catalog.scanning},
             "frame": _frame_info(self._frame),
             "notification": {
-                "showing": {
-                    "title": note.title,
-                    "message": note.message,
+                "showing": {  # a reminder is for those who see the frame
+                    "title": "A reminder from the family calendar" if note.tag.startswith(REMINDER) else note.title,
+                    "message": "" if note.tag.startswith(REMINDER) else note.message,
                     "picture": note.picture is not None,
                     "ends_at": note.ends_at,
                 }

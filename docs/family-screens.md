@@ -27,7 +27,7 @@ calendar.
 `/play` puts the calendar over the photos in an iframe from the same server, so the login is the same cookie. Night hours,
 the Home Assistant dashboard and pages, and the app's menu work as before.
 
-- **Notifications** show over the calendar, also those with a picture.
+- **Notifications** show over the calendar, also those with a picture. The calendar's own reminders come over photos only where that is turned on.
 - **Memory:** while the calendar shows, no photo or video is loaded, and the video decoder is given back. While the photos
   show, the calendar is kept, so that it is back at once and nothing half written is lost.
 - The page inside hears `message` events with `{"chairframe": "hidden"}` when the photos come, and `{"chairframe": "shown"}`
@@ -84,7 +84,8 @@ A Bloomin8 frame with `shows` set to `calendar` gets a page made for its panel (
 - **It always says when it was made and when the next page comes.** A linked calendar that is behind is named too.
 - People have one of the panel's inks *and* one or two letters, and no two have the same, so nobody has to tell the colours
   apart. Everything else is black on white, without greys, since the panel would make dots of them.
-- Until the family is set up, the page says how, with a QR code.
+- Until the family is set up, the page says how, with a QR code. After that a frame has to be let in: choose the calendar for it **in a browser that has the calendar**, which
+  must also be the one that pressed **Connect**. Until then its page says so. It is taken out under More, Screens and phones ([why](family.md#what-a-guest-sees)).
 
 **When:** just after midnight (00:05), and at 6, 12, 16 and 19, in the family's time zone (`UPDATES`). A frame's clock is not exact:
 one that wakes up to 20 minutes early gets the page of the update it woke for, also the new day's. An edit is seen at the next
@@ -94,4 +95,4 @@ one, or with **Show now**.
 promise an update that has passed. Five a day is about what photos cost at their usual six hours (four a day). To save, take
 times out of `UPDATES`; midnight and 6 matter most.
 
-The page's file has a name nobody can guess, since the frame fetches it without a login, and is deleted when a later page is made.
+The page's file has a name nobody can guess, since the frame fetches it without a login. It is deleted as soon as the frame says that it has it, and can be fetched for 15 minutes at most.

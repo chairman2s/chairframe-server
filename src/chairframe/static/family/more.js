@@ -26,7 +26,7 @@
       })))));
   };
   var SERVICE = { google: "Google", outlook: "Outlook", apple: "Apple", caldav: "CalDAV" };
-  function clock(at) { var d = new Date(at * 1000); return ("0" + d.getHours()).slice(-2) + ":" + ("0" + d.getMinutes()).slice(-2); }
+  function clock(at) { return F.time(F.localOf(at * 1000)); }
   function account(a) {
     return h("button.row.account", { "data-nav": "1", onclick: function () { if (F.account) F.account(a); } },
       h("i.dot." + (a.state === "ok" ? "ok" : "bad")), h("span", null, a.name, h("small", null, (SERVICE[a.service] || a.service) + " · " + (a.state === "ok" ? t("synced") : a.state === "login" ? t("login_again") : t("trouble")) +

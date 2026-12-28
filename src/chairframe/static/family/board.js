@@ -10,6 +10,16 @@
   F.icons({ message: "M4 5h16v11.500h-9.500L6 20.500v-4H4zM8.500 9.500h7M8.500 12.500h4.500" });
   function current() { var d = F.view.today; return (F.view.messages || []).filter(function (m) { return m.text && (!m.until || m.until >= d); }); }
 
+  /* On the TV: one line each, to open and read. */
+  F.tvBoard = function () {
+    var all = current(), some = all.length > 2 ? all.slice(0, 1) : all;
+    if (!all.length) return null;
+    return h("div.tvmsgs", { role: "region", "aria-label": t("messages") }, some.map(function (m) {
+      var p = m.person && F.person(m.person);
+      return h("button.tvmsg", { "data-nav": "1", "data-k": "m:" + m.key, onclick: function () { F.openMessage(m); } }, p ? F.tag(p) : icon("message"), h("span", null, m.text));
+    }), all.length > some.length ? h("button.tvmsg.few", { "data-nav": "1", "data-k": "messages", onclick: function () { F.allMessages(); } }, t("n_more", { n: all.length - 1 })) : null);
+  };
+
   /* Above the week. Nothing written: nothing there. */
   F.board = function () {
     var all = current(), phone = F.S.screen === "phone", show = phone ? 1 : 3, some = all.length > show ? all.slice(0, phone ? 1 : 2) : all;
@@ -30,10 +40,12 @@
     var s = F.sheet(t("messages"), current().map(function (m) {
       var p = m.person && F.person(m.person);
       return h("button.row.msgrow", { "data-nav": "1", onclick: function () { s.close(); F.openMessage(m); } }, p ? F.tag(p) : icon("message"), h("span", null, m.text));
-    }), [h("button.act.main", { "data-nav": "1", onclick: function () { s.close(); F.editMessage(null); } }, icon("plus"), t("new_message"))]);
+    }), F.S.screen === "tv" ? null : [h("button.act.main", { "data-nav": "1", onclick: function () { s.close(); F.editMessage(null); } }, icon("plus"), t("new_message"))]);
   };
   F.openMessage = function (m) {
-    var p = m.person && F.person(m.person), s = F.sheet(p ? p.name : t("message"), [h("p.msgtext", null, m.text), m.until ? h("p", null, t("until_day", { d: F.lang === "nb" ? F.long(m.until).toLowerCase() : F.long(m.until) })) : null], [
+    var p = m.person && F.person(m.person);
+    if (F.S.screen === "tv") return F.sheet(p ? p.name : t("message"), [h("p.msgtext", null, m.text)], [h("button.act.main", { "data-nav": "1", onclick: function () { F.closeTop(); } }, t("close"))], { focus: ".sheetfoot .main" });
+    var s = F.sheet(p ? p.name : t("message"), [h("p.msgtext", null, m.text), m.until ? h("p", null, t("until_day", { d: F.lang === "nb" ? F.long(m.until).toLowerCase() : F.long(m.until) })) : null], [
       h("button.act.atleft", { "data-nav": "1", onclick: function () { s.close(); F.editMessage(m); } }, t("change")),
       h("button.act.main", { "data-nav": "1", onclick: function () {
         s.close();
@@ -48,10 +60,10 @@
     var s = F.sheet(t(m ? "message" : "new_message"), [m ? null : h("p", null, t("msg_help")), h("div.field", null, box, left), h("div.field", null, h("span", null, t("msg_from")), form.picker(who, false)), form.field(t("show_until"), until),
       h("div.pick", null, [["today", 0], ["three_days", 3], ["a_week", 7], ["a_month", 30]].map(function (x) { return h("button.chip.dayc", { "data-nav": "1", onclick: function () { until.value = F.add(today, x[1]); } }, t(x[0])); }))],
     [h("button.act.main", { "data-nav": "1", onclick: function () {
-      var text = box.value.trim();
+      var text = box.value.trim(), day = F.view.today;
       if (!text) return box.focus();
       if (F.S.screen === "phone") F.save("family.me", who[0] || "");
-      F.ops([{ coll: "messages", key: m ? m.key : F.id(), set: { text: text, person: who[0] || "", until: until.value && until.value >= today ? until.value : F.add(today, 7) } }]);
+      F.ops([{ coll: "messages", key: m ? m.key : F.id(), set: { text: text, person: who[0] || "", until: until.value && until.value >= day ? until.value : F.add(day, 7) } }]);
       s.close();
     } }, t(m ? "save" : "put_up"))], { focus: "#message" });
   };

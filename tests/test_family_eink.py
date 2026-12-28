@@ -145,8 +145,9 @@ def test_in_norwegian_and_with_a_calendar_that_is_behind(drawn):
 # ---- the frame that sleeps ----
 
 
-def connected(client):
-    client.post("/api/ui/devices", json={"name": "Hall", "type": "eink", "orientation": "portrait"})
+def connected(client, add=True):
+    if add:
+        client.post("/api/ui/devices", json={"name": "Hall", "type": "eink", "orientation": "portrait"})
     assert client.post("/api/ui/devices/hall/bloomin8", json={"address": "192.168.1.50"}).status_code == 200
 
 
@@ -162,6 +163,9 @@ def test_a_frame_picks_up_the_calendar(env):  # noqa: F811
     assert pull(client, frame)["type"] == "SHOW"  # not set up yet: how to
     body = {"tz": "Europe/Oslo", "lang": "en", "people": [{"name": "Ida"}]}
     assert client.post("/api/family/setup", json=body).status_code == 200
+    assert devices(client)["hall"]["let_in"] is False
+    connected(client, add=False)  # now by someone who has the calendar
+    assert devices(client)["hall"]["let_in"] is True
     clock.t = at("2026-12-28T05:58")
     a = pull(client, frame)
     assert a["status"] == 200 and a["data"]["next_cron_time"] == "2026-12-28T11:00:15Z"  # noon in Oslo

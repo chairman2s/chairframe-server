@@ -1,7 +1,7 @@
 """What is fetched from outside the home now and then: the weather and calendars by link (docs/family-more.md).
 
-Rounds(store, *parts)     a thread that calls each part's step() when it is due: at once after an edit in the store
-                          that the part asks to hear about (`colls`), else after the seconds step() gave
+Rounds(store, *parts)     a thread for each part, that calls its step() when it is due: at once after an edit in the
+                          store that the part asks to hear about (`colls`), else after the seconds step() gave
 keep(path, data), kept(path)      a small file of one's own, whole or not there
 """
 
@@ -33,30 +33,34 @@ class Part(Protocol):
 class Rounds:
     def __init__(self, store: Store, *parts: Part) -> None:
         self._store, self._parts = store, parts
-        self._bell, self._stopping = threading.Event(), False
-        self._thread: threading.Thread | None = None
-        store.listen(self._bell.set)
+        self._bells, self._stopping = [threading.Event() for _ in parts], False
+        self._threads: list[threading.Thread] = []
+        store.listen(self._ring)
 
     def start(self) -> None:
-        if not self._thread:
-            self._thread = threading.Thread(target=self._loop, name="family-outside", daemon=True)
-            self._thread.start()
+        if not self._threads:
+            for part, bell in zip(self._parts, self._bells, strict=True):
+                args, name = (part, bell), f"family-{type(part).__name__.lower()}"
+                self._threads.append(threading.Thread(target=self._loop, args=args, name=name, daemon=True))
+                self._threads[-1].start()
 
     def stop(self) -> None:
         self._stopping = True
-        self._bell.set()
-        if self._thread:
-            self._thread.join(timeout=5)
+        self._ring()
+        until = time.monotonic() + 5
+        for thread in self._threads:
+            thread.join(max(0.0, until - time.monotonic()))
 
-    def _loop(self) -> None:
-        due = [0.0] * len(self._parts)
-        seen: list[tuple[int, ...] | None] = [None] * len(self._parts)
+    def _ring(self) -> None:
+        for bell in self._bells:
+            bell.set()
+
+    def _loop(self, part: Part, bell: threading.Event) -> None:
+        due, seen = 0.0, None
         while not self._stopping:
-            for i, part in enumerate(self._parts):
-                stamp = self._store.changed(*part.colls)
-                if self._stopping or (time.monotonic() < due[i] and stamp == seen[i]):
-                    continue
-                seen[i] = stamp
+            stamp = self._store.changed(*part.colls)
+            if time.monotonic() >= due or stamp != seen:
+                seen = stamp
                 try:
                     wait = part.step()
                 except Exception:
@@ -64,9 +68,9 @@ class Rounds:
                         return
                     log.exception("family: %s", type(part).__name__)
                     wait = AFTER_A_FAULT
-                due[i] = time.monotonic() + max(1.0, wait)
-            self._bell.wait(max(0.0, min(due, default=3600.0) - time.monotonic()))
-            self._bell.clear()
+                due = time.monotonic() + max(1.0, wait)
+            bell.wait(max(0.0, due - time.monotonic()))
+            bell.clear()
 
 
 def keep(path: Path, data: Any) -> None:

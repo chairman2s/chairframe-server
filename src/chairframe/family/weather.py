@@ -40,10 +40,11 @@ def fetch(url: str, params: dict[str, Any]) -> dict[str, Any]:
     try:
         with httpx.stream("GET", url, params=params, timeout=15, headers={"User-Agent": "ChairFrame"}) as r:
             r.raise_for_status()
+            until = time.monotonic() + 30
             raw = b""
             for chunk in r.iter_bytes():
                 raw += chunk
-                if len(raw) > MAX_BYTES:
+                if len(raw) > MAX_BYTES or time.monotonic() > until:
                     raise NoAnswer("too long an answer")
         out = httpx.Response(200, content=raw).json()
     except (httpx.HTTPError, ValueError) as e:

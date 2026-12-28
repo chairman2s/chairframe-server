@@ -26,7 +26,8 @@ This file is the contract between the parts. Where the code and this file disagr
 | The pages | `static/family/` |
 
 The database is one SQLite file, `DATA_DIR/family.sqlite3`. Only the standard library's `sqlite3`. Each day's first change also makes a copy in
-`DATA_DIR/family-backups/`; the last 7 are kept. To go back to one: stop the server, delete `family.sqlite3`, `-wal` and `-shm`, and copy it there.
+`DATA_DIR/family-backups/`; the last 7 are kept. To go back to one: stop the server, move `family.sqlite3`, `-wal` and `-shm` away, and copy it there as `family.sqlite3`.
+When the file is damaged or gone, the page offers that itself: [When it cannot be opened](#when-it-cannot-be-opened).
 
 ## Records
 
@@ -64,6 +65,7 @@ in place. An override whose date the pattern no longer has is dormant: kept, not
 ```
 
 → `{"rev": 415, "results": [{"id": "k3j9…", "rev": 413}, …]}`. An op that cannot be applied gives `{"id", "error"}` and the others still count.
+`error` is in English. Where a page can say more, `code` and `code_args` say it too. There is one so far: `"stars"` with `{"have": 3, "cost": 5}`.
 
 - The server's order decides. An op's `id` is remembered, so a repeated one does nothing and gives its first answer.
 - `set` changes only the fields it names. Two people changing different fields both get their way; for the same field the
@@ -77,6 +79,8 @@ in place. An override whose date the pattern no longer has is dormant: kept, not
   becomes, in the household's zone. The server moves the series' own first date just as far, and gives it the new time of day and length. A move to
   another weekday moves the days in `BYDAY` along, and `BYMONTHDAY` for a monthly one; overrides and `UNTIL` move with it.
 - Deleting an event deletes its overrides, and deleting a list its items. Bringing one back, with any `set`, brings them back too.
+- A `spent` needs its stars: when the person has fewer than it costs, also because another device was first, it is refused with the code `stars`.
+  Without `title` and `cost` it takes those of its `reward`. Putting back a backup or an entry of the history asks no such thing.
 - `null` in `set` takes a field away; an override then has the series' value again.
 - `start` and `end` over HTTP are in the household's zone, as the view gives them, and are put into the event's own `tz` (unless `set` names `tz`).
 - A client knows its own edits: a delete right after one's own change needs no newer `base`. An edit of one date or one item keeps the whole event or list
@@ -86,7 +90,8 @@ in place. An override whose date the pattern no longer has is dormant: kept, not
 - An edit of a date that a `split` has given to another event since, goes to that event.
 - Moving only the first date (`set` with `start`, no `occurrence`) to a day the rule does not have moves the rule along. A `set` that names `rrule` is
   taken as it is, but for `UNTIL`, which is kept as RFC 5545 wants it: a date for all day, else the end of that day in UTC.
-- At most 1,000 ops in a request. An answer 5xx, or none: send the same again. 4xx: it will never be taken.
+- At most 1,000 ops in a request. **Only a result for an op says that it was taken or refused.** After any other answer, or none, send the same again: 404 or 403 may come from
+  a server without its calendar, or from something else at its address. 401: wait until the device is let in again. 400, 413 or 422: send fewer at a time.
 
 `GET /api/family/rev` → `{"rev": 415, "page": "<version of the page>"}`. Cheap; pages ask every 3 s. With `?after=415&wait=25` it
 answers as soon as there is something newer, or after 25 s.
@@ -244,11 +249,55 @@ not `application/json` or a picture (415), and any request for a name that a str
 | `GET /ask/<code>` | `{"known": false}`; once let in `true`, with the cookie. 404: ask again | yes |
 | `POST /let-in` | `{code}` → `{"ok", "name"}` | |
 | `POST /join` | `{"url", "qr": "data:image/svg+xml…", "code", "seconds"}`; `GET /join.svg` is only the picture | |
-| `GET /devices` | `{"devices": [{"id", "name", "added", "seen", "me"}]}`; `DELETE /devices/<id>` | |
+| `GET /devices` | `{"devices": [{"id", "name", "added", "seen", "me", "eink"}]}`; `DELETE /devices/<id>`. `eink`: a frame without a browser, [see below](#what-a-guest-sees) | |
+| `POST /recover` | only while the calendar [cannot be opened](#when-it-cannot-be-opened) | |
 | `POST /notes?lang=nb` | the photo as the body, see below; 501 when the server cannot read photos | |
 
 Errors are `{"detail": "words for people"}`. The pages' own files are under `/family/static/`; `{{VERSION}}` in `index.html` becomes their version, and an address with
 `?v=<version>` is kept by the browser for good.
+
+### What a guest sees
+
+Someone on the home network, or a device there, that was not let in:
+
+| | |
+|---|---|
+| **Cannot see** | Anything of the calendar: events, names, lists, reminders, its history, backups and links. Nor can they give it to a frame |
+| **Can see** | That there is a calendar, today's date and the first day of the week (`/hello`); the names of the frames and which of them show it; all photos, and what Home Assistant sends to frames |
+| **Can do** | All that the photo part can: change a frame's settings, also take the calendar or its reminders *off* a frame, add photos, press **Show now** |
+
+- **E-ink** has no browser, so no cookie. Choosing the calendar for such a frame, or connecting one that has it, takes a browser that was let in; the frame is then let in by its token
+  (`X-Access-Token`, 401 or 409 otherwise, with words). It is in the list of screens and phones like the others, and is taken out there. A frame that is not let in shows how to do it.
+  One that was connected before this, or by a guest, has to be connected again.
+- **Reminders** on frames that show photos can be read by everyone who asks the server what such a frame shows. They are off until someone who was let in turns
+  them on for that frame (**The calendar's reminders**, `reminders` in [`web-api.md`](web-api.md)). Walls that show the calendar have their own.
+- **What this does not stop.** The home network has no encryption here: who can listen in on it can read what passes. And a Bloomin8 frame tells its own settings, the token too, to whoever asks it while
+  it is awake; that is how it is made. A guest who knows that can fetch the page of an e-ink frame that has the calendar. For guests you do not trust: a guest Wi-Fi, or no calendar on e-ink.
+
+### When it cannot be opened
+
+The photos never wait for the calendar. While it is away, everything under `/api/family/` answers **503** (not 404, and `/hello` does not say `set_up: false`):
+
+```json
+{"detail": "words for people, in English", "code": "damaged", "known": true, "copies": [{"name": "family-2026-12-27", "day": "2026-12-27"}]}
+```
+
+| `code` | |
+|---|---|
+| `damaged` | SQLite cannot read `family.sqlite3`. Nothing is written to it |
+| `empty` | it is empty or gone, but there are copies in `family-backups/` with a calendar in them. Without copies it is a new home, as at the first start |
+| `unavailable` | something else: no rights, the disk is not there. The server tries again when asked, at most every 10 s |
+
+A page keeps its edits and asks again, as when nobody answers. A 503 without a `code` is a full disk or the like. `known` and `copies` (newest first) are for a browser that was let in when that copy was made; others get
+`false` and `[]`. `/family` itself answers 503 with a page of its own that says this and has the buttons.
+
+`POST /api/family/recover` with `{"copy": "<name>"}` goes back to that copy, and with `{"new": true}` begins an empty calendar: 200 `{"ok": true}` and it is there at once, without a restart. 401 or 404: not for this browser. 409: that copy is damaged too.
+The damaged file is kept as `family-damaged-<time>.sqlite3`; for a new calendar the copies go to `family-backups/earlier-<time>/`. When no browser is known any more, `FAMILY_OPEN=1` lets anyone choose.
+
+**One record** that cannot be read, or is of a kind this version does not know, is not a reason to stop. It is taken from the history or a daily copy when it is there as it was, else kept in the table `aside`, named in the log (never
+with its text), and tried again at each start. An event that is lost this way is not deleted in a linked calendar; it comes back from there.
+
+**A clock that is wrong for a while**, as after a power cut, takes nothing: history, copies and answers are only cleared out by a date that is within 7 days of the last one the server saw, or that has stood for a day.
 
 ## The pages
 
@@ -257,19 +306,30 @@ Errors are `{"detail": "words for people"}`. The pages' own files are under `/fa
 | `/family` | Picks the page for this screen; `?screen=wall`, `phone`, `tv`, `eink` chooses, and is remembered |
 | wall | Touch, landscape or portrait, from 1024×600 |
 | phone | Everything can be done here |
-| tv | Large type. Left and right change the day, up and down the event, OK opens, Back closes |
+| tv | Large type. Left and right change the day; up and down go through reminders, messages, events and chores; OK opens, or ticks and unticks a chore; Back closes. Nothing needs letters |
 | eink | Today and the week, no scrolling. It always says when it was made |
 
 They are plain ES5 and CSS that Chrome 58 (Android 8) knows: no flex `gap`, `clamp()`, `inset` or `aspect-ratio`. All talk to the server through
 one function in `static/family/api.js`, `Family.request(method, path, body, callback(status, json))`, so the demo page puts a pretend server
 in its place and runs the same files.
 
-Edits go into an outbox in `localStorage` first, and leave it when the server has answered. With the server away a page shows what it had, and says so.
+**Edits** (`outbox.js`) go into `localStorage` first, each under a key of its own (`family.op.<number>.<id>`), so that two tabs never write over each other's. Every tab sends all that
+are there; the ids make repeats harmless. One leaves only with the server's result for it. When there is no room to keep one, the page says so, asks before it closes, and sends it from memory.
+One the server refuses moves to `family.no.<id>`, and a sheet shows all that was written, with the field that is wrong, to put right and save again (`trouble.js`).
+What an input lets in is what `fields.py` takes (`limits.js`, compared by a test).
+
+**With the server away** a page shows what it had with the edits on top (`guess.js`), says so, and asks every 2.5 s whether it is back. `tests/test_family_js.py` compares what the page guesses
+with what the server makes of the same edits. A reward's stars go at once, so it is not taken twice.
+
+**The time** (`clock.js`) is the server's, from the `Date` of its answers, in the household's zone; in between, the time that has passed is counted. So a wrong clock on a tablet, one that is put
+right, and summer time change nothing. A device that slept with the server away goes by its own clock until there is an answer.
+
+`tests/test_family_pages.py` tries all this in a real browser, where there is one.
 
 ## A school note
 
-1. The phone sends the photo: `POST /api/family/notes` (the JPEG as the body) → `{"text": "…", "lines": [{"text", "x", "y", "w", "h", "conf", "digits", "n"}]}`
-   (the box as parts, 0–1, of the photo's width and height; `conf` 0–100, `digits` the same for the least clear number, -1 without one; `n` the line's index in `text`). Tesseract, on the
+1. The phone sends the photo: `POST /api/family/notes` (the JPEG as the body) → `{"text": "…", "lines": [{"text", "x", "y", "w", "h", "conf", "digits", "n", "cells"}]}`
+   (the box as parts, 0–1, of the photo's width and height; `conf` 0–100, `digits` the same for the least clear number, -1 without one; `n` the line's index in `text`; `cells` its parts that stand apart: `[place in the line's text, left, right]`). Tesseract, on the
    home server; the photo is not kept.
    A photo with no text that can be read gives 422 with a sentence for the person (take a flatter, sharper photo); one that was hard to read
    has the sentence in `warning`.
@@ -278,6 +338,9 @@ Edits go into an outbox in `localStorage` first, and leave it when the server ha
    What is called off comes with the title `Avlyst: …` / `Cancelled: …`, the flag `cancelled` and `sure` 0.3 at most.
    The page passes `dateOrder` (`mdy` for the US, `dmy` for other countries) once the holidays' country is chosen, since 3/12 in English can be either.
    `sure` is 0.75 or more only when all the evidence is there (`missing` in `notes.js`): day and month written together, the name in the
-   same sentence or row, one date in it, a weekday that agrees, soon, and no word of moving, calling off, the past or doubt.
+   same part of the sentence or row, a weekday that agrees, soon, the shape of an announcement, and no word of moving, calling off,
+   the past or doubt. A date that opens the note or stands beside a place or a sender needs an event of its own.
+   A month drawn as a table is read by its columns (`cells` of the photo's lines) and is never sure (flag `grid`).
+   Left out: days just passed, case numbers, scores, numbered rules, menus and what is done every week.
    Everything else is under 0.75 with the reason in `why`; the flag `doubt` means the line may say that it is off or moved.
 3. **The person sees each date beside the line it came from and confirms it. Nothing is saved before that**, however sure the reader is.

@@ -29,6 +29,7 @@ COOKIE, ASK_COOKIE = "chairframe_family", "chairframe_ask"
 COOKIE_SECONDS = 400 * 86_400  # the most a browser keeps one
 RENEW_SECONDS = 30 * 86_400
 CODE_SECONDS = 600
+_EINK = "eink:"  # before the hash of an e-ink frame's token: no cookie can have such a hash
 TRIES = 20  # wrong codes from one address in CODE_SECONDS
 ALL_TRIES = 500  # and from everywhere
 MAX_ASKING = 100
@@ -45,6 +46,7 @@ class Device:
     added: float
     seen: float
     renewed: float  # when it last got its cookie
+    eink: bool = False  # a frame that only gets a picture (app.py): it cannot open anything
 
 
 @dataclass(slots=True)
@@ -63,7 +65,7 @@ class _Tries:
     at: dict[str, list[float]] = field(default_factory=dict)
 
     def check(self, address: str, now: float) -> None:
-        self.at = {a: kept for a, ts in self.at.items() if (kept := [t for t in ts if t > now - CODE_SECONDS])}
+        self.at = {a: kept for a, ts in self.at.items() if (kept := [t for t in ts if abs(now - t) < CODE_SECONDS])}
         if len(self.at.get(address, ())) >= TRIES or sum(map(len, self.at.values())) >= ALL_TRIES:
             raise HTTPException(429, "too many wrong codes: wait ten minutes")
 
@@ -71,33 +73,11 @@ class _Tries:
         self.at.setdefault(address, []).append(now)
 
 
-class Access:
-    def __init__(
-        self,
-        store: Store,
-        *,
-        open_: bool = False,
-        hosts: Iterable[str] = (),
-        clock: Callable[[], float] = time.time,
-    ) -> None:
-        """`open_`: everyone is let in. `hosts`: more names this server is reached by."""
-        self.store, self.open, self._clock = store, open_, clock
-        self._hosts = {h.strip().lower() for h in hosts if h.strip()}
-        self._lock = threading.Lock()
-        self._codes: dict[str, float] = {}  # join code -> until
-        self._asks: dict[str, _Ask] = {}
-        self._tries = _Tries()
-        self._just_set_up: tuple[str, float] | None = None
-        with store.transaction() as db:
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE,"
-                " name TEXT NOT NULL, added REAL NOT NULL, seen REAL NOT NULL,"
-                " renewed REAL NOT NULL)"
-            )
-            rows = db.execute("SELECT hash, id, name, added, seen, renewed FROM devices").fetchall()
-        self._devices = {h: Device(*rest) for h, *rest in rows}
+class Door:
+    """Is it our own page that asks? `hosts`: more names this server is reached by."""
 
-    # ---- our own page? ----
+    def __init__(self, hosts: Iterable[str] = ()) -> None:
+        self._hosts = {h.strip().lower() for h in hosts if h.strip()}
 
     def door(self, request: Request) -> None:
         host = request.headers.get("host", "")
@@ -135,10 +115,41 @@ class Access:
             return False
         return "." not in name or any(name.endswith("." + home) for home in _HOME)
 
+
+class Access(Door):
+    def __init__(
+        self,
+        store: Store,
+        *,
+        open_: bool = False,
+        hosts: Iterable[str] = (),
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        """`open_`: everyone is let in. `hosts`: more names this server is reached by."""
+        super().__init__(hosts)
+        self.store, self.open, self._clock = store, open_, clock
+        self._lock = threading.Lock()
+        self._codes: dict[str, float] = {}  # join code -> until
+        self._asks: dict[str, _Ask] = {}
+        self._tries = _Tries()
+        self._just_set_up: tuple[str, float] | None = None
+        with store.transaction() as db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE,"
+                " name TEXT NOT NULL, added REAL NOT NULL, seen REAL NOT NULL,"
+                " renewed REAL NOT NULL)"
+            )
+            rows = db.execute("SELECT hash, id, name, added, seen, renewed FROM devices").fetchall()
+        self._devices = {h: Device(*rest, eink=h.startswith(_EINK)) for h, *rest in rows}
+
     # ---- one of ours? ----
 
     async def guard(self, request: Request) -> Device | None:
-        """For Depends(): lets the family's devices through. None: everyone is let in, and this one is not known."""
+        """For Depends(): `check`, on the event loop."""
+        return self.check(request)
+
+    def check(self, request: Request) -> Device | None:
+        """Lets the family's devices through. None: everyone is let in, and this one is not known."""
         self.door(request)
         device = self.device(request)
         if device is None and not self.open:
@@ -151,9 +162,31 @@ class Access:
             return None
         h, now = _hash(token), self._clock()
         d = self._devices.get(h)
-        if d and now - d.seen > 3600:
+        if d and abs(now - d.seen) > 3600:  # also when the clock was ahead for a while
             d = self._devices[h] = replace(d, seen=now)
         return d
+
+    # ---- e-ink frames, which have no browser and no cookie (docs/family-screens.md) ----
+
+    def let_eink_in(self, token: str, name: str) -> None:
+        """The frame that holds this token may have the calendar's picture, until someone takes it out."""
+        if (h := _EINK + _hash(token)) not in self._devices:
+            self._keep(h, name)
+
+    def eink(self, token: str) -> bool:
+        """Whether the frame with this token may."""
+        h, now = _EINK + _hash(token), self._clock()
+        if (d := self._devices.get(h)) and abs(now - d.seen) > 3600:
+            self._devices[h] = replace(d, seen=now)
+        return d is not None or self.open
+
+    def knows_eink(self, token: str) -> bool:
+        """`eink`, when it is not the frame that asks."""
+        return self.open or _EINK + _hash(token) in self._devices
+
+    def take_eink_out(self, token: str) -> None:
+        if d := self._devices.get(_EINK + _hash(token)):
+            self.take_out(d.id)
 
     def save_seen(self) -> None:
         """When each device was last here; to the hour, and not on the event loop."""
@@ -165,7 +198,8 @@ class Access:
 
     @property
     def set_up(self) -> bool:
-        return self.store.record("settings", "family") is not None
+        """Also when the settings cannot be read: else the next one to come would be let in as the first."""
+        return self.store.record("settings", "family") is not None or bool(self._devices)
 
     def let_in(self, response: Response, request: Request, name: str) -> Device:
         """A new device: puts its cookie on the response."""
@@ -174,17 +208,21 @@ class Access:
         return self._devices[_hash(token)]
 
     def _add(self, name: str) -> str:
-        token, now = secrets.token_urlsafe(32), self._clock()
-        d = Device(secrets.token_hex(6), " ".join(name.split())[:60] or "?", now, now, now)
-        with self.store.transaction() as db:
-            db.execute("INSERT INTO devices VALUES (?, ?, ?, ?, ?, ?)", (d.id, _hash(token), d.name, now, now, now))
-        self._devices[_hash(token)] = d
+        token = secrets.token_urlsafe(32)
+        self._keep(_hash(token), name)
         return token
+
+    def _keep(self, h: str, name: str) -> None:
+        now = self._clock()
+        d = Device(secrets.token_hex(6), plain_name(name), now, now, now, h.startswith(_EINK))
+        with self.store.transaction() as db:
+            db.execute("INSERT INTO devices VALUES (?, ?, ?, ?, ?, ?)", (d.id, h, d.name, now, now, now))
+        self._devices[h] = d
 
     def renew(self, response: Response, request: Request) -> None:
         """A browser forgets a cookie after 400 days, also on a wall that shows the page all the time."""
         d, now = self.device(request), self._clock()
-        if d and now - d.renewed > RENEW_SECONDS:
+        if d and abs(now - d.renewed) > RENEW_SECONDS:
             token = request.cookies[COOKIE]
             with self.store.transaction() as db:
                 db.execute("UPDATE devices SET renewed = ? WHERE id = ?", (now, d.id))
@@ -196,7 +234,8 @@ class Access:
             found = [h for h, d in self._devices.items() if d.id == id_]
             if not found:
                 raise HTTPException(404, "no such screen")
-            if len(self._devices) == 1 and not self.open:
+            others = [d for h, d in self._devices.items() if h not in found and not d.eink]
+            if not others and not self.open and not self._devices[found[0]].eink:
                 raise HTTPException(409, "this is the only one: without it nobody could get in")
             with self.store.transaction() as db:
                 db.execute("DELETE FROM devices WHERE id = ?", (id_,))
@@ -217,7 +256,7 @@ class Access:
         if not self.set_up:
             self._just_set_up = (h, now)
             return True
-        if self._just_set_up and self._just_set_up[0] == h and now - self._just_set_up[1] < CODE_SECONDS:
+        if self._just_set_up and self._just_set_up[0] == h and abs(now - self._just_set_up[1]) < CODE_SECONDS:
             return False
         raise HTTPException(409, "the calendar is set up already: scan the code on a screen that is in")
 
@@ -228,7 +267,7 @@ class Access:
         does not fill the house with keys."""
         with self._lock:
             now = self._clock()
-            self._codes = {c: until for c, until in self._codes.items() if until > now}
+            self._codes = {c: until for c, until in self._codes.items() if _good(until, now)}
             for code, until in self._codes.items():
                 if until - now > CODE_SECONDS / 2:
                     return code, until - now
@@ -241,7 +280,7 @@ class Access:
         now = self._clock()
         with self._lock:
             self._tries.check(address, now)
-            if self._codes.get(_plain(code), 0) <= now:
+            if not _good(self._codes.get(_plain(code), 0), now):
                 self._tries.wrong(address, now)
                 raise HTTPException(404, "this code is too old: scan a new one")
 
@@ -250,14 +289,14 @@ class Access:
     def ask(self, response: Response, request: Request, name: str) -> str:
         now, address = self._clock(), _address(request)
         with self._lock:
-            self._asks = {c: a for c, a in self._asks.items() if a.until > now}
+            self._asks = {c: a for c, a in self._asks.items() if _good(a.until, now)}
             mine = [c for c, a in self._asks.items() if a.address == address and not a.token]
             for old in mine[:-9]:  # behind a proxy the whole house has one address
                 del self._asks[old]
             if len(self._asks) >= MAX_ASKING:
                 raise HTTPException(429, "too many are asking: wait ten minutes")
             code, secret = _code(6), secrets.token_urlsafe(32)
-            self._asks[code] = _Ask(" ".join(name.split())[:60] or "?", now + CODE_SECONDS, _hash(secret), address)
+            self._asks[code] = _Ask(plain_name(name), now + CODE_SECONDS, _hash(secret), address)
         self._cookie(response, request, ASK_COOKIE, secret, CODE_SECONDS)
         return code
 
@@ -265,7 +304,7 @@ class Access:
         """Whether the screen that asked has been let in; then the response has its cookie."""
         with self._lock:
             a = self._asks.get(_plain(code))
-            if a is None or a.until <= self._clock() or _hash(request.cookies.get(ASK_COOKIE, "")) != a.secret:
+            if a is None or not _good(a.until, self._clock()) or _hash(request.cookies.get(ASK_COOKIE, "")) != a.secret:
                 raise HTTPException(404, "this code is too old")
             if not a.token:
                 return False
@@ -278,7 +317,7 @@ class Access:
         with self._lock:
             self._tries.check(address, now)
             a = self._asks.get(_plain(code))
-            if a is None or a.until <= now:
+            if a is None or not _good(a.until, now):
                 self._tries.wrong(address, now)
                 raise HTTPException(404, "no screen shows this code now")
             a.token = a.token or self._add(a.name)
@@ -289,6 +328,17 @@ def scheme(request: Request) -> str:
     """https also when a proxy in front of us speaks it."""
     said = request.headers.get("x-forwarded-proto", "").partition(",")[0].strip().lower()
     return said if said in ("http", "https") else request.url.scheme
+
+
+def plain_name(name: str) -> str:
+    """A device's name as it can be kept and shown: no half letters, no control characters."""
+    name = "".join(c if c.isprintable() else " " for c in name[:1000].encode("utf-8", "replace").decode())
+    return " ".join(name.split())[:60] or "?"
+
+
+def _good(until: float, now: float) -> bool:
+    """Whether a code still works. One made while the clock was ahead does not work until then."""
+    return 0 < until - now <= CODE_SECONDS
 
 
 def device_name(agent: str) -> str:

@@ -1124,6 +1124,7 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
     ["living", "Living photos", "Photos that move gently in 3D. Off: their stills play."],
     ["special_days", "Special days", "Scenes and albums for birthdays, Christmas and the like."],
     ["notifications", "Notifications", "Messages and pictures from Home Assistant."],
+    ["reminders", "The calendar's reminders", "Over the photos. Everyone on your network can then read them. Turn this on in a browser that has the family calendar."],
     ["clock", "Clock and date", "In the bottom left corner. Tap the frame's screen to hide or show it there."],
     ["weather", "Weather", "Beside the clock. It comes from Home Assistant."],
     ["night", "Screen off at night", "Needs the ChairFrame app on the frame."],
@@ -1137,7 +1138,9 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
     $("devShows").replaceChildren(...SHOWS.filter(([id]) => !(eink && id === "both")).map(([id, t]) => { const o = el("option", "", t); o.value = id; return o; }));
     $("devShows").value = x.shows || "photos"; $("devShows").disabled = !!why;
     $("devAfter").value = st.photos_after || 10;
-    $("devShowsHint").dataset.why = why || (eink ? "A new page just after midnight, at 6, 12, 16 and 19." : "");
+    $("devShowsHint").dataset.why = why || (!eink ? "" : x.let_in === false && x.bloomin8
+      ? "This frame has not been let in, so it shows no calendar. In a browser that has the family calendar, wake the frame and press Connect again."
+      : "Choose the calendar in a browser that has it: that lets the frame in. A new page just after midnight, at 6, 12, 16 and 19.");
     showsChanged();
   }
   function showsChanged() {
@@ -1197,7 +1200,7 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
       if (x.new) top.append(el("span", "mark wait", "New"));
       const facts = [x.orientation === "landscape" ? "Landscape" : "Portrait"];
       if (x.screen) facts.push(x.screen.replace("x", "×"));
-      if (x.shows && x.shows !== "photos") facts.push(x.shows === "both" ? "Calendar and photos" : "Calendar");
+      if (x.shows && x.shows !== "photos") facts.push(x.shows === "both" ? "Calendar and photos" : x.let_in === false ? "Calendar, not let in yet" : "Calendar");
       facts.push(x.seen_at ? `seen ${ago(x.seen_at)}` : "not seen since the server started");
       if (x.bloomin8) {
         if (x.bloomin8.battery != null) facts.push(`battery ${x.bloomin8.battery} %`);

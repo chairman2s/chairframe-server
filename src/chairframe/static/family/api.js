@@ -3,15 +3,19 @@
 var Family = window.Family || {};
 (function (F) {
   "use strict";
-  var KEY = "family.outbox", CACHE = "family.view", timer = null, sending = false, tries = 0;
+  var CACHE = "family.view", RETRY = 2500, timer = null, sending = false, tries = 0, probes = 0, locked = false;
   F.view = null;
-  F.offline = false;
+  F.offline = false; // no answer from the calendar; F.status is what came instead, 0: nothing
+  F.status = 0;
+  F.unsent = 0; // the server answers, but did not take the edits: its status
   F.onview = function () {};
-  F.onfail = function () {}; // an edit the server refused
+  F.onfail = function () {}; // an edit the server refused: { op, error, code, args }
   F.onlocked = function () {};
 
-  function get(k) { try { return JSON.parse(localStorage.getItem(k)); } catch (e) { return null; } }
-  function put(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* private mode: only memory */ } }
+  var disk = null;
+  try { disk = window.localStorage; disk.getItem("x"); } catch (e) { disk = null; /* blocked: only memory */ }
+  function get(k) { try { return JSON.parse(disk.getItem(k)); } catch (e) { return null; } }
+  function put(k, v) { try { disk.setItem(k, JSON.stringify(v)); } catch (e) { /* full or blocked: what is worth a word goes through the outbox */ } }
   F.saved = get;
   F.save = put;
 
@@ -23,145 +27,148 @@ var Family = window.Family || {};
   };
   F.client = get("family.client") || F.id();
   put("family.client", F.client);
-  var outbox = get(KEY) || [];
+  var box = Outbox.make(disk, F.id, function () { try { disk.removeItem(CACHE); } catch (e) { /* nothing to win */ } });
 
-  if (!F.request) F.request = function (method, path, body, done) {
-    var r = new XMLHttpRequest(), raw = body && window.Blob && body instanceof Blob;
+  // ---- the time: the server's, and the household's zone ----
+
+  function mono() { return window.performance && performance.now ? performance.now() : Date.now(); }
+  var clock = F.clock = Clock.make(mono, function () { return Date.now(); }), skew = 0; // skew: minutes, when this browser does not know the zone as the server does
+  F.mono = mono;
+  F.epoch = clock.epoch;
+  F.localOf = function (ms) { // a moment on the wall clock at home
+    var tz = raw ? raw.settings.tz : "", s = Clock.local(ms, tz) || Clock.local(ms, "");
+    return skew ? F.plus(s, skew) : s;
+  };
+  F.nowLocal = function () { return F.localOf(clock.epoch()); };
+
+  if (!F.request) F.request = function (method, path, body, done, patience) {
+    var r = new XMLHttpRequest(), raw = body && window.Blob && body instanceof Blob, began = mono();
     r.open(method, "/api/family" + path);
-    r.timeout = raw ? 90000 : path.indexOf("wait=") > 0 ? 40000 : 10000;
+    r.timeout = patience || (raw ? 90000 : path.indexOf("wait=") > 0 ? 40000 : 10000);
     if (body && !raw) r.setRequestHeader("Content-Type", "application/json");
     if (raw) r.setRequestHeader("Content-Type", body.type || "image/jpeg");
     r.onload = function () {
       var j = null;
       try { j = JSON.parse(r.responseText); } catch (e) { /* not ours */ }
+      if (r.status === 200 && j && mono() - began < 3000) clock.note(Date.parse(r.getResponseHeader("Date")) + 500); // an answer that was long under way is no clock
       done(r.status, j);
     };
     r.onerror = r.ontimeout = function () { done(0, null); };
     r.send(body ? (raw ? body : JSON.stringify(body)) : null);
   };
 
-  /* What an edit will look like, for the moment until the server says so, or for as long as it is away. */
-  function guess(v, op) {
-    var i, list, x, s = op.set || {}, at = op.key.split("@");
-    if (op.coll === "done") {
-      for (i = 0; i < v.chores.length; i++) if (v.chores[i].key === at[0]) {
-        if (op["delete"]) delete v.chores[i].done[at[1]];
-        else v.chores[i].done[at[1]] = s.person || v.chores[i].person || "?";
-      }
-    } else if (op.coll === "items") {
-      for (i = 0; i < v.lists.length; i++) {
-        list = v.lists[i].items;
-        for (x = 0; x < list.length; x++) if (list[x].key === op.key) {
-          if (op["delete"]) list.splice(x, 1);
-          else for (i in s) if (i !== "list") list[x][i] = s[i];
-          return;
-        }
-        if (!op["delete"] && v.lists[i].key === s.list) list.push({ key: op.key, text: s.text || "", done: !!s.done, person: s.person || "", due: s.due || "", shelf: s.shelf || "" });
-      }
-    } else if (op.coll === "meals") {
-      if (op["delete"]) delete v.meals[op.key];
-      else {
-        x = v.meals[op.key] || { title: "", notes: "", shopping: [] };
-        for (i in s) x[i] = s[i];
-        v.meals[op.key] = x;
-      }
-    } else if (op.coll === "events" && !op.split) {
-      for (i = v.events.length - 1; i >= 0; i--) if (v.events[i].event === op.key) {
-        if (op["delete"]) { v.events.splice(i, 1); continue; }
-        if (v.events[i].repeats) continue;
-        for (x in s) v.events[i][x] = s[x];
-        at = null;
-      }
-      if (at && !op["delete"] && s.title && s.start && !s.rrule)
-        v.events.push({ id: op.key, event: op.key, date: null, repeats: false, changed: false, title: s.title, start: s.start,
-          end: s.end, all_day: !!s.all_day, location: s.location || "", notes: s.notes || "", people: s.people || [] });
-      v.events.sort(function (a, b) { return a.start < b.start ? -1 : a.start > b.start ? 1 : 0; });
-    } else if (op.coll === "overrides") {
-      for (i = v.events.length - 1; i >= 0; i--) if (v.events[i].id === op.key) {
-        if (s.cancelled) v.events.splice(i, 1);
-        else for (x in s) v.events[i][x] = s[x];
-      }
-    } else if (op.coll === "messages" || op.coll === "recipes" || op.coll === "lists") {
-      list = v[op.coll] || (v[op.coll] = []);
-      for (i = 0; i < list.length; i++) if (list[i].key === op.key) {
-        if (op["delete"]) list.splice(i, 1);
-        else for (x in s) list[i][x] = s[x];
-        return;
-      }
-      if (op["delete"]) return;
-      x = { key: op.key, items: [] };
-      for (i in s) x[i] = s[i];
-      if (x.title || x.text) list.push(x);
-    } else if (op.coll === "settings") {
-      for (x in s) v.settings[x] = s[x];
-    } else if (op.coll === "feeds" || op.coll === "people") {
-      list = v[op.coll] || (v[op.coll] = []);
-      for (i = 0; i < list.length; i++) if (list[i].key === op.key) {
-        if (op["delete"]) list.splice(i, 1);
-        else for (x in s) if (x !== "url") list[i][x] = s[x]; // a feed's address never comes back
-        return;
-      }
-      if (op.coll === "feeds" && s.url) list.push({ key: op.key, name: s.name || "", color: s.color || "", person: s.person || "", state: "new", read_at: null, problem: "" });
-    }
-  }
+  // ---- what is shown: the server's last answer, with the edits on top that it does not know of ----
 
-  function show(v) {
+  var raw = null, text = "", landed = [], memo = {}, asked = 0; // landed: taken by the server, but not in an answer yet
+  F.window = { from: "", to: "" };
+  function render() {
+    var v, now, loose;
+    if (!raw) return;
+    v = JSON.parse(text);
+    now = F.day(F.nowLocal());
+    if (now) v.today = now; // the server may be away at midnight
+    landed.map(function (l) { return l.op; }).concat(box.all()).forEach(function (op) { try { Guess.apply(v, op, memo); } catch (e) { /* only a guess */ } });
+    loose = box.loose();
+    F.waiting = box.all().length;
+    F.loose = loose;
+    F.refused = box.refused();
     F.view = v;
-    for (var i = 0; i < outbox.length; i++) try { guess(v, outbox[i]); } catch (e) { /* only a guess */ }
-    F.waiting = outbox.length;
     F.onview(v);
   }
+  F.render = render;
+  /* What an edit on its way will make of a record that is read by itself (a recipe). */
+  F.pending = function (coll, key) {
+    var out = null, k;
+    landed.map(function (l) { return l.op; }).concat(box.all()).forEach(function (op) {
+      if (op.coll !== coll || op.key !== key) return;
+      if (op["delete"]) out = null;
+      else { out = out || {}; for (k in op.set) out[k] = op.set[k]; }
+    });
+    return out;
+  };
 
-  F.window = { from: "", to: "" };
-  var asked = 0;
-  F.load = function (from, to) {
+  function away(status) {
+    var news = !F.offline || F.status !== status;
+    F.offline = true;
+    F.status = status;
+    if (news) render();
+  }
+  function lock() { locked = true; clearTimeout(timer); clearTimeout(retry); F.onlocked(); }
+
+  /* then(): when there is an answer, or none. */
+  F.load = function (from, to, then) {
     if (from) F.window = { from: from, to: to };
     var mine = ++asked, w = F.window;
-    if (!w.from) return;
+    if (!w.from) return then && then();
     F.request("GET", "/view?from=" + w.from + "&to=" + w.to, null, function (status, v) {
-      if (mine !== asked) return;
-      if (status === 401) return F.onlocked();
-      if (status !== 200 || !v) {
-        F.offline = true;
-        var old = F.view || get(CACHE);
-        if (old) show(old);
-        else F.onview(null);
-        return;
+      var old, off, was = F.offline;
+      if (mine !== asked) return then && then();
+      if (status === 401) return lock();
+      if (status !== 200 || !v || !v.settings) {
+        if (!raw && (old = get(CACHE)) && old.settings) { raw = old; text = JSON.stringify(old); }
+        if (raw) { away(status); if (was) render(); } // the days asked for may be others
+        else { F.offline = true; F.onview(null); }
+        if (!was) look(1000);
+        return then && then();
       }
-      F.offline = false;
+      raw = v;
       v.from = w.from; // which days this knows about
       v.to = w.to;
-      v.at = Date.now();
+      off = F.minutes(Clock.local(clock.epoch(), v.settings.tz) || Clock.local(clock.epoch(), ""), v.now);
+      skew = 0;
+      if (Math.abs(off) > 1) { // this browser has other rules for the zone, or does not know it; else the server's clock was just put right
+        if (Math.abs(off) <= 1440 && Math.abs(off - 15 * Math.round(off / 15)) < 2) skew = 15 * Math.round(off / 15);
+        else clock.note(clock.epoch() + off * 60000);
+      }
+      text = JSON.stringify(v);
       if (v.today >= w.from && v.today < w.to) put(CACHE, v); // after a power cut with the server away: today, not some week in March
-      show(v);
+      landed = landed.filter(function (l) { return l.asked >= mine; });
+      F.offline = false;
+      if (was) { tries = probes = 0; flush(); }
+      render();
+      if (then) then();
     });
   };
 
+  // ---- sending ----
+
+  var retry = null, most = 50, aside = {};
+  function held(op) { return aside[op.id] > mono(); }
   function flush() {
-    if (sending || !outbox.length) return;
+    clearTimeout(retry);
+    if (sending || locked) return;
+    box.loose();
+    var batch = box.batch(most, held);
+    if (!batch.length) return;
     sending = true;
-    var batch = outbox.slice(0, 50);
     F.request("POST", "/ops", { client: F.client, ops: batch }, function (status, r) {
+      var what = Outbox.verdict(status, r), a = { done: [], refused: [] };
       sending = false;
-      if (status === 401) return F.onlocked();
-      if (status === 200 && r) {
-        tries = 0;
-        outbox = outbox.slice(batch.length);
-        put(KEY, outbox);
-        for (var i = 0; i < r.results.length; i++) if (r.results[i].error) F.onfail(r.results[i].error);
-        if (outbox.length) flush();
+      if (what === "door") return lock();
+      if (what === "answers") a = box.settle(batch, r.results);
+      if (a.done.length + a.refused.length) {
+        tries = F.unsent = 0;
+        most = Math.min(50, most * 2);
+        a.done.forEach(function (op) { landed.push({ op: op, asked: asked }); });
+        F.refused = box.refused();
+        a.refused.forEach(function (x) { F.onfail(x); });
+        if (box.batch(1, held).length) flush();
         else F.load();
         return;
       }
-      if (status >= 400 && status < 500 && status !== 429 && status !== 408) { // it will never take them: say so, do not block the rest
-        outbox = outbox.slice(batch.length);
-        put(KEY, outbox);
-        F.onfail((r && r.detail) || "" + status);
-        F.load();
+      if (what === "split" && batch.length > 1) { most = Math.ceil(batch.length / 2); return flush(); }
+      if (what === "split") { // this one alone is too much: it stays here, and the others go on
+        aside[batch[0].id] = mono() + 600000;
+        F.unsent = status;
+        retry = setTimeout(flush, 600000);
+        render();
+        if (box.batch(1, held).length) flush();
         return;
       }
-      F.offline = true;
-      setTimeout(flush, Math.min(30000, 1000 * Math.pow(2, tries++)));
+      if (status === 200) status = 502; // an answer, but not from the calendar
+      if (status) { F.unsent = status; render(); }
+      else if (!F.offline) { away(0); look(1000); }
+      retry = setTimeout(flush, Math.min(5000, 1000 * Math.pow(2, tries++)));
     });
   }
 
@@ -169,32 +176,60 @@ var Family = window.Family || {};
     for (var i = 0; i < ops.length; i++) {
       ops[i].id = F.id();
       ops[i].base = F.view ? F.view.rev : 0;
-      outbox.push(ops[i]);
+      box.add(ops[i]);
     }
-    put(KEY, outbox);
-    if (F.view) { for (i = 0; i < ops.length; i++) try { guess(F.view, ops[i]); } catch (e) { /* a guess */ } F.waiting = outbox.length; F.onview(F.view); }
+    render();
     flush();
+    if (F.loose) setTimeout(function () { if (box.loose()) { F.late = true; render(); F.late = false; } }, 2000); // only worth a word when it is not sent at once
   };
+  F.refuse = box.refuse;
+  F.forget = function (id) { box.forget(id); render(); };
 
-  var page = null;
+  // ---- hearing of news ----
+
+  var page = null, turn = 0;
+  function look(ms) { clearTimeout(timer); timer = setTimeout(watch, ms); }
+  function typing() { var e = document.activeElement; return e && /INPUT|TEXTAREA/.test(e.tagName) && !!e.value; }
   function watch() {
+    var mine = ++turn, lost = F.offline || !raw; // a question that hangs, from before, is not listened to any more
     clearTimeout(timer);
-    var rev = F.view ? F.view.rev : 0;
-    if (document.hidden) { timer = setTimeout(watch, 5000); return; }
-    F.request("GET", "/rev?after=" + rev + "&wait=25", null, function (status, r) {
-      if (status === 401) return F.onlocked();
-      if (status === 200 && r) {
-        if (page && r.page && r.page !== page && !F.busy) { location.reload(); return; }
+    if (locked) return;
+    if (document.hidden) return look(5000);
+    F.request("GET", lost ? "/rev?after=-1" : "/rev?after=" + raw.rev + "&wait=25", null, function (status, r) {
+      if (mine !== turn) return;
+      if (status === 401) return lock();
+      if (status === 200 && r && r.rev !== undefined) {
+        if (page && r.page && r.page !== page && !F.busy && !typing() && !box.loose()) { location.reload(); return; }
         page = page || r.page;
-        if (F.offline) { F.offline = false; tries = 0; flush(); F.load(); }
-        else if (!F.view || r.rev !== F.view.rev) F.load();
-        timer = setTimeout(watch, 500);
+        if (lost || F.offline || r.rev !== raw.rev) return F.load(null, null, function () { look(F.offline ? RETRY : 500); });
+        look(500);
       } else {
-        if (!F.offline) { F.offline = true; if (F.view) F.onview(F.view); }
-        timer = setTimeout(watch, 5000);
+        if (raw) away(status);
+        look(RETRY);
       }
-    });
+    }, lost ? (++probes % 4 ? 3000 : 10000) : 0); // briefly, so that it is seen soon that the server is back; now and then with more patience
   }
-  F.start = function () { flush(); watch(); };
-  document.addEventListener("visibilitychange", function () { if (!document.hidden && F.view) { F.load(); } });
+  /* Also after this device has been let in again. */
+  F.start = function () { locked = false; tries = 0; flush(); watch(); };
+
+  document.addEventListener("visibilitychange", function () {
+    if (document.hidden) return clock.away();
+    clock.jumped();
+    if (locked || !raw) return;
+    F.load();
+    flush();
+    if (F.offline) look(0);
+  });
+  window.addEventListener("storage", function (e) { // another tab has made an edit, or sent one
+    if (!box.ours(e.key)) return;
+    clearTimeout(soon);
+    soon = setTimeout(render, 50);
+    if (e.newValue && !sending) { clearTimeout(retry); retry = setTimeout(flush, 4000); } // should that tab be closed before it is sent
+  });
+  var soon = null;
+  window.addEventListener("beforeunload", function (e) {
+    if (!box.loose()) return;
+    e.preventDefault();
+    return (e.returnValue = F.t("unkept", { n: box.loose() }));
+  });
 })(Family);

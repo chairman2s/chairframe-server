@@ -15,8 +15,7 @@
     not_backup: ["This file is not a backup of the family calendar.", "Denne filen er ikke en sikkerhetskopi av familiekalenderen."], restore_failed: ["Nothing was changed.", "Ingenting ble endret."], file_from: ["last changed {d}", "sist endret {d}"],
     feeds_out: ["These calendars by link must be added again, since a backup never holds their links: {n}.", "Disse kalenderne fra lenke må legges til på nytt, for lenkene er aldri med i en sikkerhetskopi: {n}."], look_at: ["These linked calendars wait for an answer from you under Calendars: {n}.", "Disse tilkoblede kalenderne venter på svar fra deg under Kalendere: {n}."]
   });
-  function two(n) { return ("0" + n).slice(-2); }
-  function local(at) { var d = new Date(at * 1000); return { day: d.getFullYear() + "-" + two(d.getMonth() + 1) + "-" + two(d.getDate()), time: two(d.getHours()) + ":" + two(d.getMinutes()) }; }
+  function local(at) { var s = F.localOf(at * 1000); return { day: F.day(s), time: F.time(s) }; } // the time at home, wherever this browser is
   var FIELD = { start: "f_time", end: "f_time", all_day: "f_time", title: "f_name", text: "f_name", name: "f_name", people: "f_people", person: "f_people", turns: "f_people", location: "f_place", notes: "f_notes", rrule: "f_repeat" };
   function changed(e) { // "time, place"; nothing when it is something there is no word for
     var out = [];

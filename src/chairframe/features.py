@@ -31,7 +31,8 @@ SERVER_FEATURES = ("sizes", "shape", "title", "calendar")
 
 # In the order the web UI shows them. "dashboard" is an address, and "calendar" is what Shows says; the others are on
 # or off.
-FEATURES = ("videos", "living", "special_days", "notifications", "clock", "weather", "night", "dashboard", "calendar")
+FEATURES = ("videos", "living", "special_days", "notifications", "reminders", "clock", "weather", "night", "dashboard",
+            "calendar")  # fmt: skip
 
 _STILLS = "E-ink shows still pictures only."
 _CHANGES_RARELY = "E-ink changes too slowly for this."
@@ -48,6 +49,7 @@ _CANNOT: dict[DeviceType, dict[str, str]] = {
         "videos": _STILLS,
         "living": _STILLS,
         "notifications": _CHANGES_RARELY,
+        "reminders": _CHANGES_RARELY,
         "clock": _CHANGES_RARELY,
         "weather": _CHANGES_RARELY,
         "night": "It uses no light.",

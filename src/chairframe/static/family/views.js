@@ -66,7 +66,7 @@
   }
 
   F.card = card;
-  F.isPast = function (e) { return !e.all_day && e.end < F.view.now && F.day(e.end) <= F.view.today; };
+  F.isPast = function (e) { return !e.all_day && e.end < F.nowLocal(); };
   F.isHit = function (e) { return !!S.hit && (S.hit === e.id || S.hit === e.event && !!e.event); }; // just found by a search
 
   function mealRow(d) {
@@ -120,7 +120,7 @@
     "c-snow": "M12 3v18M4.200 7.500l15.600 9M19.800 7.500l-15.600 9M9.500 4.500L12 7l2.500-2.500M9.500 19.500L12 17l2.500 2.500", "c-post": "M3.500 6h17v12h-17zM3.500 7l8.500 6.500L20.500 7"
   });
   var PARTS = ["morning", "afternoon", "evening", ""];
-  F.partNow = function () { var hour = +F.time(F.nowLocal ? F.nowLocal() : F.view.now).slice(0, 2); return hour < 12 ? "morning" : hour < 17 ? "afternoon" : "evening"; };
+  F.partNow = function () { var hour = +F.time(F.nowLocal()).slice(0, 2); return hour < 12 ? "morning" : hour < 17 ? "afternoon" : "evening"; };
 
   function chores() {
     var v = F.view, d = v.today, all = F.choresOn(d), cols, groups = v.people.slice(), open, out;
@@ -211,11 +211,11 @@
       function put(v) {
         box.value = "";
         F.typing = "add-" + l.key;
-        F.ops([{ coll: "items", key: F.id(), set: { list: l.key, text: v, done: false, order: Date.now() } }]);
+        F.ops([{ coll: "items", key: F.id(), set: { list: l.key, text: v, done: false, order: F.epoch() } }]);
       }
       function offer() { if (F.before) F.before.offer(offers, box, l, put); }
       if (!by) open = open.map(function (it, i) { return { it: it, i: i }; }).sort(function (a, b) { return (a.it.due || "9") < (b.it.due || "9") ? -1 : (a.it.due || "9") > (b.it.due || "9") ? 1 : a.i - b.i; }).map(function (x) { return x.it; });
-      box = h("input", { id: "add-" + l.key, placeholder: t("add_item"), autocomplete: "off", maxlength: 300, "data-nav": "1", "aria-label": t("add_item") + ", " + l.title, oninput: offer, onfocus: function () { setTimeout(offer, 0); },
+      box = h("input", { id: "add-" + l.key, placeholder: t("add_item"), autocomplete: "off", maxlength: Limits.of("items", "text"), "data-nav": "1", "aria-label": t("add_item") + ", " + l.title, oninput: offer, onfocus: function () { setTimeout(offer, 0); },
         onblur: function () { setTimeout(function () { if (!form.contains(document.activeElement)) offers.innerHTML = ""; }, 250); } });
       form = h("form.additem", { onsubmit: function (ev) {
         ev.preventDefault();
@@ -289,13 +289,8 @@
   F.drawMain = function () {
     var cal = S.tab === "week", counts = cal && F.window.from <= F.view.today && F.view.today < F.window.to && S.screen !== "phone" ? F.countdowns() : null;
     var body = cal ? (S.view === "week" ? (S.screen === "phone" ? agenda() : week()) : F.drawCal()) : S.tab === "chores" ? chores() : S.tab === "dinners" ? F.dinners() : S.tab === "lists" ? lists() : F.more();
-    return [banner(), header(), S.tab === "week" && F.board ? F.board() : null, counts, h("main", null, body), nav()];
+    return [F.banner(), header(), S.tab === "week" && F.board ? F.board() : null, counts, h("main", null, body), nav()];
   };
-  function banner() {
-    if (F.offline) return h("div.banner", { role: "status" }, t("offline", { t: F.time(F.view.now) }) + (F.waiting ? " " + t("waiting", { n: F.waiting }) : ""));
-    return null;
-  }
-  F.banner = banner;
 
   /* When a day is full: tighter cards first, then "+3 more", which opens the day. Nothing is cut off unseen. */
   F.fit = function () {

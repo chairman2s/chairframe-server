@@ -33,7 +33,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from . import fields, recur, weather
-from .access import Access, device_name, scheme
+from .access import Access, device_name, plain_name, scheme
 from .backup import Backup
 from .feeds import Feeds
 from .fields import Bad
@@ -213,7 +213,11 @@ def router(
             r = _json({"ok": True})
             with store.transaction():  # two at the same moment: one is the first
                 if access.first(raw):
-                    results = store.apply("setup", _first_ops(body, folk), who=str(body.get("device") or ""))
+                    results = store.apply(
+                        "setup",
+                        _first_ops(body, folk),
+                        who=plain_name(said) if (said := str(body.get("device") or "")) else "",
+                    )
                     if wrong := [a["error"] for a in results if "error" in a]:
                         raise HTTPException(422, wrong[0])
                 access.let_in(r, request, str(body.get("device") or device_name(request.headers.get("user-agent", ""))))
@@ -277,7 +281,14 @@ def router(
         return _json(
             {
                 "devices": [
-                    {"id": d.id, "name": d.name, "added": d.added, "seen": d.seen, "me": bool(me and me.id == d.id)}
+                    {
+                        "id": d.id,
+                        "name": d.name,
+                        "added": d.added,
+                        "seen": d.seen,
+                        "me": bool(me and me.id == d.id),
+                        "eink": d.eink,
+                    }
                     for d in access.devices()
                 ]
             }

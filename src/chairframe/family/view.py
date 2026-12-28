@@ -7,6 +7,7 @@ View(store, clock, accounts, feeds, weather)
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 import unicodedata
@@ -18,8 +19,10 @@ from typing import Any
 
 from . import chores, holidays, recur
 from .feeds import Feeds
-from .store import DEFAULTS, Store
+from .store import DEFAULTS, Record, Store
 from .weather import Weather
+
+log = logging.getLogger(__name__)
 
 MAX_DAYS = 62
 MAX_COUNTDOWNS = 5
@@ -174,14 +177,9 @@ class View:
         """The newest first."""
         out = []
         for key, r in self._store.records("messages").items():
-            at = r.times["text"][0] if "text" in r.times else r.at
-            until = r.fields.get("until")
-            if not until:
-                written = datetime.fromtimestamp(at, recur.zone(tz)).date()
-                until = (written + timedelta(days=MESSAGE_DAYS)).isoformat()
-            if until >= today.isoformat():
+            if (last := until(r, tz)) >= today.isoformat():
                 text, person = r.fields["text"], self._person(r.fields)
-                out.append({"key": key, "text": text, "person": person, "until": until, "at": at})
+                out.append({"key": key, "text": text, "person": person, "until": last, "at": _written(r)})
         return sorted(out, key=lambda m: (-m["at"], m["key"]))
 
     def _feed_states(self) -> list[dict[str, Any]]:
@@ -257,7 +255,11 @@ class View:
             if (f := store.get("events", key)) is None:
                 self._ready.pop(key, None)
             else:
-                self._ready[key] = _made_ready(key, f, store.overrides(key), tz)
+                try:
+                    self._ready[key] = _made_ready(key, f, store.overrides(key), tz)
+                except Exception:  # whatever is wrong with one, the others are shown
+                    log.exception("family calendar: event %s cannot be shown", key)
+                    self._ready.pop(key, None)
         for (a, b), shown in self._windows.items():
             self._look(shown, changed, a, b)
 
@@ -361,10 +363,26 @@ class View:
         a, b = datetime.combine(first, clock_time()), datetime.combine(last, clock_time())
         for key in keys:
             event, common = self._ready.get(key, (None, {}))
-            if event and (found := event.window(a, b)):
-                shown[key] = [_shown(key, common, occ) for occ in found]
+            try:
+                found = [_shown(key, common, occ) for occ in event.window(a, b)] if event else []
+            except Exception:
+                log.exception("family calendar: event %s cannot be shown", key)
+                found = []
+            if found:
+                shown[key] = found
             else:
                 shown.pop(key, None)
+
+
+def _written(message: Record) -> float:
+    return message.times["text"][0] if "text" in message.times else message.at
+
+
+def until(message: Record, tz: str) -> str:
+    """The last day a message is shown."""
+    if said := message.fields.get("until"):
+        return str(said)
+    return (datetime.fromtimestamp(_written(message), recur.zone(tz)).date() + timedelta(days=MESSAGE_DAYS)).isoformat()
 
 
 def _made_ready(

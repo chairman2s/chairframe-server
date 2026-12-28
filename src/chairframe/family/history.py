@@ -7,10 +7,14 @@ history.restore(rev, client, who) -> rev            puts everything that edit to
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from typing import Any
 
+from .fields import sound
 from .store import Store
+
+log = logging.getLogger(__name__)
 
 BACKUP = "backup"  # the `coll` of the edit that put a backup in
 # When these are other ones, an event's single dates belong to other days.
@@ -48,7 +52,13 @@ class History:
                 " ORDER BY rev DESC LIMIT ?",
                 (2**62 if before is None else before, limit),
             ).fetchall()
-            return [self._entry(*row) for row in found]
+            out = []
+            for row in found:
+                try:
+                    out.append(self._entry(*row))
+                except (ValueError, TypeError, AttributeError):
+                    log.warning("family calendar: change %s in the history cannot be read", row[0])
+            return out
 
     def _entry(
         self, rev: int, at: float, who: str, coll: str, key: str, before: str | None, after: str | None
@@ -83,12 +93,18 @@ class History:
     def restore(self, rev: int, client: str, who: str = "") -> int:
         store = self._store
         with store.transaction() as db:
-            rows = [
-                (coll, key, json.loads(before) if before else None)
-                for coll, key, before in db.execute(
-                    "SELECT coll, key, before FROM history WHERE rev = ? ORDER BY n", (rev,)
-                )
-            ]
+            try:
+                rows = [
+                    (coll, key, json.loads(before) if before else None)
+                    for coll, key, before in db.execute(
+                        "SELECT coll, key, before FROM history WHERE rev = ? ORDER BY n", (rev,)
+                    )
+                ]
+                for coll, key, fields in rows:
+                    if fields is not None and coll != BACKUP:
+                        sound(coll, key, fields)
+            except ValueError:
+                raise CannotUndo("what was there before cannot be read any more") from None
             if not rows:
                 raise NotThere("this change is not remembered any more")
             events = {key: fields for coll, key, fields in rows if coll == "events"}

@@ -18,6 +18,7 @@ import logging
 import random
 import socket
 import ssl
+import threading
 import time
 import zlib
 from collections.abc import Callable, Iterable, Iterator
@@ -43,6 +44,8 @@ MAX_BYTES = 5 * 1024 * 1024
 MAX_EVENTS = 10_000
 MAX_REDIRECTS = 5
 SECONDS = 60.0  # for one feed altogether
+PATIENCE = 2.0  # seconds step() waits for those it asks; one that takes longer is looked for at the next step
+AT_ONCE = 8
 
 
 class Problem(Exception):
@@ -314,6 +317,7 @@ class Feeds:
         self._store, self._folder, self._clock = store, folder, clock
         self._get = get or globals()["get"]
         self._feeds: dict[str, _Feed] = {}  # only step() changes it; each value is replaced whole
+        self._asking: dict[tuple[str, str], tuple[threading.Thread, list[_Feed]]] = {}  # (key, link) -> its answer
         self.version = 0
 
     # what is shown
@@ -350,10 +354,42 @@ class Feeds:
             for file in self._folder.iterdir():
                 if file.name not in files:
                     file.unlink(missing_ok=True)
+        self._answers(there)
         due = [self._one(key, record["url"], tz) for key, record in there.items()]
-        return max(0.0, min(due, default=EVERY))
+        until, new = time.monotonic() + PATIENCE, []
+        for key, f in sorted(((key, f) for key, f, wait in due if wait <= 0), key=lambda kf: kf[1].next_at):
+            if (key, f.url) not in self._asking and len(self._asking) < AT_ONCE:
+                answer: list[_Feed] = []
+                t = threading.Thread(target=self._ask, args=(f, tz, answer), name="family-feed", daemon=True)
+                self._asking[key, f.url] = t, answer
+                new.append(t)
+                t.start()
+        for t in new:
+            t.join(max(0.0, until - time.monotonic()))
+        self._answers(there)
+        if self._asking:
+            return 1.0
+        now = self._clock()
+        return max(0.0, min((self._feeds[key].next_at - now for key in there), default=EVERY))
 
-    def _one(self, key: str, url: str, tz: str) -> float:
+    def _answers(self, there: dict[str, dict[str, Any]]) -> None:
+        """Takes in what has been read since. The answer to a link that is not there any more is nobody's."""
+        for (key, url), (thread, answer) in list(self._asking.items()):
+            if thread.is_alive():
+                continue
+            del self._asking[key, url]
+            if not answer or key not in there or there[key]["url"] != url:
+                continue
+            f = answer[0]
+            if not f.problem:
+                try:
+                    keep(self._file(key), {n: getattr(f, n) for n in ("url", "text", "etag", "modified", "read_at")})
+                except OSError as e:
+                    log.warning("a calendar by link could not be kept: %s", e)
+            self._show(key, f)
+
+    def _one(self, key: str, url: str, tz: str) -> tuple[str, _Feed, float]:
+        """As it is, and in how many seconds it is to be read."""
         f = self._feeds.get(key)
         if f is None or f.url != url:
             f = self._from_file(key, url)
@@ -362,10 +398,11 @@ class Feeds:
         now = self._clock()
         if f.next_at > now + EVERY * 2:  # the clock was set back
             f = replace(f, next_at=now)
-        if f.next_at <= now:
-            f = self._ask(key, f, tz, now)
-        self._show(key, f)
-        return f.next_at - now
+        if f.text or f.problem:
+            self._show(key, f)
+        else:  # nothing to show yet: no news for the pages
+            self._feeds[key] = f
+        return key, f, f.next_at - now
 
     def _from_file(self, key: str, url: str) -> _Feed:
         had = kept(self._file(key)) or {}
@@ -382,7 +419,15 @@ class Feeds:
             return replace(f, text="", etag="", modified="", next_at=0.0)
         return replace(f, text=text, tz=tz, name=name, events=events, more=more)
 
-    def _ask(self, key: str, f: _Feed, tz: str, now: float) -> _Feed:
+    def _ask(self, f: _Feed, tz: str, answer: list[_Feed]) -> None:
+        """In a thread of its own: one that hangs holds up nobody."""
+        try:
+            answer.append(self._read(f, tz, self._clock()))
+        except Exception as e:  # a fault of ours; without the message, which may have the link in it
+            log.error("a calendar by link could not be read: %s", type(e).__name__)
+            answer.append(replace(f, problem="It could not be read.", next_at=self._clock() + EVERY))
+
+    def _read(self, f: _Feed, tz: str, now: float) -> _Feed:
         try:
             got = self._get(f.url, f.etag if f.text else "", f.modified if f.text else "")
             if got.text is None and not f.text:
@@ -396,12 +441,7 @@ class Feeds:
             wait = min(EVERY, AGAIN * 2**f.tries)
             return replace(f, problem=str(e), tries=min(f.tries + 1, 10), next_at=now + wait * random.uniform(0.9, 1.1))
         # A little sooner or later each time, so that all homes do not ask a school at the same moment.
-        f = replace(f, problem="", tries=0, read_at=now, next_at=now + EVERY * random.uniform(0.95, 1.05))
-        try:
-            keep(self._file(key), {n: getattr(f, n) for n in ("url", "text", "etag", "modified", "read_at")})
-        except OSError as e:
-            log.warning("a calendar by link could not be kept: %s", e)
-        return f
+        return replace(f, problem="", tries=0, read_at=now, next_at=now + EVERY * random.uniform(0.95, 1.05))
 
     def _show(self, key: str, f: _Feed) -> None:
         old, self._feeds[key] = self._feeds.get(key), f

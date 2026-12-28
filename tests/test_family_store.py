@@ -579,8 +579,9 @@ def test_a_copy_every_day_for_a_week(make):
     db = sqlite3.connect(copies[-1])
     assert json.loads(db.execute("SELECT fields FROM records").fetchone()[0]) == {"title": "9"}
     db.close()
-    now[0] += 31 * 86_400
-    s.apply("x", [{"coll": "lists", "key": "l", "set": {"title": "z"}}])
+    for i in range(11):  # an edit every third day
+        now[0] += 3 * 86_400
+        s.apply("x", [{"coll": "lists", "key": "l", "set": {"title": f"z{i}"}}])
     assert s._db.execute("SELECT count(*) FROM answers").fetchone() == (0,)
 
 

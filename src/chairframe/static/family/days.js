@@ -77,7 +77,7 @@
   function box(attrs) { attrs["data-nav"] = "1"; attrs.autocomplete = "off"; return h("input", attrs); }
   function field(label, el) { return h("label.field", null, h("span", null, label), el); }
   F.editFeed = function (f) {
-    var name = box({ id: "feed", maxlength: 100, value: f ? f.name : "" }), url = box({ type: "url", autocapitalize: "none", spellcheck: "false", maxlength: 2000, placeholder: "https://" }), who = f && f.person ? [f.person] : [], color = f && f.color || F.COLORS[6], wrong = h("p.wrong", { role: "alert" });
+    var name = box({ id: "feed", maxlength: Limits.of("feeds", "name"), value: f ? f.name : "" }), url = box({ type: "url", autocapitalize: "none", spellcheck: "false", maxlength: 2000, placeholder: "https://" }), who = f && f.person ? [f.person] : [], color = f && f.color || F.COLORS[6], wrong = h("p.wrong", { role: "alert" });
     var colours = h("div.field", null, h("span", null, t("colour")), F.swatches(color, function (c) { color = c; }));
     function layout() { colours.style.display = who.length ? "none" : ""; } // somebody's: in that person's colour
     layout();
@@ -91,8 +91,7 @@
       var link = url.value.trim().replace(/^webcals?:\/\//i, "https://"), set = { name: name.value.trim(), color: color, person: who[0] || "" };
       if (link ? !/^https?:\/\/[^\s\/]+/i.test(link) : !f) { wrong.textContent = t("link_wrong"); return url.focus(); }
       if (link) set.url = link;
-      F.ops([{ coll: "feeds", key: f ? f.key : F.id(), set: set }]);
-      s.close();
+      if (F.send([{ coll: "feeds", key: f ? f.key : F.id(), set: set }], s)) s.close();
     } }, t("save"))], { focus: f ? null : "#feed" });
   };
   F.feedRows = function () {
@@ -184,14 +183,13 @@
   // ---- what is due: a strip over everything, until it is touched or the event has begun ----
 
   var due = F.saved("family.due") || [], seen = F.saved("family.seen") || [], askedAt = 0, askedRev = -1, strip = null, shown = "[]";
-  function nowLocal() { return F.plus(F.view.now, Math.floor((Date.now() - (F.viewAt || Date.now())) / 60000)); }
-  F.nowLocal = nowLocal;
-  function atLocal(at) { return typeof at === "number" ? F.plus(F.view.now, Math.round((at * 1000 - (F.viewAt || Date.now())) / 60000)) : ("" + at).slice(0, 16); } // Unix seconds, or the wall's own time
+  var nowLocal = F.nowLocal;
+  function atLocal(at) { return typeof at === "number" ? F.localOf(at * 1000) : ("" + at).slice(0, 16); } // Unix seconds, or the wall's own time
   function dueAt(r) { return typeof r.minutes === "number" ? F.plus(r.start.length > 10 ? r.start : r.start + "T09:00", -r.minutes) : atLocal(r.at); } // rather than trust the clock of an old tablet
-  function mark(r) { return r.id + "|" + r.at; }
+  function mark(r) { return r.id + "|" + r.start + "|" + r.minutes; }
   function over(r, now) { return r.start.length > 10 ? now > F.plus(r.start, 10) : now >= r.start + "T21:00"; }
   function askDue() {
-    askedAt = Date.now();
+    askedAt = F.mono();
     askedRev = F.view.rev;
     F.request("GET", "/reminders", null, function (status, list) {
       if (status !== 200 || !F.view) return;
@@ -208,6 +206,16 @@
       tick();
     });
   }
+  /* What the server has not told of yet: events made or moved while it is away. */
+  function untold() {
+    var out = [];
+    F.view.events.forEach(function (e) { if (e.guess) (e.remind || []).forEach(function (m) { out.push({ id: e.id, title: e.title, start: e.start, people: e.people || [], minutes: m }); }); });
+    return out;
+  }
+  function there(r) { // not one that was moved or deleted since
+    var d = F.day(r.start);
+    return !(d >= F.view.from && d < F.view.to) || F.view.events.some(function (e) { return e.id === r.id && e.start === r.start; });
+  }
   function soon(r, now) {
     var n;
     if (r.start.length <= 10) { n = F.between(F.day(now), r.start); return n <= 0 ? t("today") : n === 1 ? t("tomorrow") : F.long(r.start); }
@@ -218,9 +226,9 @@
   }
   function tick() {
     if (!F.view || S.screen === "eink") return;
-    if (F.view.rev !== askedRev || Date.now() - askedAt > 300000) askDue();
-    var now = nowLocal(), said = {}, before = strip ? strip.children.length : 0, text, on = due.filter(function (r) {
-      if (dueAt(r) > now || over(r, now) || seen.indexOf(mark(r)) >= 0 || said[r.id]) return false;
+    if (F.view.rev !== askedRev || F.mono() - askedAt > 300000) askDue();
+    var now = nowLocal(), said = {}, before = strip ? strip.children.length : 0, text, on = due.concat(untold()).filter(function (r) {
+      if (!there(r) || dueAt(r) > now || over(r, now) || seen.indexOf(mark(r)) >= 0 || said[r.id]) return false;
       return (said[r.id] = true); // an hour before and ten minutes before: said once
     }).slice(0, 3);
     text = JSON.stringify(on.map(function (r) { return [F.lang, r.id, r.title, soon(r, now), r.people]; }));
@@ -232,7 +240,7 @@
     on.forEach(function (r) {
       strip.appendChild(h("div.duerow", null, icon("bell"), h("p", null, h("b", null, r.title), h("span", null, soon(r, now))), h("span.tags", null, F.people(r.people).map(F.tag)),
         h("button.act.main", { "data-nav": "1", "aria-label": t("seen") + ", " + r.title, onclick: function () {
-          due.forEach(function (x) { if (x.id === r.id && dueAt(x) <= nowLocal()) seen.push(mark(x)); });
+          due.concat(untold()).forEach(function (x) { if (x.id === r.id && dueAt(x) <= nowLocal()) seen.push(mark(x)); });
           seen = seen.slice(-60);
           F.save("family.seen", seen);
           tick();
@@ -246,7 +254,7 @@
   // ---- dark ----
 
   function sunDown(place) { // the sun's height now, from the date and the place alone; 4 degrees under is dusk
-    var R = Math.PI / 180, n = Date.now() / 86400000 - 10957.5, g = (357.528 + 0.9856003 * n) * R, l = (280.46 + 0.9856474 * n + 1.915 * Math.sin(g) + 0.02 * Math.sin(2 * g)) * R, e = 23.439 * R;
+    var R = Math.PI / 180, n = F.epoch() / 86400000 - 10957.5, g = (357.528 + 0.9856003 * n) * R, l = (280.46 + 0.9856474 * n + 1.915 * Math.sin(g) + 0.02 * Math.sin(2 * g)) * R, e = 23.439 * R;
     var ra = Math.atan2(Math.cos(e) * Math.sin(l), Math.cos(l)), dec = Math.asin(Math.sin(e) * Math.sin(l)), hour = ((18.697374558 + 24.06570982441908 * n) % 24 * 15 + place.lon) * R - ra;
     return Math.asin(Math.sin(place.lat * R) * Math.sin(dec) + Math.cos(place.lat * R) * Math.cos(dec) * Math.cos(hour)) / R < -4;
   }

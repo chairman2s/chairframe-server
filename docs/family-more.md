@@ -47,14 +47,14 @@ New weather and changes in a feed give a new `rev` too, so that pages need not a
 
 ## What it does
 
-- **Reminders** ([more](#reminders)) come on the walls (a strip on the page until touched or over, and through the notification queue on frames that show pictures) and, with Home Assistant, as the event
+- **Reminders** ([more](#reminders)) come on the walls (a strip on the page until touched or over, and, where that is turned on, through the notification queue on frames that show pictures) and, with Home Assistant, as the event
   `chairframe_reminder`, so that a phone can be told. A restart never repeats or drops one that is under 10 minutes late.
 - **Holidays** are worked out, not fetched, so they are right for any year without internet. The names are in the household's language.
   Only days that are holidays by law: not the eves. `GB` is England and Wales, with substitute days and the single extra days up to 2023; one decided later must be added in
   `holidays.py`. `US` is the federal days, and the day each is observed on.
 - **Weather** is Open-Meteo's, asked every hour, for the chosen place rounded to two decimals. No answer: again after 5 min, doubling to an hour. Older than 12 hours: not shown.
   Their data is [CC BY 4.0](https://open-meteo.com/en/licence): they ask for a link, "Weather data by Open-Meteo.com", where it is shown. Free for non-commercial use only.
-- **Feeds** are read every 30 min with `If-None-Match`; http and https, at most 5 MB, 5 redirects, never an address in the home itself unless a person typed that very address. The last
+- **Feeds** are read every 30 min, each on its own, so that one that hangs holds up no other, with `If-None-Match`; http and https, at most 5 MB, 5 redirects, never an address in the home itself unless a person typed that very address. The last
   good copy is shown while the source is away; it is asked again after 5 min, doubling to 30.
   Typing `http://nas.local:8080/…` or `http://192.168.1.5/…` allows that host and port, and nothing else at home, redirects included. A name on the internet that points into the home
   is refused. The check is on the address connected to (`feeds.Guard`), so a name cannot change its answer in between; proxies set in the environment are not used.
@@ -74,7 +74,7 @@ The store writes down every edit, whoever made it: the revision, the time, the d
   it go too (they are entries as well). When a series goes back to other days, its single dates go back with it; else those stay as they are.
 - What a date or an item belongs to comes back with it when it is gone. 409 for a series that "this and all later dates" has divided since (its later dates would be there twice:
   undo that first), and for the setup.
-- 90 days are kept, at most 100,000 records or 48 MB; the oldest go first. In a database from before there was a history, what was deleted in the last 90 days can be put back.
+- 90 days are kept, at most 100,000 records or 48 MB; the oldest go first, but not by a [clock that is wrong](family.md#when-it-cannot-be-opened). In a database from before there was a history, what was deleted in the last 90 days can be put back.
 
 ## Backup
 
@@ -84,6 +84,7 @@ The store writes down every edit, whoever made it: the revision, the time, the d
   and `feeds_left_out` has its name: its link must be typed in again.
 - Everything is checked before anything is changed. A file that is damaged, something else, or from a newer version (or with a kind of record we do not know) is refused.
   A new `version` is needed only when an older server would misread the file.
+- A message that has no `until` gets the day it would have run out, so that it does not begin again. In an older file that is a week after it was made.
 - The present is copied to `family-backups/before-backup-<time>.sqlite3` first (the last 5 are kept); without that copy nothing is changed. On a new server, set the calendar up first.
 - **Linked calendars** go to `check`, and `accounts` has their names. Until someone has answered, nothing is written to them. `accept`: what is not in the backup is deleted there too, but
   not an event that was changed there since. `restore`: what is there comes back here. Whatever else makes the sync go on (a new login) does as `restore`.
@@ -93,6 +94,6 @@ The store writes down every edit, whoever made it: the revision, the time, the d
 - `minutes` before the start. Whole days are days on the wall clock, so "a day before" is the same time of day when the clocks change in between; the rest is counted as it passes.
 - `key` is the same for as long as it is the same reminder: also after a new title, or when "this and all later dates" gives the event another `id`. An event that is moved has a new one.
   **Whoever tells people keeps the keys it has told, and tells each once.** `at` is in Unix seconds; `start` as in `/view`.
-- On frames, only those that show photos get one in their queue, for 2 minutes; a wall that only shows the calendar has the strip. One that waits for a dark screen follows the event: it changes
+- On frames, only those that show photos **and where someone who was let in turned them on** get one in their queue, for 2 minutes: [everyone on the network can read it there](family.md#what-a-guest-sees); a wall that only shows the calendar has the strip. One that waits for a dark screen follows the event: it changes
   with it, and goes when the event is moved, deleted or has begun, or when the next reminder of the same event comes.
 - What was shown is written down within a second. Only a power cut in that second can make one come twice.

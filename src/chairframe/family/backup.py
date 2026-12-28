@@ -19,13 +19,14 @@ import sqlite3
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from . import fields as f
 from .history import BACKUP
 from .recur import zone
 from .store import Store
+from .view import MESSAGE_DAYS, until
 
 log = logging.getLogger(__name__)
 
@@ -42,6 +43,8 @@ CREATE TABLE IF NOT EXISTS backup_links (
     old_etags TEXT NOT NULL, intents TEXT NOT NULL, PRIMARY KEY (account, key)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS backup_tokens (account TEXT PRIMARY KEY, token TEXT) WITHOUT ROWID
 """
+# What this side and a calendar had agreed on: after it the two meet as if for the first time, and nothing is deleted.
+_FORGET = "UPDATE sync_links SET sh = '{}', sr = '{}', etag = '', old_etags = '[]', intents = '[]' WHERE state = 'live'"
 
 Records = dict[str, dict[str, dict[str, Any]]]
 
@@ -95,6 +98,15 @@ def read(raw: bytes) -> Records:
         raise BadFile(f"this file holds something the calendar cannot take: {e}") from None
 
 
+def _week_after(raw: bytes) -> str:
+    """The day until which a message is shown at most that was there when the file was made."""
+    try:
+        made = datetime.fromisoformat(json.loads(raw)["made"]).date()
+    except (ValueError, KeyError, TypeError):
+        return ""
+    return (made + timedelta(days=MESSAGE_DAYS)).isoformat()
+
+
 def _record(coll: str, key: str, fields: Any, tz: str) -> dict[str, Any]:
     f.check(coll, key)
     if not isinstance(fields, dict):
@@ -116,6 +128,15 @@ class Backup:
         with store.transaction() as db:
             for statement in _SCHEMA.split(";"):
                 db.execute(statement)
+            # Events that could not be read are not deleted ones: they come again from the calendars they are linked to.
+            gone = {key.rpartition("@")[0] if coll == "overrides" else key for coll, key in store.lost}
+            for key in gone if syncer else ():
+                db.execute(
+                    "UPDATE sync_accounts SET token = NULL WHERE key IN"
+                    " (SELECT account FROM sync_links WHERE key = ? AND state = 'live')",
+                    (key,),
+                )
+                db.execute(_FORGET + " AND key = ?", (key,))
         if syncer:
             self._answer = syncer.answer
             syncer.answer = self._answered
@@ -126,6 +147,8 @@ class Backup:
         with store.reading():
             records: Records = {coll: dict(store.all(coll)) for coll in f.FIELDS}
             rev, tz = store.rev, store.settings()["tz"]
+            for key, r in store.records("messages").items():  # else it would be as if written when it is put back
+                records["messages"][key] = r.fields | {"until": until(r, tz)}
         for coll, secret in _SECRET.items():
             records[coll] = {k: {n: v for n, v in r.items() if n != secret} for k, r in records[coll].items()}
         made = datetime.fromtimestamp(self._clock(), zone(tz))
@@ -142,6 +165,9 @@ class Backup:
 
     def put_back(self, raw: bytes, client: str, who: str = "") -> dict[str, Any]:
         store, records = self._store, read(raw)
+        for key, message in records.get("messages", {}).items():  # an older file does not say it
+            if not message.get("until") and not store.get("messages", key):
+                message["until"] = _week_after(raw)
         if not records.get("settings", {}).get("family"):
             raise BadFile("this backup is of a calendar that was never set up")
         with self._quiet(), store.reading():
@@ -173,7 +199,8 @@ class Backup:
         """The calendar as it is now, beside the daily copies. Nothing is changed when this fails."""
         stamp = datetime.fromtimestamp(self._clock()).strftime("%Y-%m-%d-%H%M%S")
         made = self._store.copy(f"before-backup-{stamp}")
-        for old in sorted(made.parent.glob("before-backup-*.sqlite3"))[:-KEEP_COPIES]:
+        others = [p for p in made.parent.glob("before-backup-*.sqlite3") if p != made]
+        for old in sorted(others)[: 1 - KEEP_COPIES]:
             old.unlink(missing_ok=True)
 
     # ---- the linked calendars ----
@@ -212,11 +239,7 @@ class Backup:
                 " FROM sync_links WHERE account = ? AND state = 'live' AND sr != '{}'",
                 (key,),
             )
-            db.execute(
-                "UPDATE sync_links SET sh = '{}', sr = '{}', etag = '', old_etags = '[]', intents = '[]'"
-                " WHERE account = ? AND state = 'live'",
-                (key,),
-            )
+            db.execute(_FORGET + " AND account = ?", (key,))
             problem = (
                 f"An older copy of the calendar was put back here. {len(gone)} events in {name} are not in it. "
                 "Should they be deleted?"

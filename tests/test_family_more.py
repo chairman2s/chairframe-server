@@ -395,7 +395,7 @@ def test_the_thread_reads_a_new_feed_at_once_and_stops(tmp_path, monkeypatch):
         assert [e["title"] for e in v["events"]] == ["Trip"] and v["rev"] > rev
     finally:
         family.stop()
-    assert not family.outside._thread.is_alive()
+    assert not any(t.is_alive() for t in family.outside._threads)
 
 
 # ---- and the linked calendars ----

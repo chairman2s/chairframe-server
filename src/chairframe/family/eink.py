@@ -59,6 +59,8 @@ WORDS: dict[str, dict[str, Any]] = {
         "behind": "{}: not up to date",
         "start": "Set up the family calendar",
         "start_how": "Open this address on a phone at home:",
+        "let_in": "Let this frame in",
+        "let_in_how": "On a phone with the calendar, choose Devices here:",
     },
     "nb": {
         "days": ("mandag", "tirsdag", "onsdag", "torsdag", "fredag", "lørdag", "søndag"),
@@ -77,6 +79,8 @@ WORDS: dict[str, dict[str, Any]] = {
         "behind": "{}: ikke oppdatert",
         "start": "Sett opp familiekalenderen",
         "start_how": "Åpne denne adressen på en telefon hjemme:",
+        "let_in": "Slipp inn denne rammen",
+        "let_in_how": "På en mobil med kalenderen, velg Devices her:",
     },
 }  # fmt: skip
 
@@ -683,14 +687,16 @@ def page(
     return Page(view, _way_up(size, orientation), made_at, lang, next_at, day or made_at.date()).draw()
 
 
-def start_page(address: str, size: tuple[int, int], orientation: Orientation, lang: str = "en") -> Image.Image:
-    """Before the family has set the calendar up."""
+def start_page(
+    address: str, size: tuple[int, int], orientation: Orientation, lang: str = "en", let_in: bool = False
+) -> Image.Image:
+    """Before the family has set the calendar up; `let_in`: it has, but nobody has said that this frame may have it."""
     s, say = Sheet(_way_up(size, orientation)), WORDS.get(lang, WORDS["en"])
     room, y = s.w - 128, s.h * 0.34
-    for line in s.wrap(say["start"], 110, BOLD, room, 3):
+    for line in s.wrap(say["let_in" if let_in else "start"], 110, BOLD, room, 3):
         s.text(64, y, line, 110, BOLD)
         y += 118
-    s.text(64, y + 10, say["start_how"], 44, REGULAR)
+    s.text(64, y + 10, say["let_in_how" if let_in else "start_how"], 44, REGULAR)
     size_ = 60.0
     while s.width(address, size_, BOLD) > room and size_ > 28:
         size_ -= 2

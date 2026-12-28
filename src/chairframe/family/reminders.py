@@ -23,6 +23,7 @@ from datetime import UTC, datetime, timedelta
 from datetime import time as clock_time
 from typing import Any, Protocol
 
+from ..notify import REMINDER
 from . import recur
 from .store import Store
 
@@ -93,6 +94,7 @@ class Reminders:
         self._store, self._clock = store, clock
         self.frames: Callable[[], Iterable[Frame]] = lambda: ()
         self._lock = threading.Lock()  # one look at a time
+        self._looked = 0.0
         self._made_of: tuple[Any, ...] = ()
         self._events: list[tuple[str, str, dict[str, Any], recur.Expanded]] = []
         # (reminder, frame) that wait on a frame -> its time, and what it says there
@@ -143,12 +145,19 @@ class Reminders:
             with store.transaction() as db:
                 came_from = dict(db.execute("SELECT dest, event FROM splits").fetchall())
             self._events = [
-                (key, _origin(key, came_from), fields, recur.Expanded(fields, store.overrides(key), tz))
+                (key, _origin(key, came_from), fields, event)
                 for key, fields in store.all("events").items()
-                if fields.get("remind") or key in asked
+                if (fields.get("remind") or key in asked) and (event := self._made_ready(key, fields, tz))
             ]
             self._made_of = made_of
         return self._events
+
+    def _made_ready(self, key: str, fields: dict[str, Any], tz: str) -> recur.Expanded | None:
+        try:
+            return recur.Expanded(fields, self._store.overrides(key), tz)
+        except Exception:  # the others are told all the same
+            log.exception("the family calendar's reminders: event %s cannot be used", key)
+            return None
 
     # ---- telling the frames ----
 
@@ -158,6 +167,11 @@ class Reminders:
             now = self._clock()
             frames = {frame.id: frame for frame in self.frames()}
             self._look_after(frames, now)
+            if now < self._looked - 1 and self._store.sure():
+                # The clock was ahead: what was told then was not due yet, and is told again at its time.
+                with self._store.transaction() as db:
+                    db.execute("DELETE FROM reminded WHERE at > ?", (now,))
+            self._looked = now
             soon = self.between(now - LATE, now + LOOK)
             missing = self._tell([r for r in soon if r.at <= now], frames, now)
             wait = min((r.at - now for r in soon if r.at > now), default=LOOK)
@@ -180,7 +194,8 @@ class Reminders:
             text = self._text(r, now)
             # Written down first: a server that dies between the two has told nobody, and tells it when it is back.
             with self._store.transaction() as db:
-                db.execute("DELETE FROM reminded WHERE at < ?", (now - KEEP,))
+                if self._store.sure():
+                    db.execute("DELETE FROM reminded WHERE at < ?", (now - KEEP,))
                 db.execute("INSERT OR REPLACE INTO reminded VALUES (?, ?, ?, 0)", (r.key, frame.id, r.at))
             if frame.post(_tag(r.key), r.title or "…", text, SHOWN_SECONDS):
                 self._posted[r.key, frame.id] = (r.at, r.title + "\n" + text)
@@ -322,4 +337,4 @@ def _origin(key: str, came_from: dict[str, str]) -> str:
 
 
 def _tag(key: str) -> str:
-    return f"reminder-{key}"
+    return REMINDER + key

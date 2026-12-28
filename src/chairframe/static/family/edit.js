@@ -4,11 +4,11 @@
   var h = F.h, t = F.t, icon = F.icon, stack = [];
 
   F.sheet = function (title, body, foot, opts) {
-    var before = document.activeElement, el, me = { close: close };
+    var before = document.activeElement, el, said = h("p.wrong.said", { role: "alert" }), me = { close: close, say: function (text) { said.textContent = text; }, redraw: opts && opts.redraw };
     el = h("div.shade", { onclick: function (e) { if (e.target === el && !(opts && opts.keep)) close(); } },
       h("div.sheet" + (opts && opts.full ? ".full" : opts && opts.wide ? ".wide" : ""), { role: "dialog", "aria-modal": "true", "aria-label": title },
         h("div.sheethead", null, h("h2", null, title), h("button.round", { "data-nav": "1", "aria-label": t("close"), onclick: close }, icon("x"))),
-        h("div.sheetbody", null, body), foot ? h("div.sheetfoot", null, foot) : null));
+        h("div.sheetbody", null, body), said, foot ? h("div.sheetfoot", null, foot) : null));
     document.getElementById("layer").appendChild(el);
     stack.push(me);
     F.busy = true;
@@ -21,11 +21,12 @@
       el.parentNode.removeChild(el);
       F.busy = stack.length > 0;
       if (opts && opts.onclose) opts.onclose();
+      if (before && before !== document.body && document.contains(before) && (F.busy || before.tagName !== "INPUT")) before.focus(); // first, so that the page knows where it was
       if (!F.busy) F.draw();
-      if (before && document.contains(before)) before.focus();
     }
     return me;
   };
+  F.redrawSheets = function () { stack.slice().forEach(function (s) { if (s.redraw) s.redraw(); }); };
   F.closeTop = function () { if (!stack.length) return false; stack[stack.length - 1].close(); return true; };
 
   var toastTimer;
@@ -36,7 +37,6 @@
     box.appendChild(h("div", { role: "status" }, h("span", null, text), undo ? h("button", { "data-nav": "1", onclick: function () { box.innerHTML = ""; undo(); } }, t("undo")) : null));
     toastTimer = setTimeout(function () { box.innerHTML = ""; }, undo ? 8000 : 4000);
   };
-  F.onfail = function (e) { F.toast(t("refused", { e: e })); };
 
   function field(label, input) { return h("label.field", null, h("span", null, label), input); }
   function text(v, attrs) { attrs = attrs || {}; attrs.value = v || ""; attrs["data-nav"] = "1"; attrs.autocomplete = "off"; return h("input", attrs); }
@@ -96,10 +96,10 @@
   /* old: an occurrence from the view, or null for a new event on day d. seed: fields to begin with. */
   F.editEvent = function (old, d, seed) {
     if (old && old.feed) return F.feedEvent(old);
-    var hour = F.time(F.view.now).slice(0, 2), e = old || seed || {}, day = old ? F.day(old.start) : (seed && seed.start ? F.day(seed.start) : d), chosen = (e.people || []).slice();
+    var hour = F.time(F.nowLocal()).slice(0, 2), e = old || seed || {}, day = old ? F.day(old.start) : (seed && seed.start ? F.day(seed.start) : d), chosen = (e.people || []).slice();
     var allDay = !!e.all_day, begin = !allDay && e.start ? F.time(e.start) : (d === F.view.today && +hour < 22 ? ("0" + (+hour + 1)).slice(-2) + ":00" : "17:00");
     var lastDay = e.end ? (allDay ? F.add(e.end, -1) : F.day(e.end)) : day, finish = !allDay && e.end ? F.time(e.end) : F.time(F.plus(day + "T" + begin, 60));
-    var title = text(e.title, { id: "ev-title", maxlength: 200 }), day1 = text(day, { type: "date" }), day2 = text(lastDay, { type: "date" }), from = text(begin, { type: "time" }), to = text(finish, { type: "time" }), place = text(e.location, { maxlength: 300 }), notes = h("textarea", { rows: 3, "data-nav": "1", value: e.notes || "" });
+    var title = text(e.title, { id: "ev-title", maxlength: Limits.of("events", "title") }), day1 = text(day, { type: "date", min: "1900-01-01", max: "2199-12-31" }), day2 = text(lastDay, { type: "date", min: "1900-01-01", max: "2199-12-31" }), from = text(begin, { type: "time" }), to = text(finish, { type: "time" }), place = text(e.location, { maxlength: Limits.of("events", "location") }), notes = h("textarea", { rows: 3, "data-nav": "1", maxlength: Limits.of("events", "notes"), value: e.notes || "" });
     var kind0 = old && old.repeats ? kindOf(old.rrule, day) : "", options = ["", "daily", "weekdays", "weekly", "biweekly", "monthly", "yearly"].concat(kind0 === "own" ? ["own"] : []);
     var rep = h("select", { "data-nav": "1" }, options.map(function (k) { return h("option", { value: k, selected: k === kind0 }, t(k === "" ? "never" : k === "own" ? "own_rule" : k)); }));
     var stop = text(old ? until(old.rrule) : "", { type: "date" }), wrong = h("p.wrong", { role: "alert" });
@@ -131,6 +131,8 @@
         if (s.end < s.start && day2.value === day1.value) s.end = F.add(day1.value, 1) + s.end.slice(10); // past midnight
       }
       if (s.end < s.start || (allDay && s.end <= s.start)) return bad("end_first");
+      if (day1.value < "1900" || day1.value > "2199-12-31") return bad("bad_year");
+      if (F.between(F.day(s.start), F.day(s.end)) > 3699) return bad("too_far");
       s.rrule = rep.value === "own" ? (old.rrule || "").replace(/;?UNTIL=[^;]*/, "") : F.rule(rep.value, day1.value);
       if (s.rrule && stop.value) {
         if (stop.value < day1.value) return bad("end_first");
@@ -140,8 +142,9 @@
     }
     function bad(k) { wrong.textContent = t(k); if (k === "title_needed") title.focus(); return null; }
     function store() {
-      var s = fields(), diff, k;
+      var s = fields(), diff, k, x;
       if (!s) return;
+      if ((x = Limits.check("events", s))) return sheet.say(F.says(x));
       if (!old) {
         s.tz = allDay ? "" : F.view.settings.tz;
         F.ops([{ coll: "events", key: F.id(), set: s }]);
@@ -244,18 +247,18 @@
   // ---- lists and chores (dinners: recipes.js) ----
 
   F.editList = function (l) {
-    var name = text(l && l.title, { id: "list", maxlength: 100 }), s = F.sheet(l ? l.title : t("new_list"), [field(t("list_name"), name)], [
+    var name = text(l && l.title, { id: "list", maxlength: Limits.of("lists", "title") }), s = F.sheet(l ? l.title : t("new_list"), [field(t("list_name"), name)], [
       l ? kill(function () {
         F.ops([{ coll: "lists", key: l.key, "delete": true }].concat(l.items.map(function (i) { return { coll: "items", key: i.key, "delete": true }; })));
         s.close();
         F.toast(t("deleted", { t: l.title }), function () { F.ops([{ coll: "lists", key: l.key, set: { title: l.title } }].concat(l.items.map(function (i) { return { coll: "items", key: i.key, set: { text: i.text } }; }))); });
       }) : null,
-      save(function () { if (name.value.trim()) { F.ops([{ coll: "lists", key: l ? l.key : F.id(), set: l ? { title: name.value.trim() } : { title: name.value.trim(), order: Date.now() } }]); s.close(); } })], { focus: "#list" });
+      save(function () { if (name.value.trim()) { F.ops([{ coll: "lists", key: l ? l.key : F.id(), set: l ? { title: name.value.trim() } : { title: name.value.trim(), order: F.epoch() } }]); s.close(); } })], { focus: "#list" });
   };
 
   /* One thing on a list: whose it is, by when, and on which shelf it stands. */
   F.editItem = function (it, l) {
-    var what = text(it.text, { maxlength: 300 }), who = it.person ? [it.person] : [], due = text(it.due, { type: "date" }), lists = F.view.lists || [], guess = window.Shelves ? Shelves.of(it.text) : "", nb = F.lang === "nb" ? 1 : 0;
+    var what = text(it.text, { maxlength: Limits.of("items", "text") }), who = it.person ? [it.person] : [], due = text(it.due, { type: "date" }), lists = F.view.lists || [], guess = window.Shelves ? Shelves.of(it.text) : "", nb = F.lang === "nb" ? 1 : 0;
     var where = lists.length > 1 ? h("select", { "data-nav": "1" }, lists.map(function (x) { return h("option", { value: x.key, selected: x.key === l.key }, x.title); })) : null;
     var shelf = window.Shelves && (it.shelf || guess) ? h("select", { "data-nav": "1" }, [h("option", { value: "" }, guess ? Shelves.names[guess][nb] : t("other_shelf"))].concat(Shelves.order.filter(function (k) { return k !== guess; }).map(function (k) {
       return h("option", { value: k, selected: k === it.shelf }, Shelves.names[k][nb]);
@@ -283,7 +286,7 @@
   });
   F.editChore = function (c) {
     c = c || null;
-    var today = F.view.today, name = text(c && c.title, { id: "chore", maxlength: 200 }), old = c && c.turns || [], turning = old.length > 0, who = turning ? old.filter(F.person) : c && c.person ? [c.person] : [], days = c && c.days ? c.days.slice() : [], stars = c ? c.stars || 0 : 1, part = c && c.part || "", every = c && c.every || 1;
+    var today = F.view.today, name = text(c && c.title, { id: "chore", maxlength: Limits.of("chores", "title") }), old = c && c.turns || [], turning = old.length > 0, who = turning ? old.filter(F.person) : c && c.person ? [c.person] : [], days = c && c.days ? c.days.slice() : [], stars = c ? c.stars || 0 : 1, part = c && c.part || "", every = c && c.every || 1;
     var starBox = h("b", null, "" + stars), whoBox = h("div"), plan = h("p.plan"), first = text(c && c.from || today, { type: "date" }), firstRow = field(t("first_week"), first);
     var weeks = h("select", { "data-nav": "1" }, [1, 2, 3, 4, 5, 6, 7, 8].map(function (n) { return h("option", { value: n, selected: n === every }, t(n < 3 ? "every_" + n : "every_n", { n: n })); }));
     function step(n) { stars = Math.max(0, Math.min(50, stars + n)); starBox.textContent = stars; }
@@ -335,7 +338,7 @@
         if (n !== (c && c.every || 1)) set.every = n;
         if (inTurn || old.length) set.turns = inTurn ? who : [];
         if (part !== (c && c.part || "")) set.part = part;
-        if (!c) { set.order = Date.now(); set.from = today; }
+        if (!c) { set.order = F.epoch(); set.from = today; }
         if ((n > 1 || inTurn) && first.value && first.value !== (c && c.from)) set.from = first.value;
         F.ops([{ coll: "chores", key: c ? c.key : F.id(), set: set }]);
         s.close();
@@ -347,29 +350,33 @@
     if (c.done[d]) return F.ops([{ coll: "done", key: key, "delete": true }]);
     function by(who) {
       F.finished = F.choresOn(d).every(function (x) { return x.person !== who || x.key === c.key || x.done[d]; }) ? who : ""; // the last one of the day is worth a jump
-      F.ops([{ coll: "done", key: key, set: { person: who, stars: c.stars, at: Date.now() / 1000 } }]);
+      F.ops([{ coll: "done", key: key, set: { person: who, stars: c.stars, at: F.epoch() / 1000 } }]);
     }
     if (p) return by(p.key);
     var s = F.sheet(t("who_did"), F.view.people.map(function (q) { return h("button.act.wide", { "data-nav": "1", style: "background:" + q.color + ";color:#fff", onclick: function () { s.close(); by(q.key); } }, q.name); }));
   };
 
   F.editReward = function (r) {
-    var name = text(r && r.title, { id: "reward", maxlength: 100 }), cost = text(r ? r.cost : 10, { type: "number", min: 1, max: 1000 }), who = r && r.person ? [r.person] : [];
+    var name = text(r && r.title, { id: "reward", maxlength: Limits.of("rewards", "title") }), cost = text(r ? r.cost : 10, { type: "number", min: 1, max: 1000000 }), who = r && r.person ? [r.person] : [];
     var s = F.sheet(t(r ? "edit_reward" : "new_reward"), [field(t("what"), name), field(t("cost"), cost), h("div.field", null, h("span", null, t("who") + " (" + t("anyone").toLowerCase() + ")"), picker(who, false))],
       [r ? kill(function () { F.ops([{ coll: "rewards", key: r.key, "delete": true }]); s.close(); }) : null, save(function () {
         if (!name.value.trim()) return name.focus();
-        F.ops([{ coll: "rewards", key: r ? r.key : F.id(), set: { title: name.value.trim(), cost: Math.max(1, Math.round(+cost.value || 1)), person: who[0] || "" } }]);
+        F.ops([{ coll: "rewards", key: r ? r.key : F.id(), set: { title: name.value.trim(), cost: Math.max(1, Math.min(1000000, Math.round(+cost.value || 1))), person: who[0] || "" } }]);
         s.close();
       })], { focus: r ? null : "#reward" });
   };
+  /* The stars go at once, also while the server is away, so that a reward is not taken twice for the same stars; two quick taps are one. */
+  var took = { what: "", at: 0 };
   F.spend = function (r, p) {
-    var key = F.id();
-    F.ops([{ coll: "spent", key: key, set: { reward: r.key, title: r.title, cost: r.cost, person: p.key, at: Date.now() / 1000 } }]);
+    var key = F.id(), now = F.person(p.key), what = r.key + "/" + p.key;
+    if (!now || (now.stars || 0) < r.cost || took.what === what && F.mono() - took.at < 1500) return;
+    took = { what: what, at: F.mono() };
+    F.ops([{ coll: "spent", key: key, set: { reward: r.key, title: r.title, cost: r.cost, person: p.key, at: F.epoch() / 1000 } }]);
     F.toast(t("got", { name: p.name, what: r.title }), function () { F.ops([{ coll: "spent", key: key, "delete": true }]); });
   };
 
   F.editPerson = function (p) {
-    var name = text(p && p.name, { id: "person", maxlength: 60 }), used = F.view.people.map(function (x) { return x.color; }), color = p ? p.color : F.COLORS.filter(function (c) { return used.indexOf(c) < 0; })[0] || F.COLORS[0], child = !!(p && p.child), born = F.birthday(p && p.birthday);
+    var name = text(p && p.name, { id: "person", maxlength: Limits.of("people", "name") }), used = F.view.people.map(function (x) { return x.color; }), color = p ? p.color : F.COLORS.filter(function (c) { return used.indexOf(c) < 0; })[0] || F.COLORS[0], child = !!(p && p.child), born = F.birthday(p && p.birthday);
     var s = F.sheet(p ? t("edit_person") : t("new_person"), [field(t("name"), name), h("div.field", null, h("span", null, t("colour")), F.swatches(color, function (c) { color = c; })), born.el, sw(t("child"), child, function (on) { child = on; })],
       [p ? kill(function () { F.ops([{ coll: "people", key: p.key, "delete": true }]); s.close(); F.toast(t("deleted", { t: p.name }), function () { F.ops([{ coll: "people", key: p.key, set: { name: p.name } }]); }); }) : null,
         save(function () { if (!name.value.trim()) return name.focus(); var set = { name: name.value.trim(), color: color, child: child }; if (born.value() !== (p && p.birthday || "")) set.birthday = born.value(); if (!p) set.order = F.view.people.length; F.ops([{ coll: "people", key: p ? p.key : F.id(), set: set }]); s.close(); })], { focus: p ? null : "#person" });
@@ -432,7 +439,7 @@
     }
     rows = found.map(function (f) {
       var r = { yes: false }, doubt = f.sure < 0.75;
-      r.title = text(f.title, { maxlength: 200, "aria-label": t("what") });
+      r.title = text(f.title, { maxlength: Limits.of("events", "title"), "aria-label": t("what") });
       r.day = text(F.day(f.start), { type: "date", "aria-label": t("day") });
       r.last = f.all_day ? F.between(f.start, f.end) : 0;
       r.from = text(f.all_day ? "" : F.time(f.start), { type: "time", "aria-label": t("from") });
@@ -540,9 +547,9 @@
 
   // a swipe over the week turns the page
   var sx = 0, sy = 0, st = 0;
-  document.addEventListener("touchstart", function (e) { sx = e.touches[0].clientX; sy = e.touches[0].clientY; st = find(e.target, "id") && !F.busy ? Date.now() : 0; }, { passive: true });
+  document.addEventListener("touchstart", function (e) { sx = e.touches[0].clientX; sy = e.touches[0].clientY; st = find(e.target, "id") && !F.busy ? F.mono() : 0; }, { passive: true });
   document.addEventListener("touchend", function (e) {
     var dx = e.changedTouches[0].clientX - sx, dy = e.changedTouches[0].clientY - sy, w = document.getElementById("week");
-    if (st && !drag && !F.busy && w && w.contains(e.target) && Date.now() - st < 600 && Math.abs(dx) > 70 && Math.abs(dy) < 50) F.step(dx < 0 ? 1 : -1);
+    if (st && !drag && !F.busy && w && w.contains(e.target) && F.mono() - st < 600 && Math.abs(dx) > 70 && Math.abs(dy) < 50) F.step(dx < 0 ? 1 : -1);
   });
 })(Family);

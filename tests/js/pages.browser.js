@@ -1,0 +1,232 @@
+/* The family pages in a real browser, against a real server that goes away and comes back. tests/test_family_pages.py runs it, where there is a browser.
+   node pages.browser.js <python> <empty folder> <folder with the built demo> [name of one test] */
+'use strict';
+const assert = require('node:assert'), { spawn } = require('node:child_process'), fs = require('node:fs'), http = require('node:http'), net = require('node:net'), path = require('node:path');
+const { chromium } = require('playwright');
+const [PY, HOME, DEMO, ONLY] = process.argv.slice(2), sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let port, url, child = null, cookie = '', browser;
+
+const ask = (method, where, body) => new Promise((ok, no) => {
+  const text = body ? JSON.stringify(body) : '', r = http.request(url + where, { method, agent: false, headers: { cookie, ...(text ? { 'content-type': 'application/json' } : {}) } }, (a) => { let t = ''; a.on('data', (x) => (t += x)); a.on('end', () => ok({ status: a.statusCode, headers: a.headers, json: /json/.test(a.headers['content-type']) ? JSON.parse(t) : null })); });
+  r.on('error', no);
+  r.end(text);
+});
+async function up() {
+  const log = fs.openSync(path.join(HOME, 'log.txt'), 'a');
+  child = spawn(PY, ['-m', 'chairframe'], { env: { ...process.env, DATA_DIR: HOME + '/data', PHOTOS_DIR: HOME + '/photos', PORT: '' + port }, stdio: ['ignore', log, log] });
+  for (let i = 0; i < 200; i++) { try { if ((await ask('GET', '/api/family/hello')).status === 200) return; } catch { /* not yet */ } await sleep(50); }
+  throw new Error('the server does not start: ' + fs.readFileSync(path.join(HOME, 'log.txt'), 'utf8').slice(-800));
+}
+const down = () => new Promise((r) => { if (!child || child.exitCode !== null || child.signalCode) return r(); child.once('exit', r); child.kill('SIGKILL'); });
+let n = 0;
+const edit = (...ops) => ask('POST', '/api/family/ops', { client: 'test', ops: ops.map((o) => ({ id: 'test' + ++n, ...o })) }).then((r) => { r.json.results.forEach((x) => assert.ok(!x.error, x.error)); });
+const today = () => ask('GET', '/api/family/hello').then((r) => r.json.today);
+const add = (d, k) => new Date(Date.parse(d) + k * 864e5).toISOString().slice(0, 10);
+const view = async () => { const d = await today(); return (await ask('GET', `/api/family/view?from=${add(d, -7)}&to=${add(d, 14)}`)).json; };
+const things = async () => (await view()).lists.flatMap((l) => l.items.map((i) => i.text));
+async function until(f, ms = 6000) { const t = Date.now(); for (;;) { const x = await f(); if (x) return Date.now() - t; if (Date.now() - t > ms) return assert.fail('waited in vain for ' + f); await sleep(50); } }
+
+async function context(o = {}) {
+  const c = await browser.newContext({ viewport: { width: 400, height: 800 }, timezoneId: 'America/Los_Angeles', locale: 'en-GB', ...o });
+  await c.addCookies([{ name: cookie.split('=')[0], value: cookie.split('=')[1], url }]);
+  return c;
+}
+const errors = [];
+async function open(c, screen = 'phone') {
+  const p = await c.newPage();
+  p.on('pageerror', (e) => errors.push(e.message));
+  await p.goto(url + '/family?screen=' + screen);
+  await p.waitForSelector(screen === 'tv' ? '.tvweek' : 'nav');
+  return p;
+}
+const put = (p, text) => p.evaluate((t) => Family.ops([{ coll: 'items', key: Family.id(), set: { list: Family.view.lists[0].key, text: t, done: false } }]), text);
+const kept = (p) => p.evaluate(() => Object.keys(localStorage).filter((k) => k.indexOf('family.op.') === 0).length);
+
+const TESTS = {
+  async 'two tabs, both closed while the server is away'() {
+    const c = await context(), a = await open(c), b = await open(c);
+    await down();
+    await put(a, 'tab a');
+    await put(b, 'tab b');
+    await until(() => a.evaluate(() => JSON.stringify(Family.view.lists).includes('tab b'))); // seen in the other one at once
+    assert.equal(await kept(a), 2);
+    await a.close(); await b.close();
+    await up();
+    await open(c);
+    await until(async () => { const t = await things(); return t.includes('tab a') && t.includes('tab b'); });
+    await c.close();
+  },
+  async 'a tab closed while it sends: the other sends it'() {
+    const c = await context(), a = await open(c), b = await open(c);
+    await a.route('**/api/family/ops', () => {}); // never comes out
+    await put(a, 'half sent');
+    await sleep(200);
+    await a.close();
+    await until(async () => (await things()).includes('half sent'), 8000);
+    await until(async () => !(await kept(b)));
+    await c.close();
+  },
+  async 'other answers than the server\'s own keep every edit, and too much is divided'() {
+    const c = await context(), p = await open(c), sizes = [];
+    let answer = { status: 404, json: { detail: 'Not Found' } };
+    await p.route('**/api/family/ops', (r) => {
+      const k = r.request().postDataJSON().ops.length;
+      sizes.push(k);
+      if (answer) return r.fulfill(answer);
+      return k > 3 ? r.fulfill({ status: 413, body: '' }) : r.continue();
+    });
+    for (let i = 0; i < 8; i++) await put(p, 'stays ' + i);
+    for (const a of [{ status: 403, body: 'no' }, { status: 409, body: '' }, { status: 200, contentType: 'text/html', body: '<h1>Hotel</h1>' }, { status: 200, json: { rev: 1, results: [] } }]) { answer = a; await sleep(600); assert.equal(await kept(p), 8); }
+    answer = null;
+    await until(async () => !(await kept(p)), 9000);
+    assert.equal((await things()).filter((x) => x.startsWith('stays')).length, 8);
+    assert.ok(sizes.includes(8) && sizes[sizes.length - 1] <= 3);
+    await c.close();
+  },
+  async 'no room to keep an edit: it is said, asked before leaving, and sent'() {
+    const c = await context(), p = await open(c), asked = [];
+    p.on('dialog', (d) => { asked.push(d.type()); d.dismiss().catch(() => {}); });
+    await p.evaluate(() => { Storage.prototype.setItem = () => { throw new DOMException('full', 'QuotaExceededError'); }; });
+    await p.click('nav button:nth-child(2)'); // a page asks before it closes only when somebody has touched it
+    await down();
+    await put(p, 'only in memory');
+    await until(async () => /no room to keep/.test(await p.innerText('.banner')));
+    p.close({ runBeforeUnload: true });
+    await until(() => asked.includes('beforeunload'));
+    await up();
+    await until(async () => (await things()).includes('only in memory'));
+    await until(async () => !(await p.$('.banner')));
+    await c.close();
+  },
+  async 'made while the server is away: seen at once, and a reward taken once'() {
+    const c = await context(), p = await open(c), d = await today(), folk = (await view()).people;
+    await edit({ coll: 'chores', key: 'cat', set: { title: 'Cat', person: folk[1].key, stars: 5 } }, { coll: 'done', key: 'cat@' + d, set: { person: folk[1].key, stars: 5 } }, { coll: 'rewards', key: 'film', set: { title: 'Film', cost: 5 } });
+    await until(() => p.evaluate(() => Family.view.rewards.length === 1));
+    await down();
+    await p.click('nav .big');
+    await p.fill('#ev-title', 'Piano');
+    await p.selectOption('.sheet select', 'daily');
+    await p.click('.sheetfoot .main');
+    assert.match(await p.innerText('main'), /Piano/);
+    await p.evaluate(() => Family.tab('chores'));
+    await p.click('.foot .act');
+    await p.fill('#chore', 'Plants');
+    await p.click('.sheetfoot .main');
+    assert.match(await p.innerText('main'), /Plants/);
+    await p.evaluate(() => { const b = document.querySelector('.reward'); b.click(); b.click(); });
+    assert.equal(await p.$('.reward'), null);
+    await p.evaluate(() => Family.editPerson(null));
+    await p.fill('#person', 'Gran');
+    await p.click('.sheetfoot .main');
+    assert.ok(await p.evaluate(() => Family.view.people.some((x) => x.name === 'Gran')));
+    await sleep(3000);
+    await up();
+    assert.ok((await until(async () => !(await p.$('.banner')))) < 3500, 'soon after the server is back');
+    await until(async () => !(await kept(p)));
+    const v = await view();
+    assert.equal(v.people.find((x) => x.key === folk[1].key).stars, 0);
+    assert.ok(v.people.some((x) => x.name === 'Gran') && v.chores.some((x) => x.title === 'Plants') && v.events.filter((e) => e.title === 'Piano').length > 6);
+    await c.close();
+  },
+  async 'what is too long stays in its sheet, and what the server refuses comes back with its text'() {
+    const c = await context(), p = await open(c), d = await today(), long = 'x'.repeat(301);
+    await p.evaluate(() => Family.editMeal(Family.view.today));
+    await p.fill('#meal', 'Leftovers');
+    await p.fill('.sheet textarea', 'Leek\n' + long);
+    await p.click('.sheetfoot .main');
+    assert.match(await p.innerText('.said'), /To buy: line 2 is too long, at most 300/);
+    assert.equal(await p.inputValue('#meal'), 'Leftovers');
+    await p.evaluate(() => { while (Family.closeTop()); });
+    await p.evaluate(([d, long]) => Family.ops([{ coll: 'meals', key: d, set: { title: 'Goose', notes: 'Early', shopping: ['Salt', long] } }, { coll: 'items', key: Family.id(), set: { list: Family.view.lists[0].key, text: long + long } }]), [d, long]);
+    await p.waitForSelector('.refused');
+    assert.equal((await p.$$('.refused')).length, 2);
+    await p.evaluate(() => { while (Family.closeTop()); });
+    await p.reload(); // still there
+    await p.click('.banner button');
+    const boxes = await p.$$('.refused textarea.bad');
+    assert.equal(boxes.length, 2);
+    for (const b of boxes) await b.fill((await b.inputValue()).includes('Salt') ? 'Salt\nPepper' : 'Short');
+    await p.click('.sheetfoot .main');
+    await until(async () => (await things()).includes('Short'));
+    const m = (await view()).meals[d];
+    assert.deepEqual([m.title, m.notes, m.shopping], ['Goose', 'Early', ['Salt', 'Pepper']]);
+    await until(async () => !(await p.$('.banner')));
+    await c.close();
+  },
+  async 'a clock that is wrong, and put right, moves nothing'() {
+    const c = await context({ viewport: { width: 1280, height: 800 } }), now = async () => (await view()).now, d = await today();
+    await c.addInitScript(() => { window.off = -9 * 864e5; const real = Date.now.bind(Date); Date.now = () => real() + window.off; });
+    const p = await open(c, 'wall'), said = async () => { const a = await now(), b = await p.evaluate(() => Family.nowLocal()), z = await now(); assert.ok(b >= a && b <= z, a + ' ' + b); assert.equal(await p.evaluate(() => Family.view.today), d); };
+    await said();
+    await p.evaluate(() => { window.off = 5 * 864e5; });
+    await said();
+    await sleep(10500);
+    await said();
+    await c.close();
+  },
+  async 'the TV with the remote alone'() {
+    const d = await today(), folk = (await view()).people, c = await context({ viewport: { width: 1920, height: 1080 } });
+    await edit({ coll: 'chores', key: 'bins', set: { title: 'Bins', person: '', stars: 1 } }, { coll: 'messages', key: 'hi', set: { text: 'The key is with Berit. ' + 'And more. '.repeat(15) } }, ...[1, 2, 3, 4, 5, 6].map((i) => ({ coll: 'chores', key: 'c' + i, set: { title: 'Chore number ' + i + ' of the day', person: folk[1].key, stars: 1, order: i } })));
+    const p = await open(c, 'tv'), press = async (...ks) => { for (const k of ks) await p.keyboard.press(k); await sleep(60); }, at = () => p.evaluate(() => document.activeElement.getAttribute('data-k') || document.activeElement.textContent);
+    const go = async (key, want) => { for (let i = 0; i < 25; i++) { if ((await at()) === want) return; await press(key); } assert.fail('not reached: ' + want + ', at ' + (await at())); };
+    const done = async (k) => (await view()).chores.find((x) => x.key === k).done[d];
+    await go('ArrowUp', 'm:hi');
+    await press('Enter');
+    assert.match(await p.innerText('.sheet .msgtext'), /with Berit/);
+    await press('Escape');
+    assert.equal(await at(), 'm:hi');
+    await go('ArrowDown', 'c:bins'); // anyone's: who did it?
+    await press('Enter');
+    assert.equal(await at(), folk[0].name);
+    await press('Enter');
+    await until(async () => (await done('bins')) === folk[0].key);
+    assert.equal(await at(), 'c:bins');
+    await press('Enter');
+    await until(async () => (await done('bins')) === undefined);
+    await go('ArrowDown', 'chores'); // those without room
+    await press('Enter');
+    await go('ArrowDown', 'c:c6');
+    await press('Enter');
+    await until(async () => (await done('c6')) === folk[1].key);
+    assert.equal(await at(), 'c:c6');
+    await press('Escape', 'ArrowRight');
+    assert.equal(await p.evaluate(() => Family.S.day), add(d, 1));
+    await c.close();
+  },
+  async 'the try-it page on every screen'() {
+    const c = await browser.newContext({ viewport: { width: 1500, height: 1000 } }), p = await c.newPage(), said = [];
+    p.on('pageerror', (e) => said.push(e.message));
+    p.on('console', (m) => { if (m.type() === 'error') said.push(m.text()); });
+    await p.goto('file://' + DEMO + '/index.html');
+    for (const s of ['wall', 'phone', 'tv', 'eink']) {
+      await p.click('#t-' + s);
+      const f = await until(() => p.frames().find((x) => x.url().endsWith(s + '.html'))).then(() => p.frames().find((x) => x.url().endsWith(s + '.html')));
+      await f.waitForSelector(s === 'tv' ? '.tvev' : s === 'eink' ? '.inktoday' : 'nav');
+      if (s === 'eink') continue;
+      await f.evaluate(() => Family.ops([{ coll: 'items', key: 'demo' + Family.S.screen, set: { list: 'l1', text: 'Tried' } }]));
+      await until(() => f.evaluate(() => !Family.waiting && !Family.offline && JSON.stringify(Family.view.lists).includes('demo' + Family.S.screen)));
+      assert.equal(await f.$('.banner'), null);
+    }
+    assert.deepEqual(said, []);
+    await c.close();
+  }
+};
+
+(async () => {
+  port = await new Promise((r) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
+  url = 'http://127.0.0.1:' + port;
+  fs.mkdirSync(HOME + '/photos', { recursive: true });
+  let bad = 0;
+  try {
+    browser = await chromium.launch();
+    await up();
+    cookie = (await ask('POST', '/api/family/setup', { name: '', tz: 'Europe/Oslo', lang: 'en', week_start: 0, people: [{ name: 'Ida', color: '#cf3a28' }, { name: 'Per', color: '#1d7848', child: true }], device: 'test' })).headers['set-cookie'][0].split(';')[0];
+    for (const k of Object.keys(TESTS)) {
+      if (ONLY && !k.includes(ONLY)) continue;
+      const t = Date.now();
+      try { await TESTS[k](); assert.deepEqual(errors.splice(0), []); console.log('ok - ' + k + ' (' + (Date.now() - t) + ' ms)'); }
+      catch (e) { bad++; console.log('not ok - ' + k + '\n' + e.stack); if (child.exitCode !== null || child.signalCode) await up(); }
+    }
+  } finally { if (browser) await browser.close(); await down(); }
+  process.exit(bad ? 1 : 0);
+})().catch((e) => { console.error(e); process.exit(1); });
