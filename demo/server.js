@@ -105,6 +105,7 @@ var Pretend = (function () {
     if (p === "/notes") return api.readPhoto(body, done);
     if (p === "/join") return done(200, { url: "http://192.168.1.13:8090/family/join/…", qr: api.qr });
     if (p === "/devices") return done(200, { devices: [{ id: "1", name: "Kitchen wall", me: true }, { id: "2", name: "Ida's phone", me: false }] });
+    if (p.indexOf("/accounts") === 0) return done(501, { detail: db.coll.settings.family.lang === "nb" ? "Denne prøvesiden kan ikke koble til en ekte kalender. Det gjør hjemmetjeneren." : "This try-it page cannot connect a real calendar. The home server does that." });
     done(404, { detail: "Not in the demo." });
   }
 
