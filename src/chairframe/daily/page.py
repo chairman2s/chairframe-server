@@ -17,12 +17,13 @@ import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache
+from io import BytesIO
 from pathlib import Path
 
-from PIL import Image, ImageChops, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 
 from ..weathercard import CONDITIONS
-from . import art, ink, words
+from . import art, dots, ink, words
 from .model import Birthday, Edition, Inks, Kind, Page, Panel, Placed, Plan, Special
 
 log = logging.getLogger(__name__)
@@ -31,6 +32,7 @@ HEAD, SERIF, SANS, STRONG = "Headline", "Serif", "Sans", "SansStrong"
 _FONTS = Path(__file__).parent / "fonts"
 # Millimetres on the glass, whatever the panel's size: capitals to be read across a room, and an x to be read at 60 cm.
 CAPS, CAPS_LARGE = 10.5, 14.0  # the largest line, on panels under and from LARGE inches
+KEPT, KEPT_UPRIGHT = 0.46, 0.56  # so much of a photo must be left when it is cropped to its place
 LARGE = 12.5
 TITLES, TEXT, FINE = 2.1, 1.75, 1.4  # titles on a day with few plans; all that people need; the small print
 _X = {HEAD: 0.47, SERIF: 0.5, SANS: 0.5, STRONG: 0.5}  # the height of an x and of a capital, as parts of the type size
@@ -179,13 +181,20 @@ def _shorten(text: str, face: str, px: int, width: int) -> str:
     return cut.rstrip(" ,.;:-–·/(") + "…"
 
 
-_TOGETHER = re.compile(  # never divided between two lines: "and 2 more", "1 May"
-    r"\b(?:(?:og|and) \d+ (?:til|more)|\d+\.? (?:" + "|".join(m for ms in words.MONTHS.values() for m in ms) + r"))\b"
+_TOGETHER = re.compile(  # never divided between two lines: "and 2 more", "1 May", "22 Mar"
+    r"\b(?:(?:og|and) \d+ (?:til|more)|\d+\.? (?:"
+    + "|".join(n for ms in words.MONTHS.values() for m in ms for n in (m, m[:3]))
+    + r"))\b"
 )
 
 
 def _wrap(raw: str, face: str, px: int, width: int, lines: int = 1, default: str = "") -> list[Line]:
     """The text on at most this many lines. The last one is shortened when there is more (and then has the whole)."""
+    return list(_wrapped(raw, face, px, width, lines, default))
+
+
+@lru_cache(maxsize=8192)
+def _wrapped(raw: str, face: str, px: int, width: int, lines: int, default: str) -> Sequence[Line]:
     text, face = _clean(raw, face)
     if not text:
         if not default:
@@ -259,6 +268,7 @@ def _lead(raw: str, face: str, sizes: Sequence[int], width: int, lines: int, def
     size shows all of it, the smallest shows the most."""
     tries = [_balance(raw, face, px, width, lines, default) for px in sizes]
     whole = [t for t in tries if not t[-1].whole and not any(x.text.endswith("-") for x in t[:-1])]
+    whole = [t for t in whole if len(t) < 2 or not t[-1].text.startswith("×")] or whole
     if whole:
         return max(whole, key=lambda t: t[0].px * (1 - 0.18 * (len(t) - 1)))
     return tries[-1]
@@ -271,12 +281,17 @@ class Sheet:
     """The page while it is made."""
 
     def __init__(self, edition: Edition, panel: Panel) -> None:
-        self.e, self.panel = edition, panel
+        weather = words.settled(edition.weather, edition.day) if edition.weather else None
+        self.e, self.panel = replace(edition, weather=weather), panel
         self.w, self.h = panel.width, panel.height
         self.lang = edition.language
         self.im = Image.new("RGB", (self.w, self.h), ink.WHITE)
         self.d = ImageDraw.Draw(self.im)
         self.placed: list[Placed] = []
+        self.type: list[tuple[Image.Image, int, int, str]] = []  # goes on last, over everything else
+        self.e.plans, self.count, self.stands = _gathered(edition.plans)
+        self.e.tomorrow, _, more = _gathered(edition.tomorrow)
+        self.stands_next = more
         self.picture: tuple[int, int, int, int] | None = None
         self.left_out = 0
         self.birthdays_told = not _coming(self)
@@ -332,15 +347,26 @@ class Sheet:
         else:
             left = x + (0 if px >= 30 else box[0] - pad)  # large type stands exactly on the margin
         y = top + round(px * _BASE) + box[1] - px - pad // 2
-        if self.panel.inks == Inks.GREY4:
-            shades = ("light", "dark", "black") if name == "black" else ("dark", "light", "white")
-            for level, shade in enumerate(shades, 1):
-                self.im.paste(ink.NAMES[shade], (left, y), glyphs.point([255 * (v == level * 85) for v in range(256)]))
-        else:
-            self.im.paste(ink.NAMES[name], (left, y), glyphs)
+        self.type.append((glyphs, left, y, name))
         at = (left, y, left + glyphs.width, y + glyphs.height)
         self.placed.append(Placed(line.text, at, kind, name, line.whole))
         return line.width
+
+    def finish(self) -> None:
+        """Puts the type on the page, after all else, and always on one even ink: nothing can lie over or in it."""
+        for glyphs, x, y, _ in self.type:
+            box = (x, y, x + glyphs.width, y + glyphs.height)
+            under = self.im.crop(box).getcolors(maxcolors=glyphs.width * glyphs.height)
+            if under and len(under) > 1:
+                self.im.paste(max(under)[1], box)
+        for glyphs, x, y, name in self.type:
+            if self.panel.inks == Inks.GREY4:
+                shades = ("light", "dark", "black") if name == "black" else ("dark", "light", "white")
+                for level, shade in enumerate(shades, 1):
+                    some = glyphs.point([255 * (v == level * 85) for v in range(256)])
+                    self.im.paste(ink.NAMES[shade], (x, y), some)
+            else:
+                self.im.paste(ink.NAMES[name], (x, y), glyphs)
 
     def rule(self, x0: int, y: int, x1: int, thick: int, name: str = "black") -> None:
         self.d.rectangle((x0, y, x1 - 1, y + thick - 1), fill=ink.NAMES[name])
@@ -375,7 +401,11 @@ class Block:
     height: int
     draw: Callable[[int, int], None]
     left_out: int = 0
-    flaws: int = 0  # titles shortened, or with a word divided
+    flaws: int = 0  # titles shortened (3 each), or with a word divided (1)
+    tight: bool = False  # everything about a plan on one line
+    gaps: int = 0  # places where the block can be opened a little, when there is height to spare
+    extra: int = 0  # pixels more in each of them
+    cut: bool = False  # the title, or the place, would show more on one more line
 
 
 @dataclass(frozen=True, slots=True)
@@ -417,41 +447,63 @@ SETTINGS = (
 )
 
 
-def _meta(s: Sheet, plan: Plan, width: int, px: int) -> list[tuple[Line, str]]:
-    """Whose plan, and where: "Emma  Bjølsen skole"."""
-    out: list[tuple[Line, str]] = []
+def _meta(s: Sheet, plan: Plan, width: int, px: int, lines: int = 1) -> list[list[tuple[Line, str]]]:
+    """Whose plan, and where: "Emma  Bjølsen skole". With more lines a long place goes under the name."""
     who = _wrap(plan.who, STRONG, px, width // 2)
-    if who:
-        out.append((who[0], plan.ink))
-        width -= who[0].width + px // 2
-    if place := _wrap(plan.place, SANS, px, width):
-        out.append((place[0], "black"))
-    return out
+    first = [(who[0], plan.ink)] if who else []
+    room = width - (who[0].width + px // 2 if who else 0)
+    place = _wrap(plan.place, SANS, px, room)
+    if place and place[0].whole and lines > 1:
+        under = _wrap(plan.place, SANS, px, width, lines - 1)
+        return [first, *([(x, "black")] for x in under)] if first else [[(x, "black")] for x in under]
+    first += [(x, "black") for x in place]
+    return [first] if first else []
+
+
+FULL, INITIAL, LEGEND, NONE = "full", "initial", "legend", "none"  # how a plan on one line says whose it is
 
 
 def _plan_row(s: Sheet, plan: Plan, width: int, look: Look, st: Setting, column: int, lead: bool,
-              names: bool = True) -> Block:  # fmt: skip
+              names: str = FULL, extra: int = 0) -> Block:  # fmt: skip
+    """One plan. `extra` lines are for a title or a place that is too long for its setting."""
     start, end = words.when(plan, s.e.day, s.e.made, s.lang)
     title_px = max(round((look.lead * st.lead) if lead else look.text * st.title), look.small + 1, look.least)
     small, single = look.small, st.single and not lead
+    if not start:  # "all day" can be wider than the column of times
+        column = max(column, _wide(end or s.say("all_day"), STRONG, small))
     indent = look.bar + round(look.bar * 1.9) + column + round(look.text * 0.45)
     room = width - indent
-    meta = [] if single else _meta(s, plan, room, small)
     face = HEAD if title_px >= look.head else SERIF
     default = s.say("untitled")
-    if single:
-        name = _whose(plan, small, room) if names else None
-        titles = _wrap(plan.title, face, title_px, room - (name.width + small if name else 0), st.lines, default)
-    elif lead:
-        least = min(title_px, max(look.least, round(look.text * st.title * 1.1)))  # always larger than the other plans
-        sizes = [max(least, round(title_px * f)) for f in (1, 0.92, 0.84, 0.76, 0.66)]
-        titles = _lead(plan.title, face, sizes, room, 2 if st.single else st.lines + 1, default)
-    else:
-        titles = _wrap(plan.title, face, title_px, room, st.lines, default)
+    name = _whose(s, plan, small, room, names) if single else None
+    name = None if name and room - name.width - small < title_px * 5 else name  # the title comes first
+    space = room - (name.width + small if name else 0)
+    lines = (2 if st.single else st.lines + 1) if lead else st.lines
+    count = f" ×{n}" if (n := _times(s, plan)) > 1 else ""
+
+    def titles_on(lines: int) -> list[Line]:
+        if lead:
+            least = min(title_px, max(look.least, round(look.text * st.title * 1.1)))  # larger than the other plans
+            sizes = [max(least, round(title_px * f)) for f in (1, 0.92, 0.84, 0.76, 0.66)]
+            got = _lead(plan.title + count, face, sizes, space, lines, default)
+        else:
+            got = _wrap(plan.title + count, face, title_px, space, lines, default)
+        last = got[-1]
+        if count and last.whole:  # the number is never cut
+            text = _shorten(last.text.rstrip("…"), last.face, last.px, space - _wide("…" + count, last.face, last.px))
+            got[-1] = replace(last, text=text.rstrip("…") + "…" + count)
+        return got
+
+    titles = titles_on(lines)
+    longer = 0
+    while longer < extra and titles[-1].whole:
+        longer += 1
+        titles = titles_on(lines + longer)
+    meta = [] if single else _meta(s, plan, room, small, 1 + min(2, extra - longer))
     used = titles[0].px
     high = _high(used) * len(titles)
-    below = bool(meta) and not single
-    height = high + (_high(small) if below else 0)
+    below = bool(meta)
+    height = high + _high(small) * len(meta)
     time_px = used if lead else max(small, round(used * 0.92))
 
     def draw(x: int, y: int) -> None:
@@ -468,23 +520,70 @@ def _plan_row(s: Sheet, plan: Plan, width: int, look: Look, st: Setting, column:
             s.write(other, tx, y + base - round(small * _BASE), kind="small")
         for i, line in enumerate(titles):
             s.write(line, x + indent, y + i * _high(used), kind="title" if lead else "text")
-        if single and name:
+        if name:
             s.write(name, x + width, y + base - round(small * _BASE), ink_name=plan.ink, anchor="r", kind="small")
-        elif below:
+        for i, parts in enumerate(meta):
             mx = x + indent
-            for line, colour in meta:
-                mx += s.write(line, mx, y + high, ink_name=colour, kind="small") + small // 2
+            for line, colour in parts:
+                mx += s.write(line, mx, y + high + i * _high(small), ink_name=colour, kind="small") + small // 2
 
-    flaws = min(1, sum(bool(x.whole) or x.text.endswith("-") for x in titles))
-    if look.fine and titles[-1].whole:  # on a small panel a divided word is better than a missing one
-        flaws = 3
-    return Block(height, draw, flaws=flaws)
+    flaws = 3 if titles[-1].whole else min(1, sum(x.text.endswith("-") for x in titles))
+    return Block(height, draw, flaws=flaws, cut=bool(titles[-1].whole or (meta and meta[-1][-1][0].whole)))
 
 
-def _whose(plan: Plan, px: int, room: int) -> Line | None:
-    """The name at the end of a plan on one line, or none when only a stump of it would fit."""
+def _times(s: Sheet, plan: Plan) -> int:
+    """How often this very plan is there today, apart from who has it."""
+    return s.count.get(plan, 1)
+
+
+def _whose(s: Sheet, plan: Plan, px: int, room: int, names: str) -> Line | None:
+    """The name at the end of a plan on one line; none when only a stump of it would fit."""
+    if names in (LEGEND, NONE):
+        return None
+    if names == INITIAL:
+        return Line(_initials(plan.who), STRONG, px) if _initials(plan.who) else None
     name = next(iter(_wrap(plan.who, STRONG, px, room // 4)), None)
     return None if name and name.whole and len(name.text) < 6 else name
+
+
+def _initials(who: str) -> str:
+    """ "Emma" is "E.", "Emma, Jonas" is "E. J."."""
+    parts = [x.strip() for x in _clean(who, STRONG)[0].split(",")]
+    return " ".join(x[0].upper() + "." for x in parts if x and x[0].isalpha())
+
+
+def _ways(s: Sheet, plans: list[Plan], px: int, room: int) -> list[str]:
+    """How the names can be told when each plan has one line, the clearest first."""
+    whose = {(p.who, p.ink) for p in plans if _clean(p.who, STRONG)[0]}
+    people = {_clean(w, STRONG)[0] for w, _ in whose}
+    if not people:
+        return [NONE]
+    ways = []
+    if all(_whose(s, p, px, room, FULL) for p in plans if _clean(p.who, STRONG)[0]):
+        ways.append(FULL)
+    clear = len({i for _, i in whose}) == len(whose) == len(people) and not any("," in w for w in people)
+    if clear and all(_clean(p.who, STRONG)[0] for p in plans):
+        ways.append(LEGEND)
+    single = {x.strip() for w in people for x in w.split(",")}
+    if len({_initials(x) for x in single}) == len(single) and all(_initials(x) for x in single):
+        ways.append(INITIAL)
+    return ways or [NONE]
+
+
+def _legend(s: Sheet, plans: list[Plan], width: int, look: Look) -> Block | None:
+    """Whose colour is which, on one line."""
+    whose = list(dict.fromkeys((_clean(p.who, STRONG)[0], p.ink) for p in plans))
+    px, step = look.small, look.bar + round(look.bar * 0.9)
+    lines = [(Line(who, _clean(who, STRONG)[1], px), name) for who, name in whose]
+    if sum(x.width + step for x, _ in lines) + px * (len(lines) - 1) > width:
+        return None
+
+    def draw(x: int, y: int) -> None:
+        for line, name in lines:
+            s.mark(x, y + round(px * 0.2), y + _high(px) - round(px * 0.14), look.bar, name)
+            x += step + s.write(line, x + step, y, ink_name=name, kind="small") + px
+
+    return Block(_high(px), draw)
 
 
 def _split(e: Edition, lang) -> tuple[list[Plan], int]:
@@ -496,8 +595,8 @@ def _split(e: Edition, lang) -> tuple[list[Plan], int]:
     return list(e.plans), lead
 
 
-def _column(s: Sheet, plans: list[Plan], look: Look, st: Setting, lead: int | None) -> int:
-    """How wide the column of times is."""
+def _column(s: Sheet, plans: list[Plan], look: Look, st: Setting, lead: int | None, snug: bool = False) -> int:
+    """How wide the column of times is; snug: only for clock times, plans for all of the day begin further in."""
     most = 0
     for i, p in enumerate(plans):
         start, end = words.when(p, s.e.day, s.e.made, s.lang)
@@ -506,9 +605,46 @@ def _column(s: Sheet, plans: list[Plan], look: Look, st: Setting, lead: int | No
             most = max(most, _wide(start, HEAD if i == lead else STRONG, max(px, look.small)))
             if end and (i == lead or not st.single):
                 most = max(most, _wide(end, SANS, look.small))
-        else:
+        elif not snug:
             most = max(most, _wide(end or s.say("all_day"), STRONG, look.small))
     return most
+
+
+@dataclass(slots=True)
+class _Set:
+    """One way to set all the plans that fits its room."""
+
+    flaws: int
+    between: int
+    column: int
+    rows: list[Block]
+    parts: list[int]
+    legend: Block | None
+
+
+def _set(s: Sheet, plans: list[Plan], lead: int, each: int, width: int, room: int, look: Look, st: Setting,
+         columns: int, names: str, snug: bool) -> _Set | None:  # fmt: skip
+    """The plans in this setting, or None when they do not fit. Lines that are free go to titles that are cut."""
+    legend = _legend(s, plans, width, look) if names == LEGEND else None
+    if names == LEGEND:
+        if legend is None:
+            return None
+        room -= legend.height + look.small // 2
+    between = round(look.text * st.title * st.between)
+    col = _column(s, plans, look, st, lead, snug)
+    rows = [_plan_row(s, p, each, look, st, col, i == lead, names) for i, p in enumerate(plans)]
+    parts = _flow([r.height for r in rows], between, room, columns)
+    if parts is None:
+        return None
+    for extra in (1, 2, 3):
+        for i, p in enumerate(plans):
+            if not rows[i].cut:
+                continue
+            row = _plan_row(s, p, each, look, st, col, i == lead, names, extra)
+            trial = _flow([row.height if k == i else x.height for k, x in enumerate(rows)], between, room, columns)
+            if trial is not None and row.flaws <= rows[i].flaws:
+                rows[i], parts = row, trial
+    return _Set(sum(r.flaws for r in rows), between, col, rows, parts, legend)
 
 
 def _plans(s: Sheet, width: int, room: int, look: Look, settings: Sequence[Setting] = SETTINGS,
@@ -529,25 +665,36 @@ def _plans(s: Sheet, width: int, room: int, look: Look, settings: Sequence[Setti
     plans, lead = _split(s.e, s.lang)
     gutter = look.gap
     each = (width - gutter * (columns - 1)) // columns
-    best = None  # the roomiest where every title is whole; or else where most are
+    best: _Set | None = None  # the roomiest where every title is whole; or else where most are
+    single = False
     for st in settings:
+        col = _column(s, plans, look, st, lead)
+        room_for = each - look.bar - round(look.bar * 1.9) - col - round(look.text * 0.45)
+        ways = [(way, False) for way in _ways(s, plans, look.small, room_for)] if st.single else [(FULL, False)]
+        if st.single and _column(s, plans, look, st, lead, True) < col * 0.9:
+            ways.insert(1, (ways[0][0], True))
+            ways[2:] = [(way, True) for way, _ in ways[2:]]
+        for way, snug in ways:
+            got = _set(s, plans, lead, each, width, room, look, st, columns, way, snug)
+            if got and (best is None or (got.flaws < best.flaws and (st.single == single or best.flaws >= 3))):
+                best, single = got, st.single
+            if best and not best.flaws:
+                break
+        if best and not best.flaws:
+            break
+    more, legend = 0, None
+    if best:
+        flaws, between, rows, parts, legend = best.flaws, best.between, best.rows, best.parts, best.legend
+    else:  # keep the lead; leave out from the end, and more than a few all-day plans
+        st = settings[-1]
         between = round(look.text * st.title * st.between)
         col = _column(s, plans, look, st, lead)
         room_for = each - look.bar - round(look.bar * 1.9) - col - round(look.text * 0.45)
-        names = all(_whose(p, look.small, room_for) for p in plans if _clean(p.who, STRONG)[0])  # all or none
-        rows = [_plan_row(s, p, each, look, st, col, i == lead, names) for i, p in enumerate(plans)]
-        parts = _flow([r.height for r in rows], between, room, columns)
+        way = next((w for w in _ways(s, plans, look.small, room_for) if w != LEGEND), NONE)
+        rows = [_plan_row(s, p, each, look, st, col, i == lead, way) for i, p in enumerate(plans)]
         flaws = sum(r.flaws for r in rows)
-        if parts is not None and (best is None or (flaws < best[0] and st.single == best[5])):
-            best = flaws, between, col, rows, parts, st.single
-            if not flaws:
-                break
-    if best:
-        flaws, between, col, rows, parts, _ = best
-    more = 0
-    if parts is None:  # keep the lead; leave out from the end, and more than a few all-day plans
         if rows[lead].height + (between + _high(look.small) if len(plans) > 1 else 0) > room:  # hardly room for one
-            rows[lead] = _plan_row(s, plans[lead], each, look, replace(settings[-1], lines=1, single=True), col, False)
+            rows[lead] = _plan_row(s, plans[lead], each, look, replace(st, lines=1, single=True), col, False, way)
             flaws += 100
         order = [i for i in range(len(plans)) if i != lead]
         kept = [lead]
@@ -557,7 +704,7 @@ def _plans(s: Sheet, width: int, room: int, look: Look, settings: Sequence[Setti
             if _flow([rows[k].height for k in trial] + [line_h - between], between, room, columns) is None:
                 break
             kept = trial
-        more = len(plans) - len(kept)
+        more = sum(_many(s, p) for i, p in enumerate(plans) if i not in kept)
         rows = [rows[k] for k in kept]
         if more:
             rows.append(_more(s, more, look, look.bar + round(look.bar * 1.9) + col + round(look.text * 0.45)))
@@ -567,6 +714,8 @@ def _plans(s: Sheet, width: int, room: int, look: Look, settings: Sequence[Setti
     for n in parts:
         heights.append(sum(r.height for r in rows[i : i + n]) + between * max(0, n - 1))
         i += n
+    high = max(heights) + (legend.height + look.small // 2 if legend else 0)
+    block = Block(high, lambda x, y: draw(x, y), more, flaws, tight=single, gaps=max(parts) - 1)
 
     def draw(x: int, y: int) -> None:
         i = 0
@@ -574,13 +723,42 @@ def _plans(s: Sheet, width: int, room: int, look: Look, settings: Sequence[Setti
             cy = y
             for r in rows[i : i + n]:
                 r.draw(x + c * (each + gutter), cy)
-                cy += r.height + between
+                cy += r.height + between + block.extra
             i += n
             if c:
                 mid = x + c * (each + gutter) - gutter // 2
-                s.rule(mid, y, mid + look.thin, max(heights))
+                s.rule(mid, y, mid + look.thin, max(heights) + block.extra * block.gaps)
+        if legend:
+            legend.draw(x, y + high + block.extra * block.gaps - legend.height)
 
-    return Block(max(heights), draw, more, flaws)
+    return block
+
+
+def _many(s: Sheet, plan: Plan) -> int:
+    """How many of the calendars' plans this line stands for."""
+    return s.stands.get(plan, 1)
+
+
+def _gathered(plans: list[Plan]) -> tuple[list[Plan], dict[Plan, int], dict[Plan, int]]:
+    """Every plan once. The same title at the same time is one line: with all who have it, and "×2" when one person
+    has it more than once (at two places, say). Also how often, and how many plans each line stands for."""
+    groups: dict[tuple, list[Plan]] = {}
+    for p in plans:
+        groups.setdefault((" ".join(p.title.split()).casefold(), p.start), []).append(p)
+    out, count, stands = [], {}, {}
+    for group in groups.values():
+        real = list(dict.fromkeys(group))
+        people = list(dict.fromkeys(p.who.strip() for p in real if p.who.strip()))
+        most = max(sum(p.who.strip() == w for p in real) for w in people or [""])
+        first = real[0]
+        if len(real) > 1:
+            ends = {p.end for p in real}
+            places = {p.place for p in real if p.place.strip()}
+            first = replace(first, who=", ".join(people), end=first.end if len(ends) == 1 else None,
+                            place=places.pop() if len(places) == 1 else "")  # fmt: skip
+        out.append(first)
+        count[first], stands[first] = most, len(group)
+    return out, count, stands
 
 
 def _more(s: Sheet, n: int, look: Look, indent: int) -> Block:
@@ -629,7 +807,7 @@ def _tomorrow(s: Sheet, width: int, look: Look, most: int) -> Block | None:
     px = look.small
     labels = [Line(a or b or s.say("all_day"), STRONG, px) for a, b in times]
     col = max(x.width for x in labels) + px // 2
-    more = len(plans) - len(shown)
+    more = sum(s.stands_next.get(p, 1) for p in plans[most:])
     tail = Line(s.say("more", n=more), STRONG, px) if more else None
     step = round(px * 1.42)
     rows = []
@@ -766,14 +944,14 @@ def _pick_hours(s: Sheet, most: int) -> list:
     return hours[:: max(1, math.ceil(last / (most - 1)))][:most]
 
 
-def _hour_rows(s: Sheet, width: int, look: Look, most: int) -> Block | None:
-    """The day's hours as a table: the hour, the weather, the temperature and the rain."""
+def _hour_rows(s: Sheet, width: int, look: Look, most: int, high: int = 0) -> Block | None:
+    """The day's hours as a table: the hour, the weather, the temperature and the rain. It can be opened to a height."""
     hours = _pick_hours(s, most)
     if not hours:
         return None
     px = look.small
     size = round(px * 1.75)
-    step = round(px * 1.95)
+    step = max(round(px * 1.95), min(round(px * 3.4), high // len(hours)))
 
     def draw(x: int, y: int) -> None:
         for i, h in enumerate(hours):
@@ -898,45 +1076,47 @@ def _folio(s: Sheet, x0: int, x1: int, y: int, px: int, ink_name: str = "black")
     return _high(px)
 
 
-def _trouble(s: Sheet, width: int, px: int, budget: int) -> Block | None:
-    """What is missing, in plain words, beside a small warning sign, on so many lines and one more: up to two for
-    each, as the end matters too ("The plans are from yesterday"). What has no room is counted."""
-    budget += 1 if budget > 1 else 0
-    lines: list[tuple[Line, bool, Line | None]] = []
-    told = s.e.trouble[:budget]
-    room = width - round(px * 1.4)
-    for i, text in enumerate(told):
-        n = len(s.e.trouble) - budget if i == len(told) - 1 else 0
-        more = Line(s.say("more", n=n), STRONG, px) if n > 0 else None
-        most = 1 if more else min(2, budget - len(lines) - (len(told) - 1 - i))
-        got = _wrap(text, SANS, px, room - (more.width + px // 2 if more else 0), most)
-        lines += [(line, j == 0, more if j == len(got) - 1 else None) for j, line in enumerate(got)]
-    born = [_born(s, b, px, width, 1)[0] for b in _coming(s)[:2]] if s.must_tell else []
-    rest = Line(s.say("more", n=len(_coming(s)) - 2), STRONG, px) if len(_coming(s)) > 2 and born else None
+def _trouble(s: Sheet, width: int, look: Look) -> Block | None:
+    """What is missing, in small print beside a small warning sign: all of it on one line, or the first and how many
+    more there are. The texts come finished, in the page's language (sources.py, editions.py)."""
+    px, small = s.x(FINE), look.small
+    indent = round(px * 1.3)
+    room = width - indent
+    told = list(dict.fromkeys(x for x in (" ".join(t.split()) for t in s.e.trouble) if x))
+    line = more = None
+    if told:
+        line = _wrap(" · ".join(told), SANS, px, room)[0]
+        if line.whole and len(told) > 1:
+            more = Line(s.say("more", n=len(told) - 1), STRONG, px)
+            line = _wrap(told[0], SANS, px, room - more.width - px // 2)[0]
+        if line.whole and ". " in told[0]:  # whole sentences rather than half of the next one
+            first = told[0].split(". ")[0] + "."
+            if _wide(first, SANS, px) <= room - (more.width + px // 2 if more else 0):
+                line = Line(first, SANS, px)
+    born = [_born(s, b, small, width, 1)[0] for b in _coming(s)[:2]] if s.must_tell else []
+    rest = Line(s.say("more", n=len(_coming(s)) - 2), STRONG, small) if len(_coming(s)) > 2 and born else None
     if rest:
-        born[-1] = _born(s, _coming(s)[1], px, width - rest.width - px // 2, 1)[0]
+        born[-1] = _born(s, _coming(s)[1], small, width - rest.width - small // 2, 1)[0]
         if born[-1].text.endswith("…"):  # not even when it is has room
-            born[-1], rest = Line(s.say("more", n=len(_coming(s)) - 1), STRONG, px), None
-    if not lines and not born:
+            born[-1], rest = Line(s.say("more", n=len(_coming(s)) - 1), STRONG, small), None
+    if not line and not born:
         return None
 
     def draw(x: int, y: int) -> None:
-        for i, line in enumerate(born):
-            used = s.write(line, x, y, kind="small")
+        for i, name in enumerate(born):
+            used = s.write(name, x, y, kind="small")
             if rest and i == len(born) - 1:
-                s.write(rest, x + used + px // 2, y, kind="small")
-            y += _high(px)
-        for i, (line, first, more) in enumerate(lines):
-            top = y + i * _high(px)
-            base, side = top + round(px * _BASE), round(px * 0.86)
-            if first:
-                s.d.polygon([(x, base), (x + side, base), (x + side // 2, base - side)], fill=ink.NAMES[s.ink("red")])
-            used = s.write(line, x + round(px * 1.4), top, kind="small")
+                s.write(rest, x + used + small // 2, y, kind="small")
+            y += _high(small)
+        if line:
+            base, side = y + round(px * _BASE), round(px * 0.74)
+            s.d.polygon([(x, base), (x + side, base), (x + side // 2, base - side)], fill=ink.NAMES[s.ink("red")])
+            used = s.write(line, x + indent, y, kind="small")
             if more:
-                s.write(more, x + round(px * 1.4) + used + px // 2, top, kind="small")
+                s.write(more, x + indent + used + px // 2, y, kind="small")
         s.birthdays_told = s.birthdays_told or bool(born)
 
-    return Block(_high(px) * (len(lines) + len(born)), draw)
+    return Block(_high(small) * len(born) + (_high(px) if line else 0), draw)
 
 
 def _clip(name: str, most: int) -> str:
@@ -955,7 +1135,8 @@ def _banner_parts(s: Sheet, most: int = 1000) -> tuple[str, list[str], str]:
     names = []
     for sp in e.special:
         name = _clean(sp.name, HEAD)[0]
-        name = _clip(name, most) if sp.scene == "birthday" else name
+        known = words.special_name(Special(name), e.day, s.lang) != name  # a day with an English name of its own
+        name = _clip(name, most) if sp.scene == "birthday" and not known else name
         names.append((sp, words.special_name(replace(sp, name=name), e.day, s.lang) or words.unnamed(sp, s.lang)))
     born = [b for b in e.birthdays if b.day == e.day]
     told = " ".join(sp.name.lower() for sp in e.special if sp.scene == "birthday")
@@ -1047,14 +1228,84 @@ def _has_scene(s: Sheet) -> bool:
     return bool(s.e.special) and (s.e.photo is None or any(sp.scene for sp in s.e.special))
 
 
+def _photo(s: Sheet, size: tuple[int, int]) -> Image.Image:
+    """The photo in ink, cropped to its place. An upright photo is mostly of people: they stand in the middle with their
+    heads in the upper part, so when height has to go, most of it goes at the foot."""
+    photo, aspect = s.e.photo, _aspect(s)
+    assert photo is not None and aspect is not None
+    source: Path | BytesIO = photo.path
+    if aspect < 0.95:
+        with Image.open(photo.path) as f:
+            f.draft("RGB", (size[0] * 2, size[1] * 2))
+            im = dots.trimmed(ImageOps.exif_transpose(f).convert("RGB"))
+        high = min(im.height, round(im.width * size[1] / size[0]))
+        wide = min(im.width, round(im.height * size[0] / size[1]))
+        left, top = (im.width - wide) // 2, round((im.height - high) * 0.15)
+        source = BytesIO()
+        im.crop((left, top, left + wide, top + high)).save(source, "PNG", compress_level=1)
+    return art.photo(source, size, s.panel.inks, s.panel.ppi)
+
+
+class _WrongShape(Exception):
+    """The photo cannot fill the place for the picture without losing too much: a drawn one can have any shape."""
+
+
+@lru_cache(maxsize=64)
+def _aspect_of(path: Path, changed: int) -> float:
+    with Image.open(path) as f:
+        f.draft("RGB", (480, 480))
+        im = ImageOps.exif_transpose(f).convert("RGB")
+    im.thumbnail((480, 480))
+    im = dots.trimmed(im)
+    return im.width / im.height
+
+
+def _aspect(s: Sheet) -> float | None:
+    """The photo's width for a height of one, or None when the picture is a drawn one."""
+    if s.e.photo is None or _has_scene(s):
+        return None
+    return _aspect_of(s.e.photo.path, s.e.photo.path.stat().st_mtime_ns)
+
+
+def _kept(aspect: float) -> float:
+    return KEPT_UPRIGHT if aspect < 0.95 else KEPT
+
+
+def _tall_enough(s: Sheet, width: int) -> int:
+    """How high the picture has to be at this width, so that a photo keeps most of itself (and people their heads)."""
+    aspect = _aspect(s)
+    return 0 if aspect is None else math.ceil(width * _kept(aspect) / aspect)
+
+
+def _low_enough(s: Sheet, width: int) -> int:
+    """How high the picture can be at this width, for the same reason."""
+    aspect = _aspect(s)
+    return 10**6 if aspect is None else math.floor(width / (_kept(aspect) * aspect))
+
+
+def _wide_enough(s: Sheet, height: int) -> int:
+    """How wide the picture has to be at this height."""
+    aspect = _aspect(s)
+    return 0 if aspect is None else math.ceil(height * _kept(aspect) * aspect)
+
+
+def _widest(s: Sheet, height: int) -> int:
+    """How wide the picture can be at this height."""
+    aspect = _aspect(s)
+    return 10**6 if aspect is None else math.floor(height * aspect / _kept(aspect))
+
+
 def _draw_picture(s: Sheet, box: tuple[int, int, int, int]) -> None:
-    """The one picture: the special day's own, a photo, or a landscape for the season and the weather."""
+    """The one picture, always from edge to edge of its place: the special day's own, a photo, or a landscape for the
+    season and the weather."""
     e = s.e
     size = (box[2] - box[0], box[3] - box[1])
     if _has_scene(s):
         im = art.special(next((sp for sp in e.special if sp.scene), e.special[0]), e.day, size, s.panel.inks)
     elif e.photo is not None:
-        im = art.photo(e.photo.path, size, s.panel.inks, s.panel.ppi)
+        if not _tall_enough(s, size[0]) <= size[1] <= _low_enough(s, size[0]):
+            raise _WrongShape
+        im = _photo(s, size)
     else:
         im = art.scenery(e.weather, e.day, size, s.panel.inks)
     s.im.paste(im, box[:2])
@@ -1095,7 +1346,13 @@ def _stack(s: Sheet, blocks: Sequence[Block | None], x: int, y: int, bottom: int
         return y
     free = bottom - y - sum(b.height for b in real)
     gap = look.gap if len(real) < 2 else max(0, min(round(look.gap * most), free // (len(real) - 1)))
-    spare = max(0, free - gap * (len(real) - 1)) if pinned < len(real) else 0
+    spare = max(0, free - gap * (len(real) - 1))
+    for b in real:
+        if b.gaps:
+            b.extra = min(spare // b.gaps, round(look.text * 0.7))
+            b.height += b.extra * b.gaps
+            spare -= b.extra * b.gaps
+    spare = spare if pinned < len(real) else 0
     for i, b in enumerate(real):
         if i:
             if i == len(real) - pinned:
@@ -1109,11 +1366,12 @@ def _stack(s: Sheet, blocks: Sequence[Block | None], x: int, y: int, bottom: int
     return y
 
 
-def _fill(makers: Sequence[Callable[[], Block | None]], room: int, gap: int) -> list[Block | None]:
-    """The blocks that fit, tried in order of importance; None for the others."""
+def _fill(makers: Sequence[Callable[[], Block | None]], room: int, gap: int,
+          instead: dict[int, int] | None = None) -> list[Block | None]:  # fmt: skip
+    """The blocks that fit, tried in order of importance; None for the others. One can stand in for an earlier one."""
     out: list[Block | None] = []
-    for make in makers:
-        b = make()
+    for i, make in enumerate(makers):
+        b = None if instead and i in instead and out[instead[i]] else make()
         need = 0 if b is None else b.height + (gap if any(out) else 0)
         if need > room:
             b, need = None, 0
@@ -1139,7 +1397,8 @@ def _sheet_look(s: Sheet, scale: float, small: float, text: float, lead: float) 
 
 def _broadsheet(s: Sheet) -> None:
     """13 inches upright: a front page. Weekday and temperature across the top, the picture under them, the plans in
-    the wide column and the weather in the narrow one. On a packed day the picture moves into the narrow column."""
+    the wide column and the weather in the narrow one. An upright photo has a column of its own; on a packed day the
+    picture moves into the narrow column."""
     k = min(s.w / 1200, s.h / 1600)
     look = _sheet_look(s, k, 24, 36, 60)
     m, gap = round(66 * k), look.gap
@@ -1154,97 +1413,128 @@ def _broadsheet(s: Sheet) -> None:
     if banner := _banner(s, width, look, round(64 * k)):
         banner.draw(x0, y - round(4 * k))
         y += banner.height + round(22 * k)
-    if trouble := _trouble(s, width, look.small, 3):
+    if trouble := _trouble(s, width, look):
         bottom -= trouble.height
         trouble.draw(x0, bottom)
-        bottom -= gap // 2
+        bottom -= gap // 3
 
+    aspect = _aspect(s)
     side = max(round(306 * k), round(look.small * 12.75))
     main = width - side - gap
+    column = _plans(s, main, bottom - y, look)
+    if aspect is not None and aspect < 1.2:
+        for part in (0.54, 0.48, 0.42) if s.e.plans else (0.62,):
+            wide = round(width * part)
+            plans = _plans(s, width - wide - gap, bottom - y, look)
+            if not plans.left_out and plans.flaws <= column.flaws:
+                return _hero(s, look, x0, wide, x1, y, y, bottom)
+    if column.left_out:  # more plans than one column holds
+        return _all_across(s, look, x0, width, y, bottom, k)
     caption = _caption(s, width, look.small)
     under = (caption.height + round(8 * k) if caption else 0) + round(34 * k)
-    scene, portrait = _has_scene(s), _upright_photo(s)
-    least, most = round((490 if scene else 420) * k), round((860 if scene or not s.e.plans else 700) * k)
+    scene, floor = _has_scene(s), _tall_enough(s, width)
+    least, most = max(floor, round((490 if scene else 420) * k)), min(round(900 * k), _low_enough(s, width))
     beside = round((430 if s.e.plans else 330 if s.e.weather else 170) * k)  # the weather column wants this much
-    if portrait and not s.e.plans:  # nothing else to tell: the photo has the wide column
-        words_under = _plans(s, main, 10**6, look)
-        told = _caption(s, main, look.small)
-        low = bottom - words_under.height - gap // 2 - (told.height + round(8 * k) if told else 0)
-        _draw_picture(s, (x0, y, x0 + main, low))
-        if told:
-            told.draw(x0, low + round(8 * k))
-        words_under.draw(x0, bottom - words_under.height)
-        sx = x1 - side
-        s.rule(sx - gap // 2, y, sx - gap // 2 + look.thin, bottom - y)
-        makers = [lambda: _hours(s, side, look), lambda: _tomorrow(s, side, look, 3),
-                  lambda: _birthdays(s, side, look, 3), lambda: _day_rows(s, side, look, 4),
-                  lambda: _moon(s, side, look)]  # fmt: skip
-        _stack(s, _fill(makers, bottom - y, gap), sx, y, bottom, side, look, 1.6)
-        return
-    if portrait:
-        side = round(400 * k)
-        main = width - side - gap
-    column = _plans(s, main, bottom - y, look)
-    if column.left_out:  # more plans than one column holds
-        return _all_across(s, look, x0, width, y, bottom, under, k)
-    if not portrait:  # the picture across the page, as long as no plan loses by it
-        tries = [(least, st) for st in SETTINGS[:4]]
-        if scene:  # a special day keeps it as a strip before it moves into the narrow column
-            tries += [(round(260 * k), st) for st in SETTINGS[1:4]]
-        for low, st in tries:
-            plans = _plans(s, main, 10**6, look, (st,))
-            need = _tall([plans, _tomorrow(s, main, look, 3)], gap)
-            if plans.flaws <= column.flaws and y + low + under + need <= bottom:
-                space = min(most, max(low, bottom - y - under - max(need, beside)))
-                _draw_picture(s, (x0, y, x1, y + space))
-                y += space
-                if caption:
-                    caption.draw(x0, y + round(8 * k))
-                return _columns(s, look, x0, main, side, y + under, bottom, SETTINGS[SETTINGS.index(st) :], None)
-    _columns(s, look, x0, main, side, y, bottom, SETTINGS, round(side * (1.35 if portrait else 1.0)))
+    # the picture across the page, as long as no plan loses by it
+    tries = [(least, st) for st in SETTINGS[:4]]
+    if scene:  # a special day keeps it as a strip before it moves into the narrow column
+        tries += [(round(260 * k), st) for st in SETTINGS[1:4]]
+    for low, st in tries:
+        plans = _plans(s, main, 10**6, look, (st,))
+        need = _tall([plans, _tomorrow(s, main, look, 3)], gap)
+        if plans.flaws <= column.flaws and y + low + under + need <= bottom:
+            space = min(most, max(low, bottom - y - under - max(need, beside)))
+            _draw_picture(s, (x0, y, x1, y + space))
+            y += space
+            if caption:
+                caption.draw(x0, y + round(8 * k))
+            return _columns(s, look, x0, main, side, y + under, bottom, SETTINGS[SETTINGS.index(st) :], False)
+    _columns(s, look, x0, main, side, y, bottom, SETTINGS, True)
 
 
-def _all_across(s: Sheet, look: Look, x0: int, width: int, y: int, bottom: int, under: int, k: float) -> None:
+def _hero(s: Sheet, look: Look, x0: int, wide: int, x1: int, y: int, top: int, bottom: int) -> None:
+    """The picture is the largest thing on the page: a column of its own from y on, with the hours under it. The
+    plans and the rest stand beside it, from `top` on, and both columns end at the foot."""
+    gap = look.gap
+    end = bottom
+    strip = _hour_strip(s, wide, look, 9)
+    caption = _caption(s, wide, look.small)
+    under = caption.height + look.small // 3 if caption else 0
+    if strip and end - strip.height - gap // 2 - under - y >= max(_tall_enough(s, wide), wide * 0.6):
+        end -= strip.height
+        strip.draw(x0, end)
+        end -= gap // 2
+    if caption:
+        end -= caption.height
+        caption.draw(x0, end)
+        end -= look.small // 3
+    _draw_picture(s, (x0, y, x0 + wide, end))
+    x = x0 + wide + gap
+    s.rule(x - gap // 2, top, x - gap // 2 + look.thin, bottom - top)
+    width = x1 - x
+    main = _plans_and_tomorrow(s, width, bottom - top, look)
+    hours = None if strip else _hours(s, width, look)
+    if not s.e.plans:  # little to tell: a little larger
+        look = replace(look, small=round(look.small * 1.25), text=round(look.text * 1.15))
+    makers = [lambda: _birthdays(s, width, look, 3), lambda: hours, lambda: _day_rows(s, width, look, 5),
+              lambda: _day_rows(s, width, look, 3), lambda: _moon(s, width, look)]  # fmt: skip
+    got = _fill(makers, bottom - top - _tall(main, gap) - gap, gap, {3: 2})
+    _stack(s, [*main, got[1], got[2] or got[3], got[0], got[4]], x, top, bottom, width, look, 2.6, pinned=1)
+
+
+def _all_across(s: Sheet, look: Look, x0: int, width: int, y: int, bottom: int, k: float) -> None:
     """A day with very many plans: two columns of them over the whole page, and a strip of a picture if that hides
     none. The hours have to go."""
-    strip = round(190 * k)
+    caption = _caption(s, width, look.small)
+    under = (caption.height + round(8 * k) if caption else 0) + round(34 * k)
+    strip = max(round(190 * k), _tall_enough(s, width))
     plans = _plans(s, width, bottom - y - strip - under, look, SETTINGS[2:], 2)
     alone = _plans(s, width, bottom - y, look, SETTINGS[2:], 2)
     if plans.left_out or plans.flaws > alone.flaws:
+        if caption:
+            raise _WrongShape
         plans = alone
     else:
-        strip = min(round(480 * k), bottom - y - under - plans.height)
+        strip = min(round(600 * k), bottom - y - under - plans.height)
         _draw_picture(s, (x0, y, x0 + width, y + strip))
-        if caption := _caption(s, width, look.small):
+        if caption:
             caption.draw(x0, y + strip + round(8 * k))
         y += strip + under
     _stack(s, [plans], x0, y, bottom, width, look)
 
 
 def _columns(s: Sheet, look: Look, x0: int, main: int, side: int, y: int, bottom: int, settings: Sequence[Setting],
-             picture: int | None) -> None:  # fmt: skip
-    """The plans in the wide column, and beside them the weather (under the picture, when that is here too)."""
+             picture: bool) -> None:  # fmt: skip
+    """The plans in the wide column, and beside them the weather (under the picture, when that is here too). What the
+    narrow column has no room for goes under the plans, and both end near the foot."""
+    if picture and _low_enough(s, side) < side * 1.1:  # a very wide photo would be a stamp here
+        raise _WrongShape
     gap = look.gap
     sx = x0 + main + gap
     s.rule(x0 + main + gap // 2, y, x0 + main + gap // 2 + look.thin, bottom - y)
     left = _plans_and_tomorrow(s, main, bottom - y, look, settings)
-    days = None if s.e.plans else _day_rows(s, main, look, 3)  # a quiet day has room for them here
-    if days and _tall([*left, days], gap) <= bottom - y:
+    room = bottom - y - _tall(left, gap) - gap
+    days = next((d for n in (5, 4, 3) if (d := _day_rows(s, main, look, n)) and d.height <= room), None)
+    if days:
         left.append(days)
-    else:
-        days = None
-    _stack(s, left, x0, y, bottom, main, look)
-    if picture:
-        _draw_picture(s, (sx, y, sx + side, y + picture))
-        y += picture
-        if caption := _caption(s, side, look.small):
-            caption.draw(sx, y + look.small // 3)
-            y += caption.height + look.small // 3
-        y += gap * 2 // 3
+        room -= days.height + gap
+    caption = _caption(s, side, look.small) if picture else None
+    under = (caption.height + look.small // 3 if caption else 0) + gap * 2 // 3
+    high = max(side, _tall_enough(s, side)) + under if picture else 0
     makers = [lambda: _hours(s, side, look), lambda: _birthdays(s, side, look, 3),
               lambda: None if days else _day_rows(s, side, look, 4), lambda: _moon(s, side, look)]  # fmt: skip
-    got = _fill(makers, bottom - y, gap)
-    _stack(s, [got[i] for i in (0, 2, 1, 3)], sx, y, bottom, side, look, 1.6)
+    got = _fill(makers, bottom - y - high, gap)
+    if not got[1] and (born := _birthdays(s, main, look, 2)) and born.height <= room:
+        left.append(born)
+    _stack(s, left, x0, y, bottom, main, look, 2.4, pinned=1 if len(left) > 1 else 0)
+    if picture:  # as high as there is room for
+        free = bottom - y - high - _tall(got, gap)
+        high = min(high - under + max(0, free), _low_enough(s, side), round(side * 1.9))
+        _draw_picture(s, (sx, y, sx + side, y + high))
+        if caption:
+            caption.draw(sx, y + high + look.small // 3)
+        y += high + under
+    _stack(s, [got[i] for i in (0, 2, 1, 3)], sx, y, bottom, side, look, 2.4, pinned=1)
 
 
 def _plans_and_tomorrow(s: Sheet, width: int, room: int, look: Look, settings: Sequence[Setting] = SETTINGS,
@@ -1281,6 +1571,12 @@ def _nameplate(s: Sheet, x0: int, x1: int, y: int, most: int, date_px: int, look
     s.write(date, x0, y + round((date_px - date.px) * _BASE), kind="title")
     if said:
         s.write(said, x1, y + round((date_px - said.px) * _BASE), anchor="r", kind="title")
+    elif s.e.weather:  # a line of its own
+        text = words.weather_line(s.e.weather, s.e.day, s.lang)
+        for line in _biggest(text, SERIF, [round(look.text * f) for f in (1.05, 0.95, 0.85, 0.75)], width, 1):
+            y += round(date_px * 1.3)
+            s.write(line, x0, y, kind="text")
+            return y + round(line.px * 1.6)
     return y + round(date_px * 1.4)
 
 
@@ -1298,6 +1594,9 @@ def _said(s: Sheet, room: int, look: Look, most: int) -> Line | None:
 def _spread(s: Sheet) -> None:
     """13 inches lying: two pages side by side. Weekday, weather and the picture on the left; the plans have all of
     the right one."""
+    aspect = _aspect(s)
+    if aspect is not None and aspect < (0.95 if s.e.plans else 2.2) and _facing(s):
+        return None
     if not s.e.plans:
         return _panorama(s)
     k = min(s.w / 1600, s.h / 1200)
@@ -1324,10 +1623,10 @@ def _spread(s: Sheet) -> None:
         banner.draw(x0, y)
         y += banner.height + round(20 * k)
     low = bottom
-    if trouble := _trouble(s, left, look.small, 3):
+    if trouble := _trouble(s, left, look):
         low -= trouble.height
         trouble.draw(x0, low)
-        low -= gap // 2
+        low -= gap // 3
     strip = _hour_strip(s, left, look, 9 if columns == 1 else 6)
     if strip and low - strip.height - y > 300 * k:  # the picture comes first
         low -= strip.height
@@ -1353,6 +1652,48 @@ def _spread(s: Sheet) -> None:
     _stack(s, [*main, *under], rx, top, bottom, right, look, 2.2, pinned=len(under))
 
 
+def _facing(s: Sheet) -> bool:
+    """13 inches lying, for a picture that is not wide: it has the left side from top to foot, and all the words are
+    on the right. False when the plans need more room than that leaves."""
+    k = min(s.w / 1600, s.h / 1200)
+    look = _sheet_look(s, k, 24, 36, 60)
+    m, gap = round(66 * k), look.gap
+    x0, x1, bottom = m, s.w - m, s.h - round(60 * k)
+    aspect = _aspect(s) or 1
+    alone = _plans(s, round((x1 - x0) * 0.46), bottom - round(120 * k), look)
+    for part in (0.56, 0.5, 0.45, 0.4, 0.35):
+        wide = round((x1 - x0) * part)
+        if not s.e.plans and aspect < 0.9 and part > 0.5:
+            continue
+        right = x1 - x0 - wide - gap
+        if _temperatures(s)[0] is None and _day_size(s, right, 10**6) < s.caps(CAPS_LARGE):
+            continue
+        trial = Sheet(s.e, s.panel)
+        top = round(46 * k) + _high(look.small) + round(8 * k) + look.thick + round(20 * k)
+        y = _nameplate(trial, x0, x0 + right, top - round(14 * k), round(158 * k), round(56 * k), look)
+        banner = _banner(s, right, look, round(56 * k))
+        y += banner.height + round(26 * k) if banner else round(4 * k)
+        trouble = _trouble(s, right, look)
+        low = bottom - (trouble.height + gap // 3 if trouble else 0)
+        plans = _plans(s, right, low - y, look)
+        if plans.left_out or plans.flaws > alone.flaws or (plans.tight and part > 0.35):
+            continue
+        if _tall_enough(s, wide) > bottom - top - round(60 * k):
+            continue
+        at = round(46 * k)
+        _folio(s, x0, x1, at, look.small)
+        s.rule(x0, at + _high(look.small) + round(8 * k), x1, look.thick)
+        x = x0 + wide + gap
+        _nameplate(s, x, x1, top - round(14 * k), round(158 * k), round(56 * k), look)
+        if banner:
+            banner.draw(x, y - banner.height - round(26 * k))
+        if trouble:
+            trouble.draw(x, bottom - trouble.height)
+        _hero(s, look, x0, wide, x1, top, y, low)
+        return True
+    return False
+
+
 def _panorama(s: Sheet) -> None:
     """13 inches lying on a day without plans: the picture across the whole page, a few quiet columns under it."""
     k = min(s.w / 1600, s.h / 1200)
@@ -1368,7 +1709,7 @@ def _panorama(s: Sheet) -> None:
     if banner := _banner(s, x1 - x0, look, round(60 * k)):
         banner.draw(x0, y)
         y += banner.height + round(22 * k)
-    if trouble := _trouble(s, x1 - x0, look.small, 3):
+    if trouble := _trouble(s, x1 - x0, look):
         bottom -= trouble.height
         trouble.draw(x0, bottom)
         bottom -= look.gap // 2
@@ -1428,6 +1769,7 @@ def _beside(left: Block | None, step: int, right: Block) -> Block:
 
 # From roomy to tight. No title gets smaller than Look.least, whatever the numbers say.
 _FEW = (
+    Setting(1.5, 1.45, 3, 0.9),
     Setting(1.25, 1.25, 3, 0.7),
     Setting(1.1, 1.1, 3, 0.5),
     Setting(0.95, 1.0, 3, 0.36),
@@ -1553,14 +1895,14 @@ def _imprint(s: Sheet, x0: int, x1: int, base: int, look: Look) -> None:
         _on(s, week, x0, base, kind="small")
 
 
-def _foot(s: Sheet, x0: int, x1: int, look: Look, budget: int) -> int:
+def _foot(s: Sheet, x0: int, x1: int, look: Look) -> int:
     """The imprint at the bottom, with what is missing above it. Where the room above it ends."""
     base = s.h - s.u(14) - round(look.fine * 0.22)
     _imprint(s, x0, x1, base, look)
     y = base - s.u(20)
     s.rule(x0, y, x1, look.thin)
-    if trouble := _trouble(s, x1 - x0, look.small, budget):
-        y -= trouble.height + s.u(4)
+    if trouble := _trouble(s, x1 - x0, look):
+        y -= trouble.height + s.u(3)
         trouble.draw(x0, y)
     return y - s.u(6)
 
@@ -1579,7 +1921,8 @@ def _notes(s: Sheet, width: int, look: Look, tomorrow: bool = True, rows: int = 
         p = s.e.tomorrow[0]
         start, _ = words.when(p, s.e.day.fromordinal(s.e.day.toordinal() + 1), s.e.made, s.lang)
         title = _clean(p.title, SANS)[0] or s.say("untitled")
-        more = Line(s.say("more", n=n), STRONG, px) if (n := len(s.e.tomorrow) - 1) else None
+        n = sum(s.stands_next.get(p, 1) for p in s.e.tomorrow[1:])
+        more = Line(s.say("more", n=n), STRONG, px) if n else None
         room = width - column - (more.width + px // 2 if more else 0)
         told.append((s.say("tomorrow"), _wrap(f"{start} {title}".strip(), SANS, px, room, 1)[0], more))
     indent = column if width >= s.u(320) else 0  # "Emma fyller 8 år" says what it is
@@ -1616,14 +1959,21 @@ class Body:
 
 
 def _compose(s: Sheet, width: int, room: int, look: Look, hours: Block | None, pictures: bool = True,
-             under: int = 0, columns: int = 1) -> Body:  # fmt: skip
-    """The most that fits. The hours go first, then the picture, then tomorrow; the plans go last."""
+             under: int = 0, columns: int = 1, floor: int = 0) -> Body:  # fmt: skip
+    """The most that fits. The hours go first, then the picture, then tomorrow; the plans go last. The picture is not
+    lower than the floor. Without one, what is left at the end is for the next days."""
     gap = look.gap
     settings = _FEW if len(s.e.plans) <= FEW else _MANY
     everything, born, least = (_notes(s, width, look, *a) for a in ((True, 2), (False, 2), (False, 1)))
     if not s.e.plans:
         nothing = _plans(s, width, room, look, settings)
         moon = _moon(s, width, look)
+        if not pictures:
+            for n in (5, 4, 3, 2):
+                days = _day_rows(s, width, look, n)
+                for some in ([nothing, days, moon, hours], [nothing, days, hours], [nothing, days]):
+                    if days and _tall([*some, everything], gap) <= room:
+                        return Body([b for b in some if b], everything, 0, 0, False)
         tries = [([nothing, moon, hours], everything, 120), ([nothing, hours], everything, 120),
                  ([nothing, moon], everything, 100), ([nothing], everything, 90), ([nothing], everything, 0),
                  ([nothing], born, 0), ([nothing], least, 0)]  # fmt: skip
@@ -1635,7 +1985,7 @@ def _compose(s: Sheet, width: int, room: int, look: Look, hours: Block | None, p
             if not picture or not pictures:
                 if left >= 0:
                     return Body(blocks, notes, 0, rank, False)
-            elif left - gap - under >= s.u(picture):
+            elif left - gap - under >= max(floor, s.u(picture)):
                 return Body(blocks, notes, left - gap - under, rank, False)
         return Body([plain] if plain.height <= room else [], None, 0, 9, True)
 
@@ -1645,17 +1995,21 @@ def _compose(s: Sheet, width: int, room: int, look: Look, hours: Block | None, p
 
     best = fits(None, least, 0, settings)
     pics = (190, 130, 95) if pictures else (0,)
-    tries = [(hours, everything, pics[0], settings[:2]), (hours, everything, pics[min(1, len(pics) - 1)], settings[:3]),
-             *([(None, everything, 190, settings[:2]), (None, everything, 130, settings[:4])] if pictures else []),
-             (None, everything, pics[-1], settings[:4]), (None, everything, 0, settings),
+    tries = [(hours, everything, pics[0], settings[:3]), (hours, everything, pics[min(1, len(pics) - 1)], settings[:4]),
+             *([(None, everything, 190, settings[:3]), (None, everything, 130, settings[:5])] if pictures else []),
+             (None, everything, pics[-1], settings[:5]), (None, everything, 0, settings),
              (None, born, 0, settings)]  # fmt: skip
     for rank, (strip, notes, picture, some) in enumerate(tries):
-        plans = fits(strip, notes, s.u(picture) if picture else 0, some)
+        low = max(floor, s.u(picture)) if picture else 0
+        plans = fits(strip, notes, low, some)
         if not plans.left_out and plans.flaws <= best.flaws:
             blocks = [b for b in (strip, plans) if b]
             free = room - _tall([*blocks, notes], gap) - (gap + under if picture else 0)
-            if free < s.u(picture):
+            if free < low:
                 continue
+            if not pictures and columns == 1:
+                days = (_day_rows(s, width, look, n) for n in (4, 3, 2))
+                blocks += [d for d in days if d and d.height + gap <= free][:1]
             return Body(blocks, notes, free if picture else 0, rank, notes is not everything)
     return Body([best], least, 0, 9, bool(best.left_out) or least is not everything)
 
@@ -1663,9 +2017,7 @@ def _compose(s: Sheet, width: int, room: int, look: Look, hours: Block | None, p
 def _lay(s: Sheet, body: Body, x: int, y: int, bottom: int, width: int, look: Look) -> None:
     """The body between these two heights; notes stand at the foot of it."""
     blocks = [*body.blocks, *([body.notes] if body.notes else [])]
-    pinned = 1 if body.notes and not body.picture else 0
-    if not s.e.plans and not body.picture:
-        pinned = len(blocks) - 1
+    pinned = 1 if len(blocks) > 1 and not body.picture else 0
     _stack(s, blocks, x, y, bottom, width, look, 1.7, pinned=pinned)
 
 
@@ -1680,13 +2032,16 @@ def _poster_wide(s: Sheet) -> None:
     the plans have the whole page, in two columns."""
     look = _small_look(s)
     n, u = len(s.e.plans), s.u
-    for pw in (310 if n <= 3 else 290, 262) if n <= FEW else (262,):
-        pw = min(u(pw), round(s.w * 0.4))
+    need = _wide_enough(s, s.h)  # a photo that lies takes a wider place
+    if n <= FEW and need > s.w * (0.5 if n <= 3 else 0.45):
+        raise _WrongShape
+    for pw in (340,) if not n else (310 if n <= 3 else 290, 262) if n <= FEW else (262,):
+        pw = max(need, min(u(pw), round(s.w * (0.4 if n else 0.44))))
         x0, x1 = pw + u(24), s.w - u(20)
         width = x1 - x0
         trial = Sheet(s.e, s.panel)
         y = _masthead(trial, x0, x1, u(14), look) + look.thick + u(9)
-        bottom = _foot(trial, x0, x1, look, 2)
+        bottom = _foot(trial, x0, x1, look)
         banner, caption = _small_banner(s, width, look, u(30)), _caption(s, width, look.small, look.fine)
         y += banner.height + u(8) if banner else 0
         bottom -= caption.height + u(6) if caption else 0
@@ -1694,6 +2049,8 @@ def _poster_wide(s: Sheet) -> None:
         if not body.lost and not (n > FEW and body.blocks[-1].flaws):
             break
     else:
+        if n <= FEW and need > u(262):  # it takes too much: a drawn picture can be narrower
+            raise _WrongShape
         return _timetable(s, look)
     _draw_picture(s, (0, 0, pw, s.h))
     y = _masthead(s, x0, x1, u(14), look)
@@ -1702,7 +2059,7 @@ def _poster_wide(s: Sheet) -> None:
     if banner:
         banner.draw(x0, y)
         y += banner.height + u(8)
-    _foot(s, x0, x1, look, 2)
+    _foot(s, x0, x1, look)
     if caption:
         caption.draw(x0, bottom + u(4))
     _lay(s, body, x0, y, bottom, width, look)
@@ -1719,7 +2076,7 @@ def _timetable(s: Sheet, look: Look) -> None:
     if banner := _small_banner(s, width, look, u(28)):
         banner.draw(x0, y)
         y += banner.height + u(8)
-    bottom = _foot(s, x0, x1, look, 1)
+    bottom = _foot(s, x0, x1, look)
     body = _compose(s, width, bottom - y, look, None, pictures=False, columns=2 if len(s.e.plans) > FEW else 1)
     _lay(s, body, x0, y, bottom, width, look)
 
@@ -1729,15 +2086,18 @@ def _poster_tall(s: Sheet) -> None:
     look, u = _small_look(s), s.u
     x0, x1 = u(22), s.w - u(22)
     width = x1 - x0
-    bottom = _foot(s, x0, x1, look, 2)
+    bottom = _foot(s, x0, x1, look)
     caption = _caption(s, width, look.small, look.fine)
     under = caption.height + u(6) if caption else 0
     banner = _small_banner(s, width, look, u(32))
     high = _masthead(Sheet(s.e, s.panel), x0, x1, 0, look) + look.thick + u(9) + (banner.height + u(8) if banner else 0)
-    body = _compose(s, width, bottom - high - u(14), look, _hour_strip(s, width, look, 9), under=under)
+    body = _compose(s, width, bottom - high - u(14), look, _hour_strip(s, width, look, 9), under=under,
+                    floor=_tall_enough(s, s.w))  # fmt: skip
+    if caption and not body.picture:
+        raise _WrongShape
     y = 0
     if body.picture:
-        y = min(body.picture + look.gap, round(s.h * 0.56))
+        y = min(body.picture + look.gap, max(round(s.h * 0.6), _tall_enough(s, s.w)), _low_enough(s, s.w))
         _draw_picture(s, (0, 0, s.w, y))
         if caption:
             caption.draw(x0, y + u(4))
@@ -1789,7 +2149,7 @@ def _slab(s: Sheet) -> None:
                 break
         base = y + u(13) + round(temp.px * 0.69)
         if _known(w.condition) and size >= u(40):
-            s.icon(w.condition, sw - pad - size, base - round(temp.px * 0.34) - size // 2, size, w.daytime, True)
+            s.icon(w.condition, sw - pad - size, base - round(temp.px * 0.34) - size // 2, size, True, True)
         _on(s, temp, pad, base, ink_name="white", kind="title")
         y = base + u(14)
         for line in _balance(words.weather_line(w, s.e.day, s.lang), SERIF, max(look.small, u(20)), inner, 2):
@@ -1822,14 +2182,38 @@ def _slab(s: Sheet) -> None:
     x0, x1 = sw + u(22), s.w - u(18)
     width = x1 - x0
     y, bottom = u(14), s.h - u(14)
-    if banner := _small_banner(s, width, look, u(32)):
+    if (_aspect(s) or 9) < 0.95 and len(s.e.plans) <= 3:  # an upright photo stands at the edge, as high as the page
+        for wide in (330, 270, 230) if not s.e.plans else (220,):
+            wide = min(max(u(wide), _wide_enough(s, s.h)), _widest(s, s.h))
+            if _slab_words(s, look, x0, width + u(18) - wide - u(20), y, bottom, True):
+                return _draw_picture(s, (s.w - wide, 0, s.w, s.h))
+    _slab_words(s, look, x0, width, y, bottom, False)
+
+
+def _slab_words(s: Sheet, look: Look, x0: int, width: int, y: int, bottom: int, beside: bool) -> bool:
+    """What stands on the paper: beside an upright photo, when there is room for all of it there, or over a picture."""
+    u = s.u
+    if beside and width < u(230):
+        return False
+    banner, trouble = _small_banner(s, width, look, u(32)), _trouble(s, width, look)
+    top = y + (banner.height + u(10) if banner else 0)
+    low = bottom - (trouble.height + u(8) if trouble else 0)
+    if beside:
+        caption = _caption(s, width, look.small, look.fine)
+        end = low - (caption.height + u(6) if caption else 0)
+        body = _compose(s, width, end - top, look, None, pictures=False)
+        if body.lost or (s.e.plans and body.blocks[0].flaws) or (banner and banner.flaws):
+            return False
+        if caption:
+            caption.draw(x0, end + u(6))
+        _lay(s, body, x0, top, end, width, look)
+    else:
+        _with_engraving(s, x0, top, low, width, look, None)
+    if banner:
         banner.draw(x0, y)
-        y += banner.height + u(10)
-    if trouble := _trouble(s, width, look.small, 3 if s.h > u(400) else 1):
-        bottom -= trouble.height
-        trouble.draw(x0, bottom)
-        bottom -= u(8)
-    _with_engraving(s, x0, y, bottom, width, look, None)
+    if trouble:
+        trouble.draw(x0, bottom - trouble.height)
+    return True
 
 
 def _with_engraving(s: Sheet, x0: int, y: int, bottom: int, width: int, look: Look, hours: Block | None,
@@ -1837,15 +2221,48 @@ def _with_engraving(s: Sheet, x0: int, y: int, bottom: int, width: int, look: Lo
     """The plans and notes, and the picture at the foot when there is room for it."""
     caption = _caption(s, width, look.small, look.fine)
     under = caption.height + s.u(4) if caption else 0
-    body = body or _compose(s, width, bottom - y, look, hours, under=under)
+    body = body or _compose(s, width, bottom - y, look, hours, under=under, floor=_tall_enough(s, width))
+    if _aspect(s) is not None and not body.picture:
+        if len(s.e.plans) <= 3 and _photo_and_hours(s, x0, y, bottom, width, look):
+            return
+        raise _WrongShape
     if body.picture:
-        ph = body.picture if not s.e.plans else min(body.picture, s.u(300))
+        ph = min(body.picture, _low_enough(s, width))
         end = bottom - under
         _draw_picture(s, (x0, end - ph, x0 + width, end))
         if caption:
             caption.draw(x0, end + s.u(4))
         bottom = end - ph - look.gap // 2
     _lay(s, body, x0, y, bottom, width, look)
+
+
+def _photo_and_hours(s: Sheet, x0: int, y: int, bottom: int, width: int, look: Look) -> bool:
+    """An upright photo that would be too high across the page: the day's hours stand beside it, equally high."""
+    aspect, gutter = _aspect(s), s.u(16)
+    if aspect is None or aspect >= 0.95:
+        return False
+    caption = _caption(s, width, look.small, look.fine)
+    low = bottom - (caption.height + s.u(4) if caption else 0)
+    notes = _notes(s, width, look)
+    for setting in _FEW:
+        plans = _plans(s, width, low - y, look, (setting,))
+        top = [b for b in (plans, notes) if b]
+        high = low - y - _tall(top, look.gap) - look.gap
+        pw = min(width - gutter - round(look.small * 10.4), _widest(s, high))
+        if plans.left_out or plans.flaws or pw < _wide_enough(s, high) or pw * high < s.w * s.h * 0.16:
+            continue
+        side = width - pw - gutter
+        table = _hour_rows(s, side, look, high // round(look.small * 1.95), high)
+        if table is None or side > width * 0.45 or not high * 0.8 <= table.height <= high:
+            continue
+        _stack(s, top, x0, y, low - high - look.gap, width, look, 1.7)
+        s.rule(x0, low - high - look.gap // 2, x0 + width, look.thin)
+        _draw_picture(s, (x0, low - high, x0 + pw, low))
+        table.draw(x0 + pw + gutter, low - high)
+        if caption:
+            caption.draw(x0, low + s.u(4))
+        return True
+    return False
 
 
 def _gazette(s: Sheet) -> None:
@@ -1856,7 +2273,7 @@ def _gazette(s: Sheet) -> None:
     width, mid = x1 - x0, s.w // 2
     big = s.caps(CAPS)
     bottom = s.h - u(14)
-    trouble = _trouble(s, width, look.small, 2)
+    trouble = _trouble(s, width, look)
     if trouble:
         bottom -= trouble.height
         trouble.draw(x0, bottom)
@@ -1877,8 +2294,8 @@ def _gazette(s: Sheet) -> None:
     day = Line(words.weekday(s.e.day, s.lang), HEAD, px)
     grand = u(10) + _rise(day) + round(px * 0.2) + u(24) + u(14) + look.thick + look.thin + u(3)
     grand += u(82) if w else u(8)
-    body = _compose(s, width, bottom - y - grand - extra, look, hours, under=under)
-    if (body.picture or not s.e.plans) and px >= big * 0.97:
+    body = _compose(s, width, bottom - y - grand - extra, look, hours, under=under, floor=_tall_enough(s, width))
+    if (body.picture or not (s.e.plans or caption)) and px >= big * 0.97:
         base = y + u(10) + _rise(day)
         _on(s, day, mid, base, anchor="m", kind="title")
         date = Line(f"{words.day_month(s.e.day, s.lang)} {s.e.day.year}", HEAD, u(26))
@@ -1898,7 +2315,7 @@ def _gazette(s: Sheet) -> None:
         y = _masthead(s, x0, x1, y + u(11), look)
         s.rule(x0, y, x1, look.thick)
         y += look.thick + u(8)
-        body = _compose(s, width, bottom - y - extra, look, hours, under=under)
+        body = _compose(s, width, bottom - y - extra, look, hours, under=under, floor=_tall_enough(s, width))
     if banner:
         banner.draw(x0, y)
         y += extra
@@ -1912,7 +2329,7 @@ def _weather_band(s: Sheet, x0: int, x1: int, y: int, height: int, look: Look) -
     temp = Line(words.degrees(high), HEAD, s.caps(CAPS))
     size = u(70) if _known(w.condition) else 0
     if size:
-        s.icon(w.condition, x0, mid - size // 2, size, w.daytime)
+        s.icon(w.condition, x0, mid - size // 2, size)
     _on(s, temp, x0 + (size + u(8) if size else 0), mid + round(temp.px * 0.34), kind="title")
     tx = x0 + size + temp.width + u(24)
     room = x1 - tx
@@ -1925,17 +2342,6 @@ def _weather_band(s: Sheet, x0: int, x1: int, y: int, height: int, look: Look) -
     for line in said + more:
         s.write(line, tx, ty, kind="text")
         ty += _high(line.px)
-
-
-def _upright_photo(s: Sheet) -> bool:
-    p = s.e.photo
-    if p is None or _has_scene(s):
-        return False
-    with Image.open(p.path) as im:
-        w, h = im.size
-        if im.getexif().get(0x0112, 1) >= 5:  # lying in the file, upright when shown
-            w, h = h, w
-    return h > w * 1.1
 
 
 def _inches(panel: Panel) -> float:
@@ -1953,18 +2359,20 @@ def _layout(panel: Panel) -> Callable[[Sheet], None]:
 
 
 def render(edition: Edition, panel: Panel, again: bool = False) -> Page:
-    """The morning page for this panel. When a birthday found no room, the page is made again with it at the foot."""
+    """The morning page for this panel. When a birthday found no room, the page is made again with it at the foot;
+    without the photo when that cannot be read, or cannot fill any place on the page."""
     s = Sheet(edition, panel)
     s.must_tell = again
     try:
         _layout(panel)(s)
+    except _WrongShape:
+        return render(replace(edition, photo=None), panel, again)
     except (OSError, ValueError, SyntaxError):
         if edition.photo is None:
             raise
         log.warning("The photo for the morning page can not be read: %s", edition.photo.path, exc_info=True)
-        s = Sheet(replace(edition, photo=None), panel)
-        s.must_tell = again
-        _layout(panel)(s)
+        return render(replace(edition, photo=None), panel, again)
     if not s.birthdays_told and not again:
-        return render(replace(edition, photo=s.e.photo), panel, again=True)
+        return render(edition, panel, again=True)
+    s.finish()
     return Page(s.im, s.placed, s.picture, s.left_out)

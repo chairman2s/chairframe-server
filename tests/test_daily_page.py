@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta, timezone
 import pytest
 from PIL import Image, ImageDraw
 
-from chairframe.daily import art, ink, page, words
+from chairframe.daily import art, dots, ink, page, words
 from chairframe.daily.met import CREDIT, Forecast
 from chairframe.daily.model import PANELS, Birthday, Edition, Inks, Panel, Photo, Plan, Special
 from chairframe.weathercard import CONDITIONS, Day, Hour, Weather
@@ -144,9 +144,16 @@ def measured(edition: Edition, panel: Panel) -> page.Page:
     if credit := getattr(edition.weather, "credit", ""):
         small_print |= {credit, credit.split(" fra ")[-1].split(" from ")[-1]}
     titles = [page._clean(p.title, page.SERIF)[0] or words.say("untitled", edition.language) for p in edition.plans]
+    warnings = " · ".join(" ".join(x.split()) for x in dict.fromkeys(edition.trouble))
     for line, p in drawn:
-        small = line.text in small_print or (edition.photo and p.text.rstrip("…") in edition.photo.credit)
-        title = p.kind != "small" and any(line.text.rstrip("…-") in t for t in titles) and p.kind != "banner"
+        small = line.text in small_print or p.text.rstrip("…") in warnings
+        small = small or (re.fullmatch(r"(og|and) \d+ (til|more)", p.text) and len(edition.trouble) > 1)
+        small = small or (edition.photo and p.text.rstrip("…") in edition.photo.credit)
+        title = (
+            p.kind != "small"
+            and any(re.sub(r"…?( ×\d+)?$|-$", "", line.text) in t for t in titles)
+            and p.kind != "banner"
+        )
         least = 1.4 if small else 2.1 if title and len(edition.plans) <= 5 else 1.75
         assert height(line.face, line.px, "x") * mm >= least, (least, p)
     nothing_is_missing(made, edition)
@@ -157,7 +164,10 @@ def nothing_is_missing(made: page.Page, edition: Edition) -> None:
     """Every birthday, special day and warning is on the page, or counted in "and 2 more"."""
     lang, texts = edition.language, [p.text for p in made.placed]
     counts, tomorrow = [], False
-    for x in texts:  # the count after tomorrow's plans is theirs
+    for p in made.placed:  # the count after tomorrow's plans is theirs
+        x = p.text
+        if any(x.rstrip("…") in " ".join(w.split()) for w in edition.trouble) or p.kind == "banner":
+            tomorrow = False
         tomorrow = (tomorrow or x == words.say("tomorrow", lang)) and not re.search("fyller|ursdag|turns|irthday", x)
         for n in re.findall(r"(?:og|and) (\d+) (?:til|more)", x) if not x.startswith("…") else ():
             if tomorrow:
@@ -193,19 +203,10 @@ def quick_pictures(monkeypatch):
 
 
 def paper(edition: Edition, panel: Panel, monkeypatch) -> tuple[page.Page, Image.Image]:
-    """The page, and the same page before anything is written on it: pictures, rules, icons and boxes alone."""
+    """The page, and the same page before the type goes on: pictures, rules, icons and boxes alone."""
     made = page.render(edition, panel)
-    write = page.Sheet.write
-
-    def unwritten(self, *args, **kwargs):
-        before = self.im.copy()
-        try:
-            return write(self, *args, **kwargs)
-        finally:
-            self.im.paste(before)
-
     with monkeypatch.context() as m:
-        m.setattr(page.Sheet, "write", unwritten)
+        m.setattr(page.Sheet, "finish", lambda self: None)
         return made, page.render(edition, panel).image
 
 
@@ -267,7 +268,7 @@ def test_a_broken_photo_gives_a_landscape(tmp_path, quick_pictures):
 def test_the_picture_and_its_words(tmp_path, quick_pictures, monkeypatch):
     monkeypatch.setattr(art, "photo", lambda path, size, inks, ppi: Image.new("RGB", size, ink.BLACK))
     good = tmp_path / "x.png"
-    Image.new("RGB", (300, 500)).save(good)
+    Image.effect_noise((300, 420), 60).convert("RGB").save(good)
     for panel in PANELS.values():
         edition = Edition(DAY, at(DAY, 5.5), photo=Photo(good, "Hytta", "Emma"))
         made = page.render(edition, panel)
@@ -277,7 +278,7 @@ def test_the_picture_and_its_words(tmp_path, quick_pictures, monkeypatch):
 
 def test_every_letter_drawn_is_in_the_typeface():
     for face in (page.HEAD, page.SERIF, page.SANS, page.STRONG):
-        for c in "abcæøåABCÆØÅäöüéđšž0123456789−–°…«».,:":
+        for c in "abcæøåABCÆØÅäöüéđšž×0123456789−–°…«».,:":
             assert page._has(face, c), (face, c)
         assert not page._has(face, "会")
         assert not page._has(face, "🎂")
@@ -306,6 +307,7 @@ def test_shortening_keeps_whole_words_and_long_words_are_divided_well():
 def test_type_on_two_inks_has_no_grey_edges_and_true_boxes():
     s = page.Sheet(Edition(DAY, at(DAY, 5.5)), PANELS["trmnl"])
     s.write(page.Line("Ågot går", page.SANS, 17), 40, 40)
+    s.finish()
     seen = Image.eval(s.im.convert("L"), lambda v: 255 - v).getbbox()
     assert s.placed[0].box == seen
     assert ink.only_inks(s.im, Inks.BW)
@@ -378,6 +380,162 @@ def test_type_is_large_enough_and_nothing_is_missing(name, lang, quick_pictures)
                               ["Skolens kalender svarte ikke."] if i % 2 else [])  # fmt: skip
             made = measured(edition, PANELS[name])
             assert many <= 8 or made.left_out < many - 6
+
+
+MM = 25.4
+# the largest empty rectangle on a quiet or ordinary day, as a part of the page: a little over what was measured
+HOLES = {"bloomin8-13": 0.10, "bloomin8-13-wide": 0.10, "colour-7": 0.15, "colour-7-tall": 0.10, "trmnl": 0.13,
+         "trmnl-tall": 0.10, "kindle": 0.12}  # fmt: skip
+
+
+def quiet(n: int, **more) -> Edition:
+    """A day with this many plans, and all the rest of an ordinary day."""
+    plans = [Plan(t, at(DAY, 7 + i), at(DAY, 7.5 + i), "Skolen", "Emma", "red") for i, t in enumerate(BUSY[1 : n + 1])]
+    hours = [Hour(at(DAY, h), "rainy", 4, 0.4 if h > 11 else 0) for h in range(5, 24)]
+    days = [Day(at(DAY, 12 + 24 * i), "cloudy", 5, 1) for i in range(5)]
+    weather = Forecast("rainy", 4, at(DAY, 5.5), high=5, low=1, hours=hours, days=days, credit=CREDIT["nb"])
+    tomorrow = [Plan("Svømming", at(DAY, 41), None, "", "Jonas", "blue")] if n else []
+    return replace(Edition(DAY, at(DAY, 5.5), "nb", "Oslo", plans, tomorrow, weather), **more)
+
+
+def hole(im: Image.Image) -> float:
+    """The largest empty rectangle inside the margins, as a part of the page."""
+    step = max(4, min(im.size) // 100)
+    dark = im.convert("L").point(lambda v: 255 if v < 250 else 0)
+    m = min(im.size) // 24
+    grid = dark.crop((m, m, im.width - m, im.height - m)).reduce(step)
+    w, h, px = grid.width, grid.height, grid.load()
+    best, up = 0, [0] * w
+    for y in range(h):
+        up = [up[x] + 1 if px[x, y] == 0 else 0 for x in range(w)]
+        stack: list[tuple[int, int]] = []
+        for x in range(w + 1):
+            high, start = up[x] if x < w else 0, x
+            while stack and stack[-1][1] >= high:
+                start, tall = stack.pop()
+                best = max(best, tall * (x - start))
+            stack.append((start, high))
+    return best * step * step / (im.width * im.height)
+
+
+def photos(tmp_path) -> list[Photo | None]:
+    out: list[Photo | None] = [None]
+    for w, h in ((300, 450), (300, 400), (400, 400), (420, 300), (640, 360), (900, 300)):
+        im = Image.effect_noise((w, h), 60).convert("RGB")
+        im.save(tmp_path / f"{w}x{h}.png")
+        out.append(Photo(tmp_path / f"{w}x{h}.png", "Hytta", "Emma"))
+    return out
+
+
+@pytest.mark.parametrize("name", PANELS)
+def test_a_picture_fills_its_place_and_there_are_no_holes(name, tmp_path, quick_pictures, monkeypatch):
+    """On quiet and ordinary days. A picture reaches from edge to edge of its column; a photo loses at most about half
+    of itself, and nothing but white paper beside it."""
+    panel = PANELS[name]
+    monkeypatch.setattr(art, "photo", lambda path, size, *_: Image.new("RGB", size, ink.BLACK))
+    for photo in photos(tmp_path):
+        for n in (0, 1, 2, 3, 5):
+            for special in ([], [Special("Farsdag")]):
+                made = page.render(quiet(n, photo=photo, special=special), panel)
+                about = (photo and photo.path.name, n, bool(special))
+                assert hole(made.image) < HOLES[name], (about, hole(made.image))
+                if made.picture is None:
+                    assert n >= 3, about
+                    continue
+                x0, y0, x1, y1 = made.picture
+                rows = made.image.crop((0, y0, panel.width, y1)).convert("L").point(lambda v: 255 if v < 250 else 0)
+                left, right = rows.crop((0, 0, x0, y1 - y0)), rows.crop((x1, 0, panel.width, y1 - y0))
+                for side, used in ((left, x0), (right, panel.width - x1)):
+                    box = side.getbbox() if side.width else None
+                    air = used if box is None else side.width - box[2] if side is left else box[0]
+                    assert air <= panel.width * 0.065, (about, air)
+                if any(p.text == "Hytta" for p in made.placed):
+                    with Image.open(photo.path) as im:
+                        assert dots.cropped(im, (x1 - x0, y1 - y0)).size == (x1 - x0, y1 - y0), about
+
+
+@pytest.mark.parametrize("name", PANELS)
+def test_no_title_is_cut_while_there_are_free_lines(name, quick_pictures):
+    long = ["Generalforsamling i borettslaget med valg av nytt styre", "Budsjettgjennomgang med økonomiavdelingen"]
+    panel = PANELS[name]
+    for n in (1, 2, 4, 7, 9, 12, 16):
+        plans = [Plan(f"{long[i % 2]} {i}" if i % 3 else f"Tannlege {i}", at(DAY, 7 + i), None, "",
+                      ("Emma", "Jonas")[i % 2], ("red", "blue")[i % 2]) for i in range(n)]  # fmt: skip
+        made = page.render(quiet(0, plans=plans), panel)
+        check(made, replace(quiet(0), plans=plans), panel)
+        cut = [p for p in made.placed if p.whole and p.whole.startswith(("General", "Budsjett"))]
+        for p in cut:  # everything under it in its column stands close together
+            x0, y0, x1, y1 = p.box
+            line = made.image.crop((x0, y0, x0 + (x1 - x0) // 2, panel.height)).convert("L")
+            full = [any(line.getpixel((x, y)) < 200 for x in range(0, line.width, 2)) for y in range(line.height)]
+            gaps = "".join("x" if f else "." for f in full).strip(".").split("x")
+            assert max(map(len, gaps), default=0) < 2.3 * 1.36 * (y1 - y0), (n, p)
+
+
+def test_the_same_plan_is_told_once(quick_pictures):
+    def titles(*plans, panel="bloomin8-13"):
+        made = page.render(Edition(DAY, at(DAY, 5.5), plans=list(plans)), PANELS[panel])
+        assert made.left_out == 0
+        return [p.text for p in made.placed]
+
+    a = Plan("Tannlege", at(DAY, 9), at(DAY, 10), "Oslo", "Emma", "red")
+    for panel in PANELS:
+        assert titles(a, a, a, panel=panel).count("Tannlege") == 1
+        text = titles(a, replace(a, place="Bergen"), panel=panel)
+        assert "Tannlege ×2" in text and "Oslo" not in text  # which one, nobody can say
+        text = titles(replace(a, start=None, end=None), replace(a, start=None, end=None, who="Jonas", ink="blue"),
+                      panel=panel)  # fmt: skip
+        assert text.count("Tannlege") == 1 and "Emma, Jonas" in text
+        assert titles(a, replace(a, start=at(DAY, 12), end=None), panel=panel).count("Tannlege") == 2
+    many = [replace(a, title=f"Avtale {i // 2}", place=str(i), start=at(DAY, 6 + i // 2 / 4)) for i in range(120)]
+    made = page.render(Edition(DAY, at(DAY, 5.5), plans=many), PANELS["kindle"])
+    shown = sum(p.text.startswith("Avtale") for p in made.placed)
+    assert made.left_out == 120 - 2 * shown  # each line stands for two
+
+
+def test_symbol_word_and_amount_agree():
+    def told(kind, t, mm, **more):
+        hours = [Hour(at(DAY, h), kind, t, mm) for h in range(5, 24)]
+        w = words.settled(Weather(more.pop("day", kind), t, DAY_MADE, hours=hours, **more), DAY)
+        assert words.settled(w, DAY) == w
+        return w.condition, words.weather_line(w, DAY, "en"), {h.condition for h in w.hours}
+
+    assert told("hail", 5, 1.0, day="sunny") == ("hail", "Hail all day", {"hail"})
+    assert told("rainy", -5, 1.0) == ("snowy", "Snow all day", {"snowy"})
+    assert told("rainy", -1, 1.0) == ("rainy", "Rain all day", {"rainy"})
+    assert told("rainy", 5, 0.0) == ("cloudy", "Cloudy, but dry", {"cloudy"})
+    assert told("cloudy", 5, 1.0) == ("rainy", "Rain all day", {"rainy"})
+    assert told("clear-night", 5, 0.0)[:2] == ("sunny", "Sunny all day")
+    few = words.settled(Weather("pouring", -8, DAY_MADE, high=-6), DAY)
+    assert (few.condition, words.weather_line(few, DAY, "nb")) == ("snowy", "Snø")
+
+
+def test_warnings_are_one_quiet_line(quick_pictures):
+    some = ["Kalenderen «Emma» svarte ikke. Planene er fra i går.", "Bildene mangler.",
+            "Kalenderen «Jonas» svarte ikke."]  # fmt: skip
+    for panel in PANELS.values():
+        for n in (1, 2, 3):
+            edition = quiet(2, trouble=some[:n] + some[:1])
+            made = measured(edition, panel)
+            lines = [p for p in made.placed if "Kalender" in p.text]
+            assert len(lines) == 1 and lines[0].box[1] > panel.height * 0.8
+            assert (lines[0].box[3] - lines[0].box[1]) * MM / panel.ppi < 4.2
+            if some[n - 1][:12] not in lines[0].text.replace(some[0], "", 1) and n > 1:
+                assert words.say("more", "nb", n=n - 1) in [p.text for p in made.placed]
+
+
+@pytest.mark.parametrize("name", ["trmnl", "kindle", "colour-7"])
+def test_nothing_can_be_inside_type(name):
+    s = page.Sheet(Edition(DAY, DAY_MADE), PANELS[name])
+    s.write(page.Line("Tannlege", page.SERIF, 30), 40, 40)
+    s.write(page.Line("Tannlege", page.SERIF, 30), 40, 140, ink_name="white")
+    s.d.rectangle((0, 120, 400, 200), fill=ink.BLACK)
+    for x in range(0, 400, 3):  # a hatch over and under both of them
+        s.d.line((x, 0, x, 200), fill=ink.BLACK if x % 2 else ink.WHITE)
+    s.finish()
+    for p in s.placed:
+        inks = s.im.crop(p.box).getcolors()
+        assert len(inks) == (4 if name == "kindle" else 2), inks
 
 
 def test_draws_the_moon():

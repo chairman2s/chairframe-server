@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter
+from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
 
 from ..weathercard import CONDITIONS, Hour, Weather
@@ -157,24 +158,47 @@ def _wet(h: Hour) -> bool:
     return h.precipitation >= 0.1 if h.precipitation is not None else h.condition in _FALL
 
 
+def _seen(c: str, t: float | None, mm: float | None) -> str:
+    """The weather as the page shows it, so that words, symbols and amounts agree: no rain without a drop, drops from
+    a cloud are rain or snow, and what falls when it is colder than -2 degrees is snow."""
+    cold = t is not None and math.isfinite(t)
+    if mm is not None and mm < 0.1 and c in _FALL:
+        c = "cloudy"
+    elif mm is not None and mm >= 0.1 and c not in _FALL:
+        c = "lightning-rainy" if c == "lightning" else "snowy" if cold and t < 0.5 else "rainy"
+    return "snowy" if c in ("rainy", "pouring", "snowy-rainy") and cold and t < -2 else c
+
+
+def settled(w: Weather, day: date) -> Weather:
+    """The forecast with one story: its symbol for the day is the one of the sentence."""
+    hours = [replace(h, condition=_seen(h.condition, h.temperature, h.precipitation)) for h in w.hours]
+    days = [replace(d, condition=_seen(d.condition, d.high, None)) for d in w.days]
+    w = replace(w, hours=hours, days=days,
+                condition=_seen(w.condition, w.high if w.high is not None else w.temperature, None))  # fmt: skip
+    return replace(w, condition=_told(w, day, "en")[0])
+
+
 def weather_line(w: Weather, day: date, lang: Language) -> str:
-    """The day's weather as a person would say it: "Snø fram til kl. 14". From the hours when there are enough of
-    them, otherwise the condition alone."""
-    plain = condition(w.condition, lang)
+    """The day's weather as a person would say it: "Snø fram til kl. 14"."""
+    return _told(w, day, lang)[1]
+
+
+def _told(w: Weather, day: date, lang: Language) -> tuple[str, str]:
+    """The day's weather as a symbol and as a sentence. From the hours when there are enough of them, otherwise the
+    condition alone."""
     hours = todays_hours(w, day)
     if len(hours) < 5 or (hours[-1].time - hours[0].time) < timedelta(hours=8):
-        return plain
+        return w.condition, condition(w.condition, lang)
     wet = [_wet(h) for h in hours]
     nb = lang == "nb"
     if not any(wet):
         most = Counter(h.condition for h in hours).most_common(1)[0][0]
+        most = "sunny" if most == "clear-night" else most
         sky = condition(most, lang) if most not in _FALL else ""
         if not sky:
-            return "Tørt hele dagen" if nb else "Dry all day"
-        if most == "clear-night":
-            sky = condition("sunny", lang)
+            return "partlycloudy", "Tørt hele dagen" if nb else "Dry all day"
         dry = most in ("cloudy", "partlycloudy", "windy", "windy-variant")
-        return sky + ((", men tørt" if nb else ", but dry") if dry else (" hele dagen" if nb else " all day"))
+        return most, sky + ((", men tørt" if nb else ", but dry") if dry else (" hele dagen" if nb else " all day"))
     falls = Counter(h.condition for h, x in zip(hours, wet, strict=True) if x and h.condition in _FALL)
     kind = falls.most_common(1)[0][0] if falls else "rainy"
     what = _FALL[kind][0 if nb else 1].capitalize()
@@ -183,14 +207,14 @@ def weather_line(w: Weather, day: date, lang: Language) -> str:
     step = hours[1].time - hours[0].time
     a, b = f"{hours[first].time.hour:02d}", f"{(hours[last].time + step).hour:02d}"
     if not all(wet[first : last + 1]):
-        return f"{what} av og til" if nb else f"{what} now and then"
+        return kind, f"{what} av og til" if nb else f"{what} now and then"
     if first == 0 and last == len(wet) - 1:
-        return f"{what} hele dagen" if nb else f"{what} all day"
+        return kind, f"{what} hele dagen" if nb else f"{what} all day"
     if first == 0:
-        return f"{what} fram til kl. {b}" if nb else f"{what} until {b}:00"
+        return kind, f"{what} fram til kl. {b}" if nb else f"{what} until {b}:00"
     if last == len(wet) - 1:
-        return f"{what} fra kl. {a}" if nb else f"{what} from {a}:00"
-    return f"{what} mellom kl. {a} og {b}" if nb else f"{what} between {a}:00 and {b}:00"
+        return kind, f"{what} fra kl. {a}" if nb else f"{what} from {a}:00"
+    return kind, f"{what} mellom kl. {a} og {b}" if nb else f"{what} between {a}:00 and {b}:00"
 
 
 def amount(mm: float | None, lang: Language) -> str:
