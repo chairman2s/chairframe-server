@@ -46,7 +46,8 @@ printed once.
 | Bloomin8 | [Connect it](bloomin8.md) first |
 | Screens with TRMNL's firmware | In the screen's own Wi-Fi setup, choose a custom server and type this one's address, like `http://192.168.1.13:8090`. The screen then appears under **Devices** by itself |
 | A Kindle or an e-reader with a TRMNL program | The same address, in the program's settings |
-| A board you build yourself | [`boards-protocol.md`](boards-protocol.md) |
+| Open colour boards from Seeed, Waveshare and Inkplate | [`boards.md`](boards.md): ready programs, not yet tried on real boards |
+| A board you program yourself | [`boards-protocol.md`](boards-protocol.md) |
 
 The page is drawn for the panel: six colours, black and white, or four greys, lying or upright. Only the Bloomin8 has been
 tried with photos on a real frame. The morning page, the TRMNL protocol and the boards' one are tested with programs that act

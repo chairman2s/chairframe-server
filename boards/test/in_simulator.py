@@ -8,7 +8,8 @@ It covers the Seeed boards, which are the ones the simulator knows. First build 
     uv run boards/test/in_simulator.py --sim .../trmnl-sim --rom .../esp32s3_rev0_rom.elf --build <build folder>
 
 The patch lets the simulator run ESPHome's firmware: transfers to the panel by DMA, and the firmware's own functions
-before those in the chip. The ROM file comes with ESPHome's ESP-IDF, under tools/esp-rom-elfs.
+before those in the chip. It also moves the E1004's button to Refresh; TRMNL's firmware uses the one beside it.
+The ROM file comes with ESPHome's ESP-IDF, under tools/esp-rom-elfs.
 """
 
 from __future__ import annotations
@@ -30,10 +31,10 @@ import numpy as np
 import stand_in_server as stand
 from PIL import Image
 
-# The simulator's name for the board, its panel, and whether the simulator has the button on the same pin
+# The simulator's name for the board, and its panel
 BOARDS = {
-    "reterminal-e1002": ("seeed_reTerminal_E1002", (800, 480), True),
-    "reterminal-e1004": ("seeed_reTerminal_E1004", (1200, 1600), False),
+    "reterminal-e1002": ("seeed_reTerminal_E1002", (800, 480)),
+    "reterminal-e1004": ("seeed_reTerminal_E1004", (1200, 1600)),
 }
 CONTROL, SERVER, PORTAL = 17878, 18090, 18080
 TOLD = 86123
@@ -49,8 +50,8 @@ def fetch(port: int, path: str, body: dict | None = None, post: bool = False) ->
 
 
 class Run:
-    def __init__(self, size: tuple[int, int], button: bool, asked: Path) -> None:
-        self.size, self.has_button, self.asked = size, button, asked
+    def __init__(self, size: tuple[int, int], asked: Path) -> None:
+        self.size, self.asked = size, asked
         self.wrong = 0
 
     def check(self, what: str, ok: object, seen: object = "") -> None:
@@ -107,19 +108,17 @@ class Run:
         self.check(
             "it says what it slept, and what it shows", ask["ask"].get("slept") == str(TOLD) and ask["etag"], ask
         )
-        self.check("304: nothing drawn, sleeps on", ask["answer"] == "304" and TOLD - 60 < left <= TOLD, left)
-        if self.has_button:
-            left, asks = self.wake(button=True)
-            self.check("button: asks at once", [a["ask"]["why"] for a in asks] == ["button"], asks)
+        self.check("304: nothing drawn, sleeps on", ask["answer"] == "304" and TOLD - 60 < left < TOLD + 1, left)
+        left, asks = self.wake(button=True)
+        self.check("button: asks at once", [a["ask"]["why"] for a in asks] == ["button"], asks)
 
         self.act(page=2)
         self.sim("/turbo", {"on": False})  # or hours of sleep pass between two lines here
         _, asks = self.wake()
         self.check("page 2 with one question", len(asks) == 1 and self.shows(2), asks)
         self.act(page=3)
-        if self.has_button:  # the simulator's wake by the clock is always a day later
-            left, _ = self.wake(button=True)
-            self.check("page 3 is put off while the panel rests", self.shows(2) and 0 < left < 180, left)
+        left, _ = self.wake(button=True)
+        self.check("page 3 is put off while the panel rests", self.shows(2) and 0 < left < 180, left)
         self.sim("/turbo", {"on": True})
         self.wake()
         self.check("then it is drawn", self.shows(3))
@@ -127,21 +126,21 @@ class Run:
         for answer in ("503", "409"):
             self.act(answer=answer, sleep=7200)
             left, _ = self.wake()
-            self.check(f"{answer}: the page stays, sleeps as told", self.shows(3) and 7140 < left <= 7200, left)
+            self.check(f"{answer}: the page stays, sleeps as told", self.shows(3) and 7140 < left < 7201, left)
         for answer, pause in (("nosleep", 600), ("cut", 1800), ("silent", 3600)):
             self.act(answer=answer, page=4)
             left, _ = self.wake()
-            self.check(f"{answer}: the page stays, {pause} s", self.shows(3) and pause - 60 < left <= pause, left)
+            self.check(f"{answer}: the page stays, {pause} s", self.shows(3) and pause - 60 < left < pause + 1, left)
         self.act(answer="page")
         self.sim("/wifi", {"available": False})
         left, asks = self.wake()
-        self.check("no Wi-Fi: the page stays, 3600 s", not asks and self.shows(3) and 3540 < left <= 3600, left)
+        self.check("no Wi-Fi: the page stays, 3600 s", not asks and self.shows(3) and 3540 < left < 3601, left)
         self.sim("/wifi", {"available": True})
         left, asks = self.wake()
         self.check("Wi-Fi is back: page 4", len(asks) == 1 and self.shows(4), asks)
         self.act(answer="nosleep")
         left, _ = self.wake()
-        self.check("the pauses begin again", 540 < left <= 600, left)
+        self.check("the pauses begin again", 540 < left < 601, left)
 
 
 def main() -> int:
@@ -150,7 +149,7 @@ def main() -> int:
     for name in ("sim", "rom", "build"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     options = parser.parse_args()
-    env, size, button = BOARDS[options.board]
+    env, size = BOARDS[options.board]
     with tempfile.TemporaryDirectory() as folder:
         asked, said = Path(folder, "asked"), Path(folder, "said")
         server = subprocess.Popen(
@@ -166,7 +165,7 @@ def main() -> int:
             stdout=said.open("w"),
             stderr=subprocess.STDOUT,
         )
-        run = Run(size, button, asked)
+        run = Run(size, asked)
         try:
             for _ in range(60):
                 with contextlib.suppress(urllib.error.URLError):

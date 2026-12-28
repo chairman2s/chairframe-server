@@ -86,8 +86,9 @@ away for days, they do not get it. Before you put a panel away for long, make it
   `g++ -std=c++17 boards/test/logic_test.cpp -o /tmp/logic && /tmp/logic`.
 - **The finished programs for E1002 and E1004** were run in [TRMNL's simulator](https://github.com/usetrmnl/trmnl-sim) 0.9.1 with
   [`in_simulator.py`](../boards/test/in_simulator.py): set-up from the hotspot, a wake by the clock, new pages, broken answers and
-  lost Wi-Fi. Every pixel was the right ink. The simulator needed [two changes](../boards/test/trmnl-sim-0.9.1.patch) for ESPHome's
-  programs. It does not have the E1004's Refresh button, and it cannot tell how a real panel, battery or radio behaves.
+  lost Wi-Fi. Every pixel was the right ink. For this the simulator needed
+  [three small changes](../boards/test/trmnl-sim-0.9.1.patch). It cannot tell how a real panel, battery or radio behaves.
+- **The same two programs with ChairFrame itself** as the server showed a photo from an album, also pixel for pixel.
 
 [`stand_in_server.py`](../boards/test/stand_in_server.py) acts as the server, for anyone who wants to try a board without one.
 It follows [the boards' protocol](boards-protocol.md).

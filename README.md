@@ -96,6 +96,7 @@ weather and pages for the others. See
 | `bloomin8.py` | Bloomin8 e-ink frames: when they wake, connecting one, and pictures for their panel |
 | `trmnl.py` | E-ink screens that fetch their pictures: TRMNL's protocol, and files in a panel's own inks ([`boards-protocol.md`](docs/boards-protocol.md)) |
 | `daily/` | [The morning page](docs/morning-page.md): `editions.py` when it is made and which one a frame gets, `sources.py` what is on it, `page.py` and `art.py` how it looks, `sheet.py` the test sheet |
+| `boards/` | Programs (ESPHome) for open colour e-ink boards ([`boards.md`](docs/boards.md)) |
 | `overlay.py` | The weather for the player page's corner, beside its clock |
 | `player.py` | Album switches, settings, and the JSON for the frame and the web UI |
 | `app.py` | The HTTP endpoints ([`frame-contract.md`](docs/frame-contract.md), [`web-api.md`](docs/web-api.md)) |
