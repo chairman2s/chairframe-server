@@ -123,3 +123,17 @@ def test_an_invitation_in_two_calendars_split_on_the_wall(house: stress.House) -
     house.settle()
     copies = [x for x in stress.read_google(house.google).values() if x.mark == "#1"]
     assert (len(copies), list(house.store.all("events"))) == (1, ["wall.2"])
+
+
+def test_a_second_time_is_written_without_its_mark() -> None:
+    """In UTC no time comes twice, and what the pretend phone writes has to be a calendar file."""
+    e = stress.Ev("1", "#1", "", "", "2027-10-31T00:30", "2027-10-31T01:30*", "UTC")
+    assert "DTEND:20271031T013000Z" in stress.write_ics(e, "1", 0.0)
+    assert stress.convert("2027-10-31T02:30*", "Europe/Oslo", "Europe/Oslo") == "2027-10-31T02:30*"
+
+
+def test_a_skipped_start_is_read_as_each_side_shows_it() -> None:
+    """docs/family.md: here the end moves with it, in a service's app it does not."""
+    e = stress.Ev("1", "#1", "", "", "2027-03-28T02:15", "2027-03-28T04:15", "Europe/Oslo", "FREQ=WEEKLY;COUNT=2")
+    assert [b - a for a, b, *_ in e.occurrences()] == [120, 120]
+    assert [b - a for a, b, *_ in e.occurrences(shown=True)] == [60, 120]

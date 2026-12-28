@@ -36,6 +36,7 @@ from datetime import UTC, date, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -103,7 +104,7 @@ def in_zone(at: datetime, tz: str) -> str:
 
 
 def convert(local: str, a: str, b: str) -> str:
-    if len(local) == 10 or a == b:
+    if len(local) == 10 or (a == b and "*" not in local):
         return local
     return in_zone(datetime.fromtimestamp(absolute(local, a) * 60, UTC), b)
 
@@ -145,7 +146,7 @@ def pattern(rule: str, start: str, tz: str, first_counts: bool = True) -> tuple[
     parts = dict(p.split("=", 1) for p in rule.upper().removeprefix("RRULE:").split(";") if p)
     until, count = parts.pop("UNTIL", None), int(parts.pop("COUNT", 0))
     begin = datetime.fromisoformat(clean(start))
-    stop = datetime.combine(LAST, datetime.min.time())
+    stop = datetime.combine(LAST, datetime.max.time())  # all of the last day: strays are counted that far too
     if until:
         end = datetime.strptime(until[:8], "%Y%m%d")
         if "T" in until:
@@ -174,11 +175,15 @@ def on_date(start: str, end: str, day: str) -> tuple[str, str]:
 
 
 @lru_cache(20_000)
-def spans(rule: str, start: str, end: str, tz: str, first_counts: bool) -> dict[str, tuple[Any, Any]]:
-    """Each date of the pattern, and when it begins and ends in absolute time."""
+def spans(
+    rule: str, start: str, end: str, tz: str, first_counts: bool, shown: bool = False
+) -> dict[str, tuple[Any, Any]]:
+    """Each date of the pattern, and when it begins and ends in absolute time. `shown`: as the app of a calendar
+    service has it, which moves a start that is skipped without its end."""
     out = {}
     for d in pattern(rule, start, tz, first_counts):
-        out[d] = span(*on_date(start, end, d), tz)
+        a, b = on_date(start, end, d)
+        out[d] = span(settled(a, tz), settled(b, tz), tz) if shown else span(a, b, tz)
     return out
 
 
@@ -253,13 +258,13 @@ class Ev:
         m = re.match(r"#\d+", self.title)
         return m[0] if m else f"?{self.title[:20]}"
 
-    def spans(self) -> dict[str, tuple[Any, Any]]:
-        return spans(self.rule, self.start, self.end, self.tz, self.first_counts)
+    def spans(self, shown: bool = False) -> dict[str, tuple[Any, Any]]:
+        return spans(self.rule, self.start, self.end, self.tz, self.first_counts, shown)
 
-    def occurrences(self) -> list[tuple[Any, ...]]:
+    def occurrences(self, shown: bool = False) -> list[tuple[Any, ...]]:
         """(start, end, title, place, notes) of everything a person sees."""
         out = []
-        for d, (a, b) in self.spans().items():
+        for d, (a, b) in self.spans(shown).items():
             if d not in self.dates:
                 out.append((a, b, self.title, self.location, self.notes))
             elif (x := self.dates[d]) is not None:
@@ -1280,6 +1285,7 @@ class Said:
     part: str
     before: Any
     after: Any
+    shown: Any = None  # of `time`: `after` as the service's own app shows it
 
 
 class Oracle:
@@ -1290,10 +1296,12 @@ class Oracle:
         self.edits: Counter[str] = Counter()  # that took effect
         self.kinds: Counter[str] = Counter()
         self.ever: set[str] = set()
+        self.dropped: set[str] = set()  # somebody deleted it, in any round
         self.exists: set[str] = set()  # when all were last the same
         self.renamed: set[str] = set()  # one event's number on another
         self.shared: set[str] = set()  # not judged: invitations in two services, and what got another's number
         self.fields = self.contested = 0
+        self.limits: Counter[str] = Counter()  # differences that are known, and are not the program's to avoid
         self.new_round()
 
     def new_round(self) -> None:
@@ -1301,8 +1309,10 @@ class Oracle:
         self.deleted: dict[str, list[tuple[int, str, dict[str, Any]]]] = {}
         self.born: dict[str, list[tuple[int, str]]] = {}
         self.loose: set[tuple[str, str]] = set()
+        self.echoes: set[tuple[str, str]] = set()  # a date that shows what it did, the series being changed
         self.touched: set[str] = set()  # saved without a change, which a service takes for one
         self.moved: dict[str, str] = {}  # what came out of a split -> what was split
+        self.unguarded: dict[str, int] = {}  # deleted by us, and If-Match not looked at -> what we knew
 
     def note(self, side: str, before: dict[str, Ev | None], after: dict[str, Ev | None], who: str = "") -> None:
         self.n += 1
@@ -1313,14 +1323,17 @@ class Oracle:
                     print(f"{self.n:4} {who or side} EDIT {i[:12]} {brief(a)}\n{'':>18}-> {brief(b)}")
         did = False
         new = [b.mark for i, b in after.items() if b and not before.get(i)]
-        old = [a.mark for i, a in before.items() if a and (b := after.get(i)) != a]
+        was = [i for i, a in before.items() if a and after.get(i) != a]
+        old = [before[i].mark for i in was]  # type: ignore[union-attr]
         if new and old:  # what others say of the old one from here on may be said of the new
             self.moved[new[0]] = old[0]
-            if any(before.values()) and not any(after.get(i) for i, a in before.items() if a):
+            if not after.get(was[0]):
                 self.shared |= {
                     new[0],
                     old[0],
                 }  # all of it: the new one gets every later edit of the old, title and all
+        elif len(new) > 1:  # split when it had been deleted: that brought it back, with what it had here
+            self.moved[new[1]] = new[0]
         for i in {**before, **after}:
             a, b = before.get(i), after.get(i)
             if a is None and b is None:
@@ -1340,6 +1353,7 @@ class Oracle:
             mark = (a or b).mark  # type: ignore[union-attr]
             if b is None:
                 self.deleted.setdefault(mark, []).append((self.n, side, x))
+                self.dropped.add(mark)
                 self.kinds["delete"] += 1
                 continue
             if a is None:
@@ -1352,8 +1366,14 @@ class Oracle:
                 if x.get(part) != y.get(part):
                     if side != "hub" and " " in part and x.get("time") != y.get("time"):
                         self.loose.add((mark, part))  # the series was moved: what its dates lose is the service's doing
+                    name = part.rpartition(" ")[2]
+                    same = a and name in ("title", "location", "notes") and x.get(part, x[name]) == y.get(part, y[name])
+                    (self.echoes.add if same and name != part else self.echoes.discard)((mark, part))
+                    shown = None
+                    if part == "time" and side != "hub":
+                        shown = (next(iter(b.spans(True).values()), None), *y[part][1:])
                     self.said.setdefault(mark, {}).setdefault(part, []).append(
-                        Said(self.n, side, part, x.get(part), y.get(part))
+                        Said(self.n, side, part, x.get(part), y.get(part), shown)
                     )
         if did:
             self.edits[who or side] += 1
@@ -1387,12 +1407,16 @@ class Oracle:
                 unseen = [
                     s
                     for s in last.values()
-                    if (s.n > n or not knows(knew.get(s.part), s))
+                    if (s.n > n or not knows(knew, s))
                     and s.part not in own  # two had changed it: only one can stay
                     and s.after != first[s.side, s.part]  # changed, and changed back
                 ]
                 after = [s for parts in self.said.get(mark, {}).values() for s in parts if s.n > n]
-                if unseen and not there and any(s.part == "title" or " " not in s.part for s in unseen):
+                known = self.unguarded.get(mark)
+                between = known is not None and all(s.side == "outlook" and s.n > known for s in unseen)
+                if unseen and not there and between:
+                    self.limits["an edit in Outlook between our reading and our delete was lost"] += 1
+                elif unseen and not there and any(s.part == "title" or " " not in s.part for s in unseen):
                     out.append(("edit lost to a delete", mark, f"{side} deleted without knowing of {unseen}"))
                 if there and not others and not after and mark not in self.touched:
                     out.append(("back", mark, f"deleted in {side}, changed by nobody else"))
@@ -1438,6 +1462,8 @@ class Oracle:
             day, _, name = part.rpartition(" ")
             if day:
                 around = {s.side for p, ss in parts.items() if p.startswith(day) for s in ss}
+                if (mark, part) in self.echoes:  # nobody spoke of this date: who changes it with the series may
+                    around |= {s.side for s in parts.get(name, ())}
                 chain = chain and len(around | time_sides) == 1
             if not chain:
                 self.contested += 1
@@ -1460,15 +1486,22 @@ class Oracle:
                     if want is None or got is None:  # as the series has it
                         base = e.spans()[day] if name == "time" else now[name]
                         want, got = want or base, got or base
-            if part == "time" and got != want and self._cut_short(parts, want, got):
+            if part == "time" and got != want and (got == edits[-1].shown or self._cut_short(parts, want, got)):
                 continue
             if got != want:
                 out.append(("edit lost", mark, f"{part} is {got!r}, not {want!r}: {edits}"))
         return out
 
 
-def knows(now: Any, s: Said) -> bool:
-    """Whether a side that has `now` for a part had heard of this edit. Of times and rules changed by two, a part."""
+def knows(knew: dict[str, Any], s: Said) -> bool:
+    """Whether a side that has these parts had heard of this edit. Of times and rules changed by two, a part. In Google
+    a series whose first start is skipped begins one step earlier, on a cancelled date (docs/family-google.md)."""
+    now = knew.get(s.part)
+    if s.part == "time" and now and s.after and now[0] and s.after[0] and s.after[2] and len(now[1]) > 0:
+        early = [d for d in now[2] if d < s.after[2][0]]
+        same = now[1] == s.after[1] and now[0][1] - now[0][0] == s.after[0][1] - s.after[0][0]
+        if early and same and now[2][len(early) :] == s.after[2] and all(f"{d} gone" in knew for d in early):
+            return True
     if s.part != "time" or s.before is None or now is None:
         return now == s.after
     return any(a != b and b == c for a, b, c in zip(s.before, s.after, now, strict=True))
@@ -1500,6 +1533,7 @@ class Trouble(httpx.BaseTransport):
         self.h, self.name, self.inner = house, name, inner
         self.late: list[tuple[int, httpx.Request]] = []
         self.n = 0
+        self.read: dict[str, int] = {}  # each event of Outlook: how many edits there had been when it was last read
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         h, r = self.h, self.h.r
@@ -1561,7 +1595,18 @@ class Trouble(httpx.BaseTransport):
             self.h.google.lists_lag = int(lag)
             self.h.counts["Google's search lagged"] += lag
         q = httpx.Request(request.method, request.url, headers=request.headers, content=request.content)
-        return self.inner.handle_request(q)
+        if self.name != "outlook":
+            return self.inner.handle_request(q)
+        i, o, oracle = unquote(request.url.path.rpartition("/")[2]), self.h.outlook, self.h.oracle
+        old = o.events.get(i)
+        passed = request.headers.get("If-Match") if request.method == "DELETE" and old and not o.if_match else None
+        passed = old and passed and old.calendar == "cal-main" and passed != o._etag(old) and read_outlook(o, i)[i].mark
+        answer = self.inner.handle_request(q)
+        if request.method == "GET" and answer.status_code == 200 and old:
+            self.read[i] = oracle.n
+        if passed and answer.status_code == 204:
+            oracle.unguarded[passed] = self.read.get(i, oracle.n)
+        return answer
 
 
 class Graph(OutlookFake):
@@ -1589,6 +1634,7 @@ class House:
         self.faults: Counter[str] = Counter()
         self.counts: Counter[str] = Counter()
         self.unfit: Counter[str] = Counter()
+        self.differ: Counter[str] = Counter()  # not the same everywhere, for a known reason
         self.skew = {"apple": r.choice((0.0, 0.0, -40.0, 90.0))}
         self.setting = {"rewrites": r.choice(("reported", "reported", "kept", "moved"))}
         self.google = FakeGoogle(
@@ -1961,8 +2007,17 @@ class House:
             rows = db.execute(
                 "SELECT key, why, remote_id FROM sync_links WHERE account=? AND why!=''", (account["key"],)
             ).fetchall()
+            linked = db.execute("SELECT remote_id, key FROM sync_links WHERE account=?", (account["key"],)).fetchall()
         missing = {k for k, *_ in rows}
         ids = {i for *_, i in rows}
+        alive = {e.id for e in hub}
+        held = {i for i, k in linked if k in alive}
+        if service == "outlook":  # somebody else's meeting: we never delete it there
+            for i, e in list(there.items()):
+                meeting = not self.outlook.events[i].data["isOrganizer"]
+                if meeting and i not in held and e.mark in self.oracle.dropped:
+                    self.oracle.limits["an invitation stays in Outlook after its delete here (event-rounds)"] += 1
+                    del there[i]
         n = re.match(r"(\d+) event", account["problem"])
         if account["state"] != "ok" or (int(n[1]) if n else 0) != len(rows):
             out.append(
@@ -1975,14 +2030,14 @@ class House:
             if k > 1 and mark not in self.oracle.renamed:
                 out.append(("double", mark, f"{k} times in {service}"))
 
-        def seen(events: list[Ev]) -> Counter[tuple[Any, ...]]:
+        def seen(events: list[Ev], shown: bool = False) -> Counter[tuple[Any, ...]]:
             exact = service != "outlook"
 
             def text(x: str, cut: int | None) -> str:
                 return lines(x) if exact else squeeze(x)[:cut].strip()
 
             rows = Counter()
-            for a, b, title, place, notes in (x for e in events for x in e.occurrences()):
+            for a, b, title, place, notes in (x for e in events for x in e.occurrences(shown)):
                 # HTML has no say in how much white space there is
                 note = squeeze(notes) if service != "apple" else lines(notes)
                 rows[a, b, text(title, 255), text(place, 255), note] += 1
@@ -1995,16 +2050,17 @@ class House:
         for e in there.values():
             if e.id not in ids:
                 others[e.mark].append(e)
-        if service == "outlook":  # somebody else's meeting: it cannot be deleted there from here
-            for mark in others.keys() - {e.mark for e in hub}:
-                if all(not self.outlook.events[e.id].data["isOrganizer"] for e in others[mark]):
-                    self.counts["meetings of others that stay in Outlook after a delete here (event-rounds)"] += 1
-                    del others[mark]
         for mark in here.keys() | others.keys():
             a, b = here.get(mark), others.get(mark)
             if a is None or b is None:
                 out.append(("only here" if a else "only there", mark, f"not in {service if a else 'the hub'}"))
-            elif (x := seen(a)) != (y := seen(b)):
+            elif (x := seen(a)) == (app := seen(b, True)):
+                pass
+            elif x == (y := seen(b)):  # the wall moves the end of a skipped start with it, this app does not
+                self.differ[f"{service}: a date of a series on a night that skips its start ends at another time"] += (
+                    app - x
+                ).total()
+            else:
                 less, more = sorted((x - y).elements(), key=str)[:3], sorted((y - x).elements(), key=str)[:3]
                 out.append(("different", mark, f"{service}: the hub has {less}, {service} {more}"))
         return out
@@ -2087,6 +2143,7 @@ def family(seed: int, edits: int, options: Options, log: Callable[[str], None], 
             o = house.oracle
             out |= {"edits": dict(o.edits), "kinds": dict(o.kinds), "faults": dict(house.faults), "counts": dict(house.counts),  # noqa: E501
                     "unfit": dict(house.unfit), "fields": o.fields, "contested": o.contested, "setting": house.setting,
+                    "limits": dict(o.limits), "differ": dict(house.differ),
                     "events": len(o.ever),
                     "requests": {f"{a} {b}": n for (a, b), n in house.requests.items()}}  # fmt: skip
             with contextlib.suppress(Exception):
@@ -2153,6 +2210,9 @@ def summary(families: list[dict[str, Any]]) -> dict[str, Any]:
         "faults": total("faults"),
         "counts": total("counts"),
         "did not fit (event-rounds)": total("unfit"),
+        "lost or left by what a service does (limits)": total("limits"),
+        "not the same on a night the clocks change (event-rounds)": total("differ"),
+        "identical everywhere": not any(f["wrong"] or f.get("limits") or f.get("differ") for f in families),
         "requests": total("requests"),
         "seconds": sum(f["seconds"] for f in families),
     }
