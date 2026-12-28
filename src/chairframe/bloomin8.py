@@ -289,12 +289,22 @@ def picture_name(key: str, size: tuple[int, int], orientation: Orientation) -> s
     return f"{key}-{RECIPE}-{size[0]}x{size[1]}_{end}.jpg"
 
 
+def page_name(size: tuple[int, int], orientation: Orientation) -> str:
+    """A page of the family calendar: never the same, and nobody can guess it. RECIPE 0 is only for these."""
+    return picture_name(secrets.token_hex(10), size, orientation).replace(f"-{RECIPE}-", "-0-", 1)
+
+
 def make_picture(src: Path, dst: Path, size: tuple[int, int], orientation: Orientation) -> None:
     """`size`: the panel, upright. Raises OSError or what Pillow raises when the source cannot be read."""
     landscape = orientation is Orientation.LANDSCAPE
     with Image.open(src) as im:
         out = for_panel(im, exif_orientation(im), (size[1], size[0]) if landscape else size)
-    if landscape:  # always stored upright; the frame turns an _L picture back
+    save(out, dst, orientation)
+
+
+def save(out: Image.Image, dst: Path, orientation: Orientation) -> None:
+    """`out`: as people see it."""
+    if orientation is Orientation.LANDSCAPE:  # always stored upright; the frame turns an _L picture back
         out = out.transpose(Image.Transpose.ROTATE_270)
     buf = io.BytesIO()
     # Baseline: the frame cannot read a progressive one. Full colour: it makes the dots for its six inks itself, and

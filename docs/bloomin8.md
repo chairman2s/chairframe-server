@@ -23,6 +23,7 @@ To stop, turn off the upstream in the app. Removing the device here only means t
 - A picture stays for 6 hours, until you choose another time. The frame never wakes more often than every 10 minutes,
   and every wake uses battery.
 - A change in the web page (another album, next, a new photo) is seen when the frame wakes, or with **Show now**.
+- It can show the family calendar instead of photos, made new five times a day: [`family-screens.md`](family-screens.md#e-ink).
 - It shows still pictures of its own shape. Videos do not play, and special days show their scene standing still.
 - If the server's address changes, connect the frame again.
 

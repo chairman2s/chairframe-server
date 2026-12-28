@@ -336,7 +336,7 @@ def test_an_older_servers_index_is_read(env):
 def test_what_this_server_can_do(env):
     client, _, _ = env
     info = client.get("/api/ui/info").json()
-    assert info["name"] == "ChairFrame-Server" and info["features"] == ["sizes", "shape", "title"]
+    assert info["name"] == "ChairFrame-Server" and info["features"] == ["sizes", "shape", "title", "calendar"]
 
 
 def test_every_device_has_a_size_and_a_kind_of_display(env):

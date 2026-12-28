@@ -12,6 +12,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.PackageManager;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -24,10 +25,6 @@ import android.view.WindowManager;
 
 import org.json.JSONObject;
 
-import java.io.ByteArrayOutputStream;
-import java.io.InputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import java.util.Calendar;
 
 /**
@@ -43,10 +40,14 @@ public class ScreenService extends Service {
     /** The last touch, or the screen being turned on by hand; elapsedRealtime. Far back: nobody yet. */
     private static volatile long lastUse = -STAY_MS;
 
+    /** MainActivity is what people see. */
+    static volatile boolean inFront;
+
     private final Handler main = new Handler(Looper.getMainLooper());
     private Prefs prefs;
     private PowerManager power;
     private PowerManager.WakeLock cpu;
+    private boolean tv;
     private volatile boolean running = true;
     private int alarmFor = -1;
 
@@ -54,14 +55,25 @@ public class ScreenService extends Service {
         lastUse = SystemClock.elapsedRealtime();
     }
 
+    static boolean usedLately() {
+        return SystemClock.elapsedRealtime() - lastUse < STAY_MS;
+    }
+
     static boolean mayTurnOff(Context c) {
-        return c.getSystemService(DevicePolicyManager.class).isAdminActive(new ComponentName(c, Admin.class));
+        DevicePolicyManager admin = c.getSystemService(DevicePolicyManager.class); // null on some TVs
+        return admin != null && admin.isAdminActive(new ComponentName(c, Admin.class));
+    }
+
+    /** A TV is used for other things too: there, the night is only for when this app is in front. */
+    static boolean isTv(Context c) {
+        return c.getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK);
     }
 
     private final BroadcastReceiver screenOn = new BroadcastReceiver() {
         @Override
         public void onReceive(Context c, Intent i) {
             used(); // the power button, at night: leave it on for a while
+            if (prefs.slept() && prefs.dark()) prefs.setSlept(false); // whoever did that also turns it off
         }
     };
 
@@ -81,12 +93,14 @@ public class ScreenService extends Service {
     @Override
     public void onCreate() {
         prefs = new Prefs(this);
+        tv = isTv(this);
         power = getSystemService(PowerManager.class);
         getSystemService(NotificationManager.class)
                 .createNotificationChannel(new NotificationChannel("run", "Running", NotificationManager.IMPORTANCE_MIN));
         startForeground(1, new Notification.Builder(this, "run").setSmallIcon(R.drawable.icon)
                 .setContentTitle(getString(R.string.app_name)).build());
         cpu = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "eo1frame:cpu");
+        cpu.setReferenceCounted(false);
         cpu.acquire();
         registerReceiver(screenOn, new IntentFilter(Intent.ACTION_SCREEN_ON));
         new Thread(this::ask, "ask").start();
@@ -103,7 +117,7 @@ public class ScreenService extends Service {
         running = false;
         main.removeCallbacks(tick);
         unregisterReceiver(screenOn);
-        cpu.release();
+        if (cpu.isHeld()) cpu.release();
     }
 
     @Override
@@ -119,15 +133,22 @@ public class ScreenService extends Service {
         if (dark != prefs.dark()) {
             Log.i(TAG, dark ? "night" : "morning");
             prefs.setDark(dark);
-            if (!dark && !power.isInteractive()) wake();
+            if (!dark && !power.isInteractive() && (!tv || prefs.slept())) wake();
+            if (!dark && prefs.slept()) prefs.setSlept(false);
         }
-        if (dark && power.isInteractive() && SystemClock.elapsedRealtime() - lastUse >= STAY_MS) sleep();
+        if (dark && power.isInteractive() && !usedLately() && (!tv || inFront)) sleep();
+        if (tv && !inFront && !prefs.slept()) {
+            if (cpu.isHeld()) cpu.release(); // or the TV could not go to standby
+        } else if (!cpu.isHeld()) {
+            cpu.acquire();
+        }
         setAlarm(night, minute, now);
     }
 
     private void sleep() {
         if (!mayTurnOff(this)) return; // the menu says so
         Log.i(TAG, "screen off");
+        if (tv) prefs.setSlept(true);
         getSystemService(DevicePolicyManager.class).lockNow();
     }
 
@@ -164,10 +185,12 @@ public class ScreenService extends Service {
             String server = prefs.server();
             if (!server.isEmpty()) {
                 try {
-                    String answer = get(server + "/api/frame/screen?scr=" + screenSize() + "&" + prefs.me());
+                    String answer = Finder.http("GET", server + "/api/frame/screen?" + query(this, prefs), null);
                     JSONObject all = new JSONObject(answer);
                     String url = all.isNull("dashboard") ? "" : all.getString("dashboard");
                     if (!url.equals(prefs.dashboard())) prefs.setDashboard(url);
+                    String shows = all.optString("shows", "photos");
+                    if (!shows.equals(prefs.shows())) prefs.setShows(shows);
                     JSONObject page = all.optJSONObject("page");
                     String id = page == null ? "" : page.getString("id");
                     String at = page == null ? "" : page.getString("url");
@@ -186,27 +209,11 @@ public class ScreenService extends Service {
         }
     }
 
-    private static String get(String url) throws java.io.IOException {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setConnectTimeout(8_000);
-        c.setReadTimeout(8_000);
-        try {
-            if (c.getResponseCode() != 200) throw new java.io.IOException("HTTP " + c.getResponseCode());
-            try (InputStream in = c.getInputStream()) {
-                ByteArrayOutputStream out = new ByteArrayOutputStream();
-                byte[] buf = new byte[4096];
-                for (int n; (n = in.read(buf)) > 0 && out.size() < 65_536; ) out.write(buf, 0, n);
-                return out.toString("UTF-8");
-            }
-        } finally {
-            c.disconnect();
-        }
-    }
-
-    private String screenSize() {
-        Display d = getSystemService(WindowManager.class).getDefaultDisplay();
+    /** Which frame asks, and how large it is. */
+    static String query(Context c, Prefs prefs) {
+        Display d = c.getSystemService(WindowManager.class).getDefaultDisplay();
         DisplayMetrics m = new DisplayMetrics();
         d.getRealMetrics(m);
-        return m.widthPixels + "x" + m.heightPixels;
+        return "scr=" + m.widthPixels + "x" + m.heightPixels + "&" + prefs.me();
     }
 }

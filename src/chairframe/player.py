@@ -6,6 +6,7 @@ State that must survive a restart (album switches, settings, the cycle) is saved
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -20,7 +21,7 @@ from . import __version__, offline
 from .catalog import Catalog, Entry, Status, can_live
 from .config import Config
 from .cycle import Cycle, Now
-from .features import FEATURES, USUAL_SIZE, DeviceType, why_not
+from .features import FEATURES, USUAL_SIZE, DeviceType, Shows, why_not
 from .models import Kind, Orientation, Rendition, Shape, SourceFile
 from .notifiers import NOTIFIERS, Notifier
 from .notify import Note, Notes
@@ -31,6 +32,7 @@ log = logging.getLogger(__name__)
 STATE_FORMAT = 1
 MIN_DISPLAY, MAX_DISPLAY = 10, 86_400
 MIN_TRANSITION, MAX_TRANSITION = 0.0, 10.0
+MIN_PHOTOS_AFTER, MAX_PHOTOS_AFTER = 1, 240
 FRAME_AGENT_PORT = 2324  # eo1bian's own control page on the frame
 
 
@@ -74,6 +76,7 @@ class Player:
             "07:00",
         )  # screen off (android/); the EO1 has its own
         self.dashboard = ""  # an address the Android app shows beside the photos
+        self.shows, self.photos_after = Shows.PHOTOS, 10  # the family calendar; minutes until the photos, for BOTH
         self.clock_on = self.weather_on = False  # over the art on the player page (overlay.py); the EO1 has neither
         self.videos_on = self.living_on = self.special_days_on = self.notifications_on = True
         self.cycle = Cycle(config.default_display_seconds, now=clock, rng=self._rng)
@@ -113,6 +116,9 @@ class Player:
             self.night_from = str(s.get("night_from", self.night_from))
             self.night_to = str(s.get("night_to", self.night_to))
             self.dashboard = str(s.get("dashboard", ""))
+            with contextlib.suppress(ValueError, TypeError):
+                self.shows = Shows(s.get("shows", self.shows))
+                self.photos_after = int(_clamp(int(s.get("photos_after", 10)), MIN_PHOTOS_AFTER, MAX_PHOTOS_AFTER))
             self.videos_on, self.living_on = bool(s.get("videos", True)), bool(s.get("living", True))
             self.special_days_on = bool(s.get("special_days", True))
             self.notifications_on = bool(s.get("notifications", True))
@@ -147,6 +153,8 @@ class Player:
             "night_from": self.night_from,
             "night_to": self.night_to,
             "dashboard": self.dashboard,
+            "shows": self.shows.value,
+            "photos_after": self.photos_after,
             "videos": self.videos_on,
             "living": self.living_on,
             "special_days": self.special_days_on,
@@ -200,8 +208,16 @@ class Player:
             "weather": self.weather_on,
             "night": self.night_on,
             "dashboard": bool(self.dashboard),
+            "calendar": self.shows is not Shows.PHOTOS,
         }[feature]
         return on and why_not(self.kind, self.orientation, feature) is None
+
+    @property
+    def on_screen(self) -> Shows:
+        """What this type of device makes of the setting: e-ink sleeps, so it cannot go between the two."""
+        if not self.has("calendar"):
+            return Shows.PHOTOS
+        return Shows.CALENDAR if self.kind is DeviceType.EINK else self.shows
 
     def features(self) -> dict[str, bool]:
         return {f: self.has(f) for f in FEATURES}
@@ -392,6 +408,8 @@ class Player:
         night_from: str | None = None,
         night_to: str | None = None,
         dashboard: str | None = None,
+        shows: Shows | None = None,
+        photos_after: int | None = None,
         videos: bool | None = None,
         living: bool | None = None,
         special_days: bool | None = None,
@@ -414,6 +432,10 @@ class Player:
                 self.night_to = night_to
             if dashboard is not None:
                 self.dashboard = dashboard
+            if shows is not None:
+                self.shows = shows
+            if photos_after is not None:
+                self.photos_after = int(_clamp(photos_after, MIN_PHOTOS_AFTER, MAX_PHOTOS_AFTER))
             if videos is not None:
                 self.videos_on = videos
             if living is not None:

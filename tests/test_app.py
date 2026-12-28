@@ -123,6 +123,8 @@ def test_settings(env):
         "night_from": "23:00",
         "night_to": "07:00",
         "dashboard": "",
+        "shows": "photos",
+        "photos_after": 10,
         "videos": True,
         "living": True,
         "special_days": True,

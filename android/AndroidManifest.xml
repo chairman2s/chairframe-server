@@ -3,16 +3,20 @@
   <uses-permission android:name="android.permission.INTERNET" />
   <uses-permission android:name="android.permission.WAKE_LOCK" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+  <!-- Frames, tablets and TVs: a remote or a keyboard is enough, and nothing at all is needed to look at it -->
   <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+  <uses-feature android:name="android.software.leanback" android:required="false" />
 
   <!-- cleartext: the server is plain http on the LAN -->
-  <application android:label="@string/app_name" android:icon="@drawable/icon" android:allowBackup="false"
-      android:usesCleartextTraffic="true" android:theme="@style/Frame">
+  <application android:label="@string/app_name" android:icon="@drawable/icon" android:banner="@drawable/banner"
+      android:allowBackup="false" android:usesCleartextTraffic="true" android:theme="@style/Frame">
     <activity android:name=".MainActivity" android:launchMode="singleTask" android:screenOrientation="fullUser"
+        android:windowSoftInputMode="stateHidden|adjustResize"
         android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection">
       <intent-filter>
         <action android:name="android.intent.action.MAIN" />
         <category android:name="android.intent.category.LAUNCHER" />
+        <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
       </intent-filter>
     </activity>
     <!-- Off until it is switched on (README): otherwise installing the app would make Android ask which home to use -->
@@ -25,6 +29,13 @@
       </intent-filter>
     </activity-alias>
     <service android:name=".ScreenService" android:exported="false" />
+    <!-- The TV's or tablet's screen saver, for who chooses it -->
+    <service android:name=".Saver" android:exported="true" android:permission="android.permission.BIND_DREAM_SERVICE">
+      <intent-filter>
+        <action android:name="android.service.dreams.DreamService" />
+        <category android:name="android.intent.category.DEFAULT" />
+      </intent-filter>
+    </service>
     <receiver android:name=".Admin" android:permission="android.permission.BIND_DEVICE_ADMIN">
       <meta-data android:name="android.app.device_admin" android:resource="@xml/admin" />
       <intent-filter>

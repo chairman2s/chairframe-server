@@ -387,6 +387,7 @@ class Devices:
             "play": None if p.kind is DeviceType.EO1 or d.bloomin8 else f"/play?device={d.id}",
             "bloomin8": d.bloomin8.view() if d.bloomin8 else None,
             "page": {"url": page.url, "tag": page.tag, "until": page.until} if page else None,
+            "shows": p.on_screen.value,
             "add_photos": why_not(p.kind, p.orientation, "notifications") is None,  # can show the QR code
             "features": p.features(),
             "cannot": {f: why for f in FEATURES if (why := why_not(p.kind, p.orientation, f))},
