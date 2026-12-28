@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from chairframe.app import create_app
 from chairframe.catalog import Catalog
-from chairframe.devices import MAX_DEVICES
+from chairframe.devices import MAX_DEVICES, MAX_NEW
 from chairframe.models import Kind, Orientation, Rendition
 from chairframe.player import Player
 
@@ -191,9 +191,16 @@ def test_what_cannot_be_changed(env):
 def test_the_number_of_devices_has_a_limit(env):
     client, fill, _ = env
     fill("A/land.jpg")
-    for i in range(MAX_DEVICES + 5):
+    for i in range(MAX_NEW + 5):  # anything on the network can ask
         assert ask(client, f"d{i}")["item"]
-    assert len(devices(client)) == MAX_DEVICES
+    assert len(devices(client)) == 2 + MAX_NEW
+    assert client.put("/api/ui/devices/d0", json={"name": "Kitchen"}).status_code == 200  # people know this one
+    assert ask(client, "e0")["item"] and ask(client, "e1")["item"]
+    assert len(devices(client)) == 3 + MAX_NEW
+    for i in range(MAX_DEVICES - len(devices(client))):
+        assert client.post("/api/ui/devices", json={"name": f"f{i}"}).status_code == 201
+    client.put("/api/ui/devices/d1", json={"name": "Hall"})
+    assert ask(client, "e2")["item"] and len(devices(client)) == MAX_DEVICES
     assert client.post("/api/ui/devices", json={"name": "One more"}).status_code == 422
 
 

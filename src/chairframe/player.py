@@ -13,6 +13,7 @@ import random
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,15 @@ FRAME_AGENT_PORT = 2324  # eo1bian's own control page on the frame
 
 def media_url(rel: str) -> str:
     return "/media/" + rel
+
+
+@dataclass(frozen=True, slots=True)
+class PagePhoto:
+    """A picture that can be on a morning page (daily/editions.py)."""
+
+    key: str
+    paths: tuple[Path, ...]  # the file itself, then what was made of it for frames, which has fewer pixels
+    title: str
 
 
 class UnknownAlbum(KeyError):
@@ -76,6 +86,7 @@ class Player:
         self.dashboard = ""  # an address the Android app shows beside the photos
         self.clock_on = self.weather_on = False  # over the art on the player page (overlay.py); the EO1 has neither
         self.videos_on = self.living_on = self.special_days_on = self.notifications_on = True
+        self.morning_page_on = False  # on e-ink (daily/editions.py)
         self.cycle = Cycle(config.default_display_seconds, now=clock, rng=self._rng)
         self._synced: tuple | None = None  # (catalog version, album switches version, occasions state) last synced
         self._albums_version = 0
@@ -116,6 +127,7 @@ class Player:
             self.videos_on, self.living_on = bool(s.get("videos", True)), bool(s.get("living", True))
             self.special_days_on = bool(s.get("special_days", True))
             self.notifications_on = bool(s.get("notifications", True))
+            self.morning_page_on = bool(s.get("morning_page", False))
             try:
                 self.cycle = Cycle.from_dict(data["cycle"], now=self._clock, rng=self._rng)
             except Exception as e:  # an old or damaged cycle: start a fresh one
@@ -151,6 +163,7 @@ class Player:
             "living": self.living_on,
             "special_days": self.special_days_on,
             "notifications": self.notifications_on,
+            "morning_page": self.morning_page_on,
         }
 
     def _save_quietly(self) -> None:
@@ -200,6 +213,7 @@ class Player:
             "weather": self.weather_on,
             "night": self.night_on,
             "dashboard": bool(self.dashboard),
+            "morning_page": self.morning_page_on,
         }[feature]
         return on and why_not(self.kind, self.orientation, feature) is None
 
@@ -396,6 +410,7 @@ class Player:
         living: bool | None = None,
         special_days: bool | None = None,
         notifications: bool | None = None,
+        morning_page: bool | None = None,
     ) -> None:
         with self._lock:
             if display_seconds is not None:
@@ -425,6 +440,8 @@ class Player:
                 if not notifications:
                     self.notes.clear()
                     self._note_step(start=False)
+            if morning_page is not None:
+                self.morning_page_on = morning_page
             if videos is not None or special_days is not None:
                 self._albums_version += 1  # something else can play now
             self._save_quietly()
@@ -440,6 +457,39 @@ class Player:
                 self.cycle.next()
                 cur = self._now()
             return (cur[1], cur[0].remaining) if cur else None
+
+    def for_sleeper_at(self, at: float, early: float) -> Entry | None:
+        """What for_sleeper() will most likely answer then, so that it can be made before. Changes nothing."""
+        with self._lock:
+            cur = self._now()
+            if cur is None or cur[0].remaining - (at - self._clock()) >= early:
+                return cur[1] if cur else None
+            entry = self._entry(self.cycle.peek_next() or "")
+            return entry if entry is not None and entry.status is Status.READY else None
+
+    def page_photos(self) -> list[PagePhoto]:
+        """What a morning page can have as its picture: the pictures in switched-on albums, of either shape, since the
+        page has room of its own for one. On a special day with an album: that album's."""
+        with self._lock:
+            claimed = self.occasions.claimed_albums()
+            todays = {o.album for o, _ in self._today() if o.album}
+            found: list[Entry] = []
+            for e in self.catalog.entries():
+                r, album = e.rendition, e.source.album
+                if e.status is not Status.READY or r is None or r.kind is not Kind.PICTURE:
+                    continue
+                if album in todays or (self._enabled(album) and album not in claimed):
+                    found.append(e)
+            special = [e for e in found if e.source.album in todays]
+        return [
+            PagePhoto(
+                e.key,
+                tuple(p for p in (self.catalog.original(e), self.config.cache_dir / e.rendition.file) if p),
+                self.catalog.title(e.source),
+            )
+            for e in special or found
+            if e.rendition
+        ]
 
     # ---- what the frame reads ----
 

@@ -1,0 +1,51 @@
+# Waveshare ESP32-S3-ePaper-13.3E6: 13.3", 1200x1600, six inks.
+substitutions:
+  board: waveshare-13
+  board_name: Waveshare 13.3
+  ppi: "150"
+  title_size: "84"
+  text_size: "44"
+  button_text: Press BOOT to wake it.
+
+packages:
+  chairframe: !include common/chairframe.yaml
+  chip: !include common/esp32-s3.yaml
+  flash: !include common/octal-flash.yaml
+  button: !include common/button.yaml
+
+logger:
+  hardware_uart: UART0
+
+spi:
+  clk_pin: GPIO9
+  mosi_pin: {number: GPIO46, ignore_strapping_warning: true}
+
+display:
+  - platform: chairframe_panels
+    id: panel
+    model: Waveshare-ESP32-S3-13.3E6
+    rotation: ${rotation}
+    auto_clear_enabled: false
+
+deep_sleep:
+  wakeup_pin: &boot
+    number: GPIO0  # BOOT, the only button besides reset
+    inverted: true
+    mode: {input: true, pullup: true}
+    ignore_strapping_warning: true
+    allow_other_uses: true
+
+binary_sensor:
+  - id: !extend fetch_button
+    pin: *boot
+
+sensor:
+  - platform: adc
+    id: battery_adc
+    pin: GPIO8
+    attenuation: 12db
+    update_interval: never
+    internal: true
+
+chairframe:
+  battery: !lambda return id(battery_adc).sample() * 3;  // through a divider

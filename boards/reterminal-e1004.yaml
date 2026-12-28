@@ -1,0 +1,31 @@
+# Seeed reTerminal E1004: 13.3", 1200x1600, six inks.
+substitutions:
+  board: reterminal-e1004
+  board_name: reTerminal E1004
+  ppi: "150"
+  title_size: "84"
+  text_size: "44"
+  button_text: Press Refresh to wake it.
+
+packages:
+  chairframe: !include common/chairframe.yaml
+  chip: !include common/esp32-s3.yaml
+  seeed: !include common/seeed-reterminal.yaml
+
+display:
+  - platform: epaper_spi
+    id: panel
+    model: Seeed-reTerminal-E1004
+    rotation: ${rotation}
+    auto_clear_enabled: false
+
+deep_sleep:
+  wakeup_pin: &button
+    number: GPIO5  # Refresh
+    inverted: true
+    mode: {input: true, pullup: true}
+    allow_other_uses: true
+
+binary_sensor:
+  - id: !extend fetch_button
+    pin: *button

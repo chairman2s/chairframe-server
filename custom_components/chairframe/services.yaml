@@ -131,6 +131,28 @@ update_weather:
       selector:
         config_entry:
           integration: chairframe
+update_morning_page:
+  fields:
+    calendars:
+      example: calendar.emma
+      selector:
+        entity:
+          domain: calendar
+          multiple: true
+    weather:
+      example: weather.forecast_home
+      selector:
+        entity:
+          domain: weather
+    device:
+      selector:
+        device:
+          filter:
+            integration: chairframe
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: chairframe
 show_sky:
   fields:
     direction:

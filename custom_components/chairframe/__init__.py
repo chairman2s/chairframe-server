@@ -4,6 +4,8 @@ agent (screen)."""
 from __future__ import annotations
 
 import base64
+from datetime import timedelta
+from typing import Any
 
 import aiohttp
 import voluptuous as vol
@@ -40,11 +42,13 @@ SERVICE_CLEAR = "clear_notification"
 SERVICE_PICTURE = "show_picture"
 SERVICE_WEATHER = "show_weather"
 SERVICE_UPDATE_WEATHER = "update_weather"
+SERVICE_MORNING = "update_morning_page"
 SERVICE_SKY = "show_sky"
 SERVICE_QR = "show_qr_code"
 SERVICE_PAGE = "show_page"
 SERVICE_CLEAR_PAGE = "clear_page"
 MAX_PICTURE_BYTES = 10 * 1024 * 1024
+PENS = ("blue", "red", "green", "black")  # the calendars' colours on paper, in the order they are given
 ATTR_ENTRY = "config_entry_id"
 ATTR_DEVICE = "device"
 
@@ -85,6 +89,17 @@ WEATHER_SCHEMA = vol.Schema(
 )
 UPDATE_WEATHER_SCHEMA = vol.Schema(
     {vol.Optional(ATTR_ENTRY): cv.string, vol.Required("entity_id"): cv.entity_domain("weather")}
+)
+MORNING_SCHEMA = vol.All(
+    vol.Schema(
+        {
+            vol.Optional(ATTR_ENTRY): cv.string,
+            vol.Optional(ATTR_DEVICE): cv.string,
+            vol.Optional("calendars"): cv.entities_domain("calendar"),
+            vol.Optional("weather"): cv.entity_domain("weather"),
+        }
+    ),
+    cv.has_at_least_one_key("calendars", "weather"),
 )
 SKY_SCHEMA = vol.Schema(
     {
@@ -196,19 +211,35 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
     async def weather(call: ServiceCall) -> None:
         server, device = _notified(call)
-        payload = await _weather(hass, call)
+        payload = await _weather(hass, call, call.data["entity_id"])
         try:
             await server.weather(payload, device)
         except Eo1Error as e:
             raise HomeAssistantError(str(e)) from e
 
     async def update_weather(call: ServiceCall) -> None:
-        payload = await _weather(hass, call)
+        payload = await _weather(hass, call, call.data["entity_id"])
         try:
             await _entry(call).runtime_data.server.update_weather(payload)
         except Eo1Error as e:
             raise HomeAssistantError(str(e)) from e
 
+    async def update_morning_page(call: ServiceCall) -> None:
+        if ATTR_DEVICE in call.data:
+            entry, device = _frame(call)
+        else:
+            entry, device = _entry(call), None  # for every frame
+        payload: dict[str, Any] = {}
+        if entity_id := call.data.get("weather"):
+            payload["weather"] = await _weather(hass, call, entity_id, hours=48, days=8)
+        if "calendars" in call.data:
+            payload["events"] = await _events(hass, call.data["calendars"])
+        try:
+            await entry.runtime_data.server.update_morning_page(payload, device)
+        except Eo1Error as e:
+            raise HomeAssistantError(str(e)) from e
+
+    hass.services.async_register(DOMAIN, SERVICE_MORNING, update_morning_page, schema=MORNING_SCHEMA)
     hass.services.async_register(DOMAIN, SERVICE_UPDATE_WEATHER, update_weather, schema=UPDATE_WEATHER_SCHEMA)
     hass.services.async_register(DOMAIN, SERVICE_PICTURE, picture, schema=PICTURE_SCHEMA)
     hass.services.async_register(DOMAIN, SERVICE_WEATHER, weather, schema=WEATHER_SCHEMA)
@@ -305,9 +336,47 @@ def _num(value) -> float | None:
         return None
 
 
-async def _weather(hass: HomeAssistant, call: ServiceCall) -> dict:
+async def _events(hass: HomeAssistant, calendars: list[str]) -> list[dict]:
+    """What is in the calendars from today and three days on: tomorrow's page is made early, and says what comes the
+    day after. One that does not answer stops it all: a page without someone's plans looks like a free day."""
+    start = dt_util.start_of_local_day()
+    try:
+        r = await hass.services.async_call(
+            "calendar",
+            "get_events",
+            {
+                "entity_id": calendars,
+                "start_date_time": start.isoformat(),
+                "end_date_time": (start + timedelta(days=4)).isoformat(),
+            },
+            blocking=True,
+            return_response=True,
+        )
+    except HomeAssistantError as e:
+        raise HomeAssistantError(f"cannot read the calendars: {e}") from e
+    events = []
+    for n, entity_id in enumerate(calendars):
+        if entity_id not in (r or {}):
+            raise HomeAssistantError(f"{entity_id} did not answer")
+        state = hass.states.get(entity_id)
+        name = state.name if state else entity_id.partition(".")[2]
+        for e in r[entity_id].get("events") or []:
+            day = len(e["start"]) == 10  # all day: dates, the last one not included
+            events.append(
+                {
+                    "title": (e.get("summary") or name)[:200],
+                    "start": e["start"] if day else _local(e["start"]),
+                    "end": e["end"] if day else _local(e["end"]),
+                    "calendar": name[:40],
+                    "place": (e.get("location") or "")[:200],
+                    "ink": PENS[n % len(PENS)],
+                }
+            )
+    return events[:500]
+
+
+async def _weather(hass: HomeAssistant, call: ServiceCall, entity_id: str, hours: int = 8, days: int = 5) -> dict:
     """The numbers for the server's weather picture, from a weather entity and its forecasts."""
-    entity_id = call.data["entity_id"]
     state = hass.states.get(entity_id)
     if state is None or state.state in ("unavailable", "unknown"):
         raise ServiceValidationError(f"{entity_id} has no weather right now")
@@ -320,19 +389,19 @@ async def _weather(hass: HomeAssistant, call: ServiceCall) -> dict:
     if wind is not None and wind_unit == "km/h":  # m/s, as Norwegian forecasts give it
         wind, wind_unit = wind / 3.6, "m/s"
 
-    hours = []
+    by_hour = []
     for f in await _forecast(hass, entity_id, "hourly"):
         t, temp = _local(f.get("datetime")), _num(f.get("temperature"))
         if t and temp is not None and t > now.isoformat()[:13]:
-            hours.append({"time": t, "condition": f.get("condition") or state.state, "temperature": temp,
-                          "precipitation": _num(f.get("precipitation")), "daytime": f.get("is_daytime")})  # fmt: skip
-    days = []
+            by_hour.append({"time": t, "condition": f.get("condition") or state.state, "temperature": temp,
+                            "precipitation": _num(f.get("precipitation")), "daytime": f.get("is_daytime")})  # fmt: skip
+    by_day = []
     for f in await _forecast(hass, entity_id, "daily"):
         t, high = _local(f.get("datetime")), _num(f.get("temperature"))
         if t and high is not None:
-            days.append({"time": t, "condition": f.get("condition") or "cloudy", "high": high,
-                         "low": _num(f.get("templow")), "precipitation": _num(f.get("precipitation"))})  # fmt: skip
-    today = next((d for d in days if d["time"][:10] == now.date().isoformat()), None)
+            by_day.append({"time": t, "condition": f.get("condition") or "cloudy", "high": high,
+                           "low": _num(f.get("templow")), "precipitation": _num(f.get("precipitation"))})  # fmt: skip
+    today = next((d for d in by_day if d["time"][:10] == now.date().isoformat()), None)
 
     payload = {
         "condition": state.state,
@@ -344,8 +413,8 @@ async def _weather(hass: HomeAssistant, call: ServiceCall) -> dict:
         "low": today["low"] if today else None,
         "wind_speed": wind,
         "wind_unit": wind_unit,
-        "hours": hours[:8],
-        "days": days[:5],
+        "hours": by_hour[:hours],
+        "days": by_day[:days],
     }
     for k in ("seconds", "urgent", "tag"):
         if k in call.data:

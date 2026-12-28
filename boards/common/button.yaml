@@ -1,0 +1,10 @@
+# While the board is awake its button fetches at once; while it sleeps the same button wakes it.
+binary_sensor:
+  - platform: gpio
+    id: fetch_button
+    pin:
+      number: GPIO0  # each board gives its own
+    filters:
+      - delayed_on: 30ms
+    on_press:
+      - lambda: id(frame).fetch_now();

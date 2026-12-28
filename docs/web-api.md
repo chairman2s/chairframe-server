@@ -35,7 +35,7 @@ Everything the page shows, in one call. The page polls it every 5 s.
   },
   "settings": {"display_seconds": 900, "transition_seconds": 3.0, "clock": false, "weather": false,
                "night": false, "night_from": "23:00", "night_to": "07:00", "dashboard": "",
-               "videos": true, "living": true, "special_days": true, "notifications": true},
+               "videos": true, "living": true, "special_days": true, "notifications": true, "morning_page": false},
   "offline": {"items": 120, "bytes": 98304000, "budget_bytes": 157286400},
   "scan": {"last_at": 1764866000.0, "running": false},
   "frame": {"address": "192.168.1.41", "seen_at": 1764866790.0, "control_url": "http://192.168.1.41:2324/"},
@@ -59,6 +59,8 @@ Everything the page shows, in one call. The page polls it every 5 s.
   only on that day.
 - `occasions.showing`: today's special days (or the one being shown for a test). `special_day` is true while they
   have something ready to show, so only their scenes and albums play.
+- `morning`: the page on an e-ink frame that has its [morning page](#the-morning-page) on (`page` there), else `null`. The
+  frame shows that, and not `now`.
 - `reason` is one of `square`, `too long`, `unreadable`.
 
 ## `POST /api/ui/albums/{name}`
@@ -118,7 +120,87 @@ Changes:
   most two minutes. `show` in the list is then `{"id", "state", "detail"}`, with the state `waking`, `sending`, `sent` or
   `failed` (why: `detail`). 409: not a connected Bloomin8 frame.
 
-422: a bad name, type or shape, or too many devices (40). 404: no such device.
+- `pull` in the list: a screen that fetches its pictures itself, `{"kind", "model", "inks", "battery", "wakes_at",
+  "shown"}`, with the kind `trmnl` or `board`; else `null`. Show now makes its morning page again, and the screen gets it when it
+  asks next.
+
+422: a bad name, type or shape, or too many devices (40). 404: no such device. Frames add themselves when they ask, but only
+until 12 new ones wait for somebody to save or remove them.
+
+## The morning page
+
+For people: [`morning-page.md`](morning-page.md). For a device that cannot have it, all of these answer 409 with the
+reason, which is also under `cannot` in the list: one that is not e-ink, a Bloomin8 frame that is not connected yet, or a
+screen that shows the web page `/play`.
+
+`GET /api/ui/devices/{id}/morning`:
+
+```json
+{
+  "on": true, "time": "05:30", "language": "nb", "place": "Oslo", "latitude": 59.913, "longitude": 10.752, "photo": true,
+  "calendars": [{"id": "33158a59", "name": "Emma", "ink": "red", "from": "calendar.google.com"}],
+  "panel": {"width": 1200, "height": 1600, "inks": "six"},
+  "page": {"next_at": 1798518600.0, "id": "3f1c…", "day": "2026-12-28", "made_at": 1798432800.0, "trouble": [], "failed": false},
+  "colour": "yes",
+  "zone": {"name": "Europe/Oslo", "known": true},
+  "server_time": 1798464981.7
+}
+```
+
+- `calendars`: a calendar's address is a secret and is never sent. `from` is only the name of its server.
+- `panel`: as people read it. `null` before the frame has said its size.
+- `page`: the latest one (`id`, `day` and `made_at` are `null` before the first), when the next goes up, what it says is
+  missing (`trouble`), and whether the one that is due could not be made (`failed`).
+- `colour`: whether a Bloomin8 frame shows 4:4:4 pages: `yes`, `no` or `untried`; `null` for other frames.
+- `zone.known`: false when nobody told the server where it is, so that it runs in UTC.
+
+- `PUT` on the same address changes what is in the body and answers the same: any of `on`, `time` (`HH:MM`), `language`
+  (`nb`, `en`), `place`, `latitude` and `longitude` (both, or both `null`), `photo`, and `calendars`. That is the whole
+  list, at most 10: each has `name`, `ink` (`blue`, `red`, `green`, `black`), and an `url`, or the `id` of one that keeps the
+  address it has. 422 says what is wrong. It is on the next page.
+- `POST /api/ui/devices/{id}/morning/preview`: the same body, which is not saved. Answers a PNG of the next page with it, in the
+  colours of real e-ink. It can take half a minute.
+- `GET /api/ui/devices/{id}/morning/{page.id}.png`: a page that was made, in the same colours.
+- `GET /api/ui/devices/{id}/test-sheet?like=full|halved`: the test sheet, as the file the frame would get (4:4:4 or 4:2:0; left out: as
+  its pages are sent).
+  `POST` with `{"like": "full"}` (202) puts it on the frame until its next picture.
+
+`PUT /api/morning`, with the key as for [notifications](notifications.md): weather and plans from Home Assistant, for every
+frame's page, or for one with `?device=`. Each part is optional, and replaces what was sent before.
+
+```json
+{
+  "weather": {"condition": "rainy", "temperature": 3.0, "now": "2026-12-28T14:00:00+01:00", "hours": [], "days": []},
+  "events": [
+    {"title": "Dentist", "start": "2026-12-29T13:30:00+01:00", "end": "2026-12-29T14:00:00+01:00", "calendar": "Emma",
+     "place": "Storgata 1", "ink": "red"},
+    {"title": "Trip", "start": "2026-12-29", "end": "2026-12-31"}
+  ]
+}
+```
+
+`weather` is as for `PUT /api/weather`; send 48 `hours`, so that tomorrow is whole. All-day events have dates, and the last one
+is not included. Send today and the next three days. Send them every hour: after 3 hours without, the page says since
+when nothing came, and after 48 hours the events are not used any more.
+
+## TRMNL-type screens
+
+`GET /api/setup`, `GET /api/display` and `POST /api/log` are the protocol of [TRMNL's
+firmware](https://github.com/usetrmnl/firmware), read from its source at commit 8973799. A new screen is added as an e-ink
+device, `trmnl-` and its MAC address, and gets a token, which it has to send after that (401 without it). A screen that was reset asks
+for setup again and gets the same token: there is no login here, and the token only tells screens apart.
+
+It gets a PNG in its panel's own size: 1 bit, 2-bit grey, or six inks with a palette, chosen from the model it says it is.
+Firmware older than 1.5.2 gets a BMP (1 bit, 800×480), and e-readers get 8-bit grey. The file name changes only when
+the picture does, so the screen does not refresh for nothing. Errors that a screen reports go to the server's log.
+
+The firmware refuses files over a limit: 90,000 bytes on boards without PSRAM, 750,000 with it, 5,500,000 on the TRMNL
+Frame. The largest that a panel can need, with every dot by chance, is 48 kB in black and white and 126 kB in six inks
+at 800×480, 631 kB on the reTerminal E1004 (1200×1600) and 659 kB on the TRMNL X, so every known model's pictures fit. For
+a model that is not known the limit is 90,000. A picture that is over it is sent in dots of 2×2 to 4×4 pixels, and the
+server's log says so.
+
+Other boards: [`boards-protocol.md`](boards-protocol.md).
 
 ## `GET /api/ui/info`
 

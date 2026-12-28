@@ -1,0 +1,20 @@
+# Inkplate boards measure the battery through a switch on their port expander (0x20, pin 9). Older boards switch it on
+# with a low pin, newer ones with a high pin; read as an input it is high on the older ones. As in Soldered's library.
+pca6416a:
+  id: expander
+  address: 0x20
+
+chairframe:
+  battery: !lambda |-
+    id(expander).pin_mode(9, gpio::FLAG_INPUT);
+    delay(1);
+    uint8_t ports[2] = {0, 0};
+    if (id(expander).read_register(0x00, ports, 2) != i2c::ERROR_OK)
+      return NAN;
+    const bool old_board = ports[1] & 0x02;
+    id(expander).digital_write(9, !old_board);
+    id(expander).pin_mode(9, gpio::FLAG_OUTPUT);
+    delay(5);
+    const float volts = id(battery_adc).sample() * 2;  // through a divider
+    id(expander).digital_write(9, old_board);
+    return volts;

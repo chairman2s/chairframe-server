@@ -247,6 +247,28 @@
         }
       }
     },
+    "update_morning_page": {
+      "name": "Update the morning page",
+      "description": "Sends plans from your calendars and the weather for the morning page on e-ink frames. They are on the next page. Call it every hour: the page is made a while before it goes up.",
+      "fields": {
+        "calendars": {
+          "name": "Calendars",
+          "description": "In this order they are blue, red, green and black on the page, with their names in Home Assistant."
+        },
+        "weather": {
+          "name": "Weather",
+          "description": "The weather entity, with its forecasts."
+        },
+        "device": {
+          "name": "Frame",
+          "description": "Empty: every frame with a morning page."
+        },
+        "config_entry_id": {
+          "name": "Server",
+          "description": "Only needed with more than one server."
+        }
+      }
+    },
     "show_sky": {
       "name": "Show the sky",
       "description": "The stars, planets and Moon above your home right now, on a frame for a while (in Norwegian), then the art comes back.",

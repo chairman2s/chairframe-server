@@ -1,0 +1,50 @@
+diff --git a/src/board/spi_epd.rs b/src/board/spi_epd.rs
+index c38d490..b273b3e 100644
+--- a/src/board/spi_epd.rs
++++ b/src/board/spi_epd.rs
+@@ -395,7 +395,7 @@ pub static SPECS: &[BoardSpec] = &[
+         name: "reTerminal E1004",
+         chip: Chip::Esp32s3,
+         // bb_epaper's begin(EPD_SEEED_E1004); CS2 (GPIO2) is the panel's
+-        pins: Pins { sck: 7, mosi: 9, cs: 10, rst: 38, dc: 11, busy: 13, button: 4 },
++        pins: Pins { sck: 7, mosi: 9, cs: 10, rst: 38, dc: 11, busy: 13, button: 5 },
+         battery: Battery::Adc { pin: 1, enable: Some(21) },
+         charger: Charger::None,
+         panel: Panel::SeeedE1004,
+diff --git a/src/firmware.rs b/src/firmware.rs
+index 16a8355..ec4f43d 100644
+--- a/src/firmware.rs
++++ b/src/firmware.rs
+@@ -40,7 +40,7 @@ impl Symbols {
+ 
+     pub fn merge(&mut self, other: &Symbols) {
+         for (k, v) in &other.by_name {
+-            self.by_name.entry(k.clone()).or_insert(*v);
++            self.by_name.insert(k.clone(), *v);
+         }
+         self.sorted.extend(other.sorted.iter().cloned());
+         self.sorted.sort();
+diff --git a/src/soc/esp32s3/periph.rs b/src/soc/esp32s3/periph.rs
+index 41d1692..cbb8c7a 100644
+--- a/src/soc/esp32s3/periph.rs
++++ b/src/soc/esp32s3/periph.rs
+@@ -1181,9 +1181,16 @@ impl S3Bus {
+     fn spi2_transfer(&mut self, now: u64) {
+         let bits = (self.p.store_get(SPI2 + 0x1C) & 0x3ffff) + 1;
+         let user = self.p.store_get(SPI2 + 0x10);
+-        let n = (bits as usize).div_ceil(8).min(64);
+-        let out: Vec<u8> =
+-            (0..n).map(|i| (self.p.store_get(SPI2 + 0x98 + 4 * (i as u32 / 4)) >> (8 * (i % 4))) as u8).collect();
++        // DMA_CONF bit 28: the bytes come from memory through GDMA (peripheral 0), as ESP-IDF's driver sends them
++        let dma = if self.p.store_get(SPI2 + 0x30) & 1 << 28 != 0 { self.gdma_channel_for(0, true) } else { None };
++        let n = (bits as usize).div_ceil(8).min(if dma.is_some() { 1 << 15 } else { 64 });
++        let out: Vec<u8> = if let Some(ch) = dma {
++            let mut data = self.gdma_gather(ch);
++            data.truncate(n);
++            data
++        } else {
++            (0..n).map(|i| (self.p.store_get(SPI2 + 0x98 + 4 * (i as u32 / 4)) >> (8 * (i % 4))) as u8).collect()
++        };
+         let mosi = user & (1 << 27) != 0 || user & 1 != 0;
+         let miso = user & (1 << 28) != 0 || user & 1 != 0;
+         let rx = self.board.spi_transfer(now, 2, if mosi { &out } else { &[] }, if miso { n } else { 0 });

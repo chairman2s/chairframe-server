@@ -125,6 +125,26 @@ forecasts; optionally `location`, `seconds`, `urgent`, `tag` (`weather` by defau
         entity_id: weather.forecast_home
 ```
 
+<a id="the-morning-page"></a>
+`chairframe.update_morning_page`: plans from `calendars` and the forecast from a `weather` entity, for the
+[morning page](morning-page.md) on e-ink frames. One of them is enough. `device`: only for that frame. With this the server needs no calendar
+addresses. The calendars are blue, red, green and black on the page in the order they are listed, with the names they have
+in Home Assistant. If one of them does not answer, nothing is sent, and the action fails: a page without somebody's plans would look like
+a free day. Nothing refreshes: what is sent is on the next page. Call it every hour:
+
+```yaml
+- triggers:
+    - trigger: time_pattern
+      minutes: "10"
+  actions:
+    - action: chairframe.update_morning_page
+      data:
+        calendars:
+          - calendar.emma
+          - calendar.jonas
+        weather: weather.forecast_home
+```
+
 `chairframe.show_sky`: the stars, planets and Moon above the home right now, as through a window facing `direction`
 (`south` by default, `north`, `east`, `west`). Optionally `location`, `seconds`, `urgent`, `tag` (`sky` by default).
 

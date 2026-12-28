@@ -1,0 +1,6 @@
+# Boards whose flash is of the octal kind (32 MB). Without this they would not start.
+esp32:
+  flash_mode: opi
+  framework:
+    advanced:
+      flash_chip: mxic_opi

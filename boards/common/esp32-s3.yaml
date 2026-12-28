@@ -1,0 +1,11 @@
+# The chip in every board here but the Inkplate 6COLOR.
+esp32:
+  variant: esp32s3
+  flash_size: 16MB  # the smallest of them; boards with 32 MB do not need the rest
+  watchdog_timeout: 30s
+  framework:
+    type: esp-idf
+
+psram:
+  mode: octal
+  speed: 80MHz
