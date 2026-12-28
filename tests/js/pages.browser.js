@@ -153,6 +153,55 @@ const TESTS = {
     await until(async () => !(await p.$('.banner')));
     await c.close();
   },
+  async 'what was written about something that is gone can be saved as something new'() {
+    const c = await context(), p = await open(c), d = await today();
+    await p.evaluate((d) => Family.ops([{ coll: 'events', key: 'lone', set: { title: 'Club', start: d + 'T18:00', end: d + 'T19:00', tz: Family.view.settings.tz } }]), d);
+    await until(async () => (await view()).events.some((e) => e.event === 'lone'));
+    await p.evaluate((d) => Family.ops([{ coll: 'overrides', key: 'lone@' + d, set: { notes: 'Bring shoes' } }, { coll: 'overrides', key: 'never@' + d, set: { notes: 'Bring cake' } }, { coll: 'overrides', key: 'never@' + d, set: { start: d + 'T10:00', end: d + 'T11:00' } }]), d);
+    await p.waitForSelector('.refused');
+    const forms = await p.$$('.refused');
+    assert.equal(forms.length, 2, 'a move has nothing to keep');
+    assert.match(await p.innerText('.sheet'), /not on this date any more\. Save it as a new event/);
+    assert.match(await p.innerText('.sheet'), /not there any more\. Save it as a new event/);
+    await p.click('.sheetfoot .main'); // one of them has no name yet
+    for (const f of forms) if (/Bring cake/.test(await f.$$eval('textarea', (l) => l.map((x) => x.value).join()))) await (await f.$('input.bad')).fill('Party');
+    await p.click('.sheetfoot .main');
+    const mine = async () => (await view()).events.filter((e) => /^Bring/.test(e.notes)).map((e) => [e.title, e.start, e.notes].join()).sort();
+    await until(async () => (await mine()).length === 2);
+    assert.deepEqual(await mine(), ['Club,' + d + 'T18:00,Bring shoes', 'Party,' + d + ',Bring cake']);
+    await until(async () => !(await p.$('.banner')));
+    await c.close();
+  },
+  async 'a few seconds of refused requests hold the edits no longer than that'() {
+    const c = await context(), p = await open(c), l = (await view()).lists[0].key, codes = [400, 413, 422];
+    let n = 0, on = true;
+    await p.route('**/api/family/ops', (r) => (on ? r.fulfill({ status: codes[n++ % 3], body: 'no' }) : r.continue()));
+    await p.evaluate((l) => { for (let i = 0; i < 30; i++) Family.ops([{ coll: 'items', key: 'held' + i, set: { list: l, text: 'held ' + i } }]); }, l);
+    await sleep(5000);
+    assert.ok(n < 400, n + ' requests');
+    on = false;
+    await until(async () => (await things()).filter((x) => /^held/.test(x)).length === 30, 6000);
+    await until(async () => !(await p.$('.banner')));
+    await c.close();
+  },
+  async 'a server clock that is put right is followed by a wall that nobody touches'() {
+    const c = await context({ viewport: { width: 1280, height: 800 } });
+    let off = 26;
+    await c.route(/api\/family\/(rev|view|hello)/, async (r) => {
+      const a = await r.fetch({ url: r.request().url().replace('wait=25', 'wait=1') }).catch(() => null), j = a && (await a.json().catch(() => null));
+      if (!j) return r.abort().catch(() => {});
+      const later = (t) => new Date(Date.parse(t + 'Z') + off * 36e5).toISOString().slice(0, 16);
+      j.time += off * 3600;
+      if (j.now) { j.now = later(j.now); j.today = j.now.slice(0, 10); }
+      r.fulfill({ response: a, json: j }).catch(() => {});
+    });
+    const p = await open(c, 'wall'), d = await today(), says = () => p.evaluate(() => [Family.nowLocal().slice(0, 10), Family.view.today]);
+    assert.ok((await says())[0] > d);
+    off = 0;
+    await until(async () => (await says()).every((x) => x === d), 5000);
+    assert.ok((await p.evaluate(() => Family.nowLocal())) >= (await view()).now.slice(0, 15));
+    await c.close();
+  },
   async 'a clock that is wrong, and put right, moves nothing'() {
     const c = await context({ viewport: { width: 1280, height: 800 } }), now = async () => (await view()).now, d = await today();
     await c.addInitScript(() => { window.off = -9 * 864e5; const real = Date.now.bind(Date); Date.now = () => real() + window.off; });

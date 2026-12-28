@@ -8,25 +8,51 @@ const some = (o, ks) => ks.split(' ').reduce((r, k) => { r[k] = o[k]; return r; 
 const by = (a, f) => a.map(f).sort((x, y) => (JSON.stringify(x) < JSON.stringify(y) ? -1 : 1));
 function shown(v) {
   return {
-    events: by(v.events, (e) => some(e, 'id event date repeats title start end all_day people location')),
+    events: by(v.events, (e) => some(e, 'id event date repeats changed title start end all_day people location unsure')),
     chores: v.chores.map((c) => some(c, 'key title person days stars who done every turns part')),
     people: v.people.map((p) => some(p, 'key name color child stars birthday')), rewards: by(v.rewards, (r) => some(r, 'key title cost person')),
     lists: v.lists.map((l) => ({ key: l.key, title: l.title, items: l.items.map((i) => some(i, 'key text done person due shelf')) })),
-    meals: v.meals, recipes: v.recipes, messages: by(v.messages, (m) => some(m, 'key text person until')), countdowns: v.countdowns,
+    meals: v.meals, recipes: v.recipes, messages: by(v.messages, (m) => some(m, 'key text person until')), countdowns: by(v.countdowns, (c) => some(c, 'date event title days people unsure')), // two on one date: the page need not know which is first
     birthdays: Object.keys(v.days).filter((d) => v.days[d].birthdays).sort().map((d) => [d, v.days[d].birthdays])
   };
 }
+/* Who is gone is no one: the server leaves them out, the pages when they draw. */
+function here(v) {
+  const some = (l) => (l || []).filter((p) => v.people.some((q) => q.key === p)), one = (x) => { if (x.person) x.person = some([x.person])[0] || ''; };
+  v.events.concat(v.countdowns).forEach((e) => { e.people = some(e.people); });
+  v.chores.forEach((c) => { c.turns = some(c.turns); one(c); });
+  [v.rewards, v.messages].concat(v.lists.map((l) => l.items)).forEach((l) => l.forEach(one));
+  return shown(v);
+}
+/* What the page is not sure of is shown so (`unsure`), and never left out: that is not held against it. */
+let sure = 0, unsure = 0;
+function certain(got, want, name) {
+  const out = [Object.assign({}, got), Object.assign({}, want)];
+  for (const [k, id] of [['events', 'id'], ['countdowns', 'event']]) {
+    const not = got[k].filter((e) => e.unsure).map((e) => e[id]);
+    out.forEach((v) => { v[k] = v[k].filter((e) => not.indexOf(e[id]) < 0); });
+    sure += out[0][k].length;
+    unsure += not.length;
+  }
+  return out;
+}
 const cases = process.env.GUESS_CASES ? JSON.parse(fs.readFileSync(process.env.GUESS_CASES, 'utf8')) : [];
 for (const c of cases) test('as the server: ' + c.name, () => {
-  const v = copy(c.before);
-  for (const op of c.ops) G.apply(v, copy(op), c.memo || (c.memo = {}));
-  const got = shown(v), want = shown(c.after);
-  if (c.ops.some((o) => o.coll === 'people' && o.delete)) for (const x of [got, want]) { x.chores.forEach((y) => { delete y.turns; delete y.person; }); x.events.forEach((e) => { delete e.people; }); } // the pages leave out who is gone
+  const v = copy(c.before), memo = {}, few = !c.kind;
+  c.ops.forEach((op, i) => { op.id = 'o' + i; });
+  for (const op of c.ops) G.apply(v, copy(op), memo);
+  const [got, want] = certain(here(copy(v)), here(c.after));
   assert.deepEqual(got, want, JSON.stringify(c.ops));
+  if (few) assert.ok(!v.events.some((e) => e.unsure), 'all of this is known');
   const again = copy(c.before); // the whole outbox is laid on each new view
-  for (const op of c.ops) G.apply(again, copy(op), c.memo);
+  for (const op of c.ops) G.apply(again, copy(op), memo);
   assert.deepEqual(shown(again), shown(v));
+  if (c.ops.slice(0, c.half).some((o) => o.coll === 'people' && o.delete)) return; // the server has left them out by then; should they come back, it knows what was theirs
+  const late = copy(c.middle); // the server came back after half of them, and went away again
+  for (const op of c.ops.slice(c.half)) G.apply(late, copy(op), memo);
+  assert.deepEqual(...certain(here(late), here(c.after)));
 });
+if (cases.length > 100) test('the page is sure of nearly all of it', () => { console.log('# sure of ' + sure + ', not of ' + unsure); assert.ok(unsure < sure / 10, unsure + ' of ' + (sure + unsure)); });
 
 const view = () => ({ from: '2026-12-28', to: '2027-01-04', today: '2026-12-30', settings: { week_start: 0 }, people: [{ key: 'p', name: 'P', stars: 5 }], events: [], chores: [], rewards: [], meals: {}, lists: [{ key: 'l', title: 'L', items: [] }], days: {} });
 test('three taps on a reward for all the stars leave none, not less, once the page asks for them', () => {

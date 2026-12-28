@@ -42,8 +42,19 @@ var Family = window.Family || {};
   };
   F.nowLocal = function () { return F.localOf(clock.epoch()); };
 
+  /* `time` in an answer is from when it was given, also when it was waited for. How long it was under way is not known, but it was no longer than it took. */
+  function told(r, began) {
+    var gone = mono() - began, off;
+    if (!r || typeof r.time !== "number") return false;
+    off = r.time * 1000 - clock.epoch();
+    if (clock.told() && off <= 0 && off > -Math.min(gone, 5000)) return false; // only late
+    clock.note(r.time * 1000);
+    return Math.abs(off) > 2000;
+  }
+  F.told = told;
+
   if (!F.request) F.request = function (method, path, body, done, patience) {
-    var r = new XMLHttpRequest(), raw = body && window.Blob && body instanceof Blob, began = mono();
+    var r = new XMLHttpRequest(), raw = body && window.Blob && body instanceof Blob;
     r.open(method, "/api/family" + path);
     r.timeout = patience || (raw ? 90000 : path.indexOf("wait=") > 0 ? 40000 : 10000);
     if (body && !raw) r.setRequestHeader("Content-Type", "application/json");
@@ -51,7 +62,6 @@ var Family = window.Family || {};
     r.onload = function () {
       var j = null;
       try { j = JSON.parse(r.responseText); } catch (e) { /* not ours */ }
-      if (r.status === 200 && j && mono() - began < 3000) clock.note(Date.parse(r.getResponseHeader("Date")) + 500); // an answer that was long under way is no clock
       done(r.status, j);
     };
     r.onerror = r.ontimeout = function () { done(0, null); };
@@ -101,7 +111,7 @@ var Family = window.Family || {};
   /* then(): when there is an answer, or none. */
   F.load = function (from, to, then) {
     if (from) F.window = { from: from, to: to };
-    var mine = ++asked, w = F.window;
+    var mine = ++asked, w = F.window, began = mono();
     if (!w.from) return then && then();
     F.request("GET", "/view?from=" + w.from + "&to=" + w.to, null, function (status, v) {
       var old, off, was = F.offline;
@@ -114,6 +124,7 @@ var Family = window.Family || {};
         if (!was) look(1000);
         return then && then();
       }
+      told(v, began);
       raw = v;
       v.from = w.from; // which days this knows about
       v.to = w.to;
@@ -136,14 +147,20 @@ var Family = window.Family || {};
 
   // ---- sending ----
 
-  var retry = null, most = 50, aside = {};
+  var retry = null, most = 50, aside = {}, holds = {}; // aside: until when, holds: how often it was held
   function held(op) { return aside[op.id] > mono(); }
+  function wake() { // when the first of those that are held may go
+    var first = Infinity;
+    box.all().forEach(function (op) { if (held(op)) first = Math.min(first, aside[op.id]); });
+    clearTimeout(retry);
+    if (first < Infinity) retry = setTimeout(flush, Math.max(100, first - mono()));
+  }
   function flush() {
     clearTimeout(retry);
     if (sending || locked) return;
     box.loose();
     var batch = box.batch(most, held);
-    if (!batch.length) return;
+    if (!batch.length) return wake();
     sending = true;
     F.request("POST", "/ops", { client: F.client, ops: batch }, function (status, r) {
       var what = Outbox.verdict(status, r), a = { done: [], refused: [] };
@@ -152,6 +169,7 @@ var Family = window.Family || {};
       if (what === "answers") a = box.settle(batch, r.results);
       if (a.done.length + a.refused.length) {
         tries = F.unsent = 0;
+        aside = {}; // the server takes edits: what was held may go too
         most = Math.min(50, most * 2);
         a.done.forEach(function (op) { landed.push({ op: op, asked: asked }); });
         F.refused = box.refused();
@@ -162,9 +180,10 @@ var Family = window.Family || {};
       }
       if (what === "split" && batch.length > 1) { most = Math.ceil(batch.length / 2); return flush(); }
       if (what === "split") { // this one alone is too much: it stays here, and the others go on
-        aside[batch[0].id] = mono() + 600000;
+        holds[batch[0].id] = (holds[batch[0].id] || 0) + 1;
+        aside[batch[0].id] = mono() + Math.min(300000, 1000 * Math.pow(2, holds[batch[0].id] - 1));
         F.unsent = status;
-        retry = setTimeout(flush, 600000);
+        wake();
         render();
         if (box.batch(1, held).length) flush();
         return;
@@ -196,7 +215,7 @@ var Family = window.Family || {};
   function look(ms) { clearTimeout(timer); timer = setTimeout(watch, ms); }
   function typing() { var e = document.activeElement; return e && /INPUT|TEXTAREA/.test(e.tagName) && !!e.value; }
   function watch() {
-    var mine = ++turn, lost = F.offline || !raw; // a question that hangs, from before, is not listened to any more
+    var mine = ++turn, began = mono(), lost = F.offline || !raw; // a question that hangs, from before, is not listened to any more
     clearTimeout(timer);
     if (locked) return;
     if (document.hidden) return look(5000);
@@ -206,6 +225,7 @@ var Family = window.Family || {};
       if (status === 200 && r && r.rev !== undefined) {
         if (page && r.page && r.page !== page && !F.busy && !typing() && !box.loose()) { location.reload(); return; }
         page = page || r.page;
+        if (told(r, began) && !lost) { F.load(null, null, function () { look(500); }); return; } // its clock was put right: today may be another day
         if (lost || F.offline || r.rev !== raw.rev) return F.load(null, null, function () { look(F.offline ? RETRY : 500); });
         look(500);
       } else {

@@ -57,7 +57,7 @@
     var list = F.view.countdowns || [];
     if (!list.length) return null;
     return h("div.counts", null, list.map(function (c) {
-      return h("button.count", { "data-nav": "1", onclick: function () { F.find(c.date, c.event); } }, h("b", null, F.daysLeft(c.days)), h("span", null, c.title));
+      return h("button.count" + (c.unsure ? ".unsure" : ""), { "data-nav": "1", onclick: function () { F.find(c.date, c.event); } }, h("b", null, F.daysLeft(c.days)), h("span", null, c.title));
     }));
   };
 

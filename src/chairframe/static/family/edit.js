@@ -199,25 +199,21 @@
       } else if (which === "this_later") {
         if (!s.start) { s.start = e.start; s.end = s.end || e.end; }
         s.end = s.end || e.end;
-        if (delta && s.rrule === undefined) s.rrule = moveRule(e.rrule, delta);
+        if (delta && s.rrule === undefined) {
+          s.rrule = Guess.move(e.rrule, F.day(e.start), F.day(s.start));
+          if (s.rrule === undefined) delete s.rrule; // one that the page cannot move: the server does
+        }
         F.ops([{ coll: "events", key: e.event, split: e.date, to: F.id(), set: s }]);
       } else F.ops([{ coll: "events", key: e.event, occurrence: e.date, set: s }]); // the server moves the first date as far as this one moved
       if (done) done();
     }
   };
-  function moveRule(rule, delta) { // weekly on other days of the week
-    return (rule || "").replace(/BYDAY=([A-Z,]+)/, function (_, l) {
-      return "BYDAY=" + l.split(",").map(function (x) { return DAYS[(DAYS.indexOf(x) + delta % 7 + 7) % 7]; }).join(",");
-    });
-  }
-  F.moveRule = moveRule;
-
   F.removeEvent = function (e, done) {
     function gone() { if (done) done(); F.toast(t("deleted", { t: e.title }), F.undoDelete ? undo : null); }
     var undo;
     if (!e.repeats) {
       F.ops([{ coll: "events", key: e.event, "delete": true }]);
-      undo = function () { F.ops([{ coll: "events", key: e.event, set: { title: e.title } }]); };
+      undo = function () { F.ops([{ coll: "events", key: e.event, set: {} }]); };
       F.undoDelete = true;
       return gone();
     }
@@ -230,7 +226,7 @@
         undo = null;
       } else {
         F.ops([{ coll: "events", key: e.event, "delete": true }]);
-        undo = function () { F.ops([{ coll: "events", key: e.event, set: { title: e.title } }]); };
+        undo = function () { F.ops([{ coll: "events", key: e.event, set: {} }]); };
       }
       F.undoDelete = !!undo;
       gone();

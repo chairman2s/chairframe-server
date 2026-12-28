@@ -13,7 +13,7 @@
     return [F.banner(), h("div.tvweek", null, days), F.tvBoard ? F.tvBoard() : null, h("main.tv", null,
       h("div.tvmain", null, h("h1", null, d === v.today ? t("today") + ", " + F.mid(d) : F.long(d)), F.holiday(d), F.birthdays(d),
         h("div.tvevs", { "data-scroll": "tv" }, evs.length ? evs.map(function (e) {
-          return h("button.tvev" + (F.isPast(e) ? ".gone" : ""), { "data-nav": "1", "data-tv": e.id, "data-k": "e:" + e.id, onclick: function () { detail(e); } }, h("i.mark", { style: F.paintEvent(e) }), h("span.time", null, F.when(e, d)), h("span.title", null, e.title),
+          return h("button.tvev" + (F.isPast(e) ? ".gone" : "") + (e.unsure ? ".unsure" : ""), { "data-nav": "1", "data-tv": e.id, "data-k": "e:" + e.id, onclick: function () { detail(e); } }, h("i.mark", { style: F.paintEvent(e) }), h("span.time", null, F.when(e, d)), h("span.title", null, e.title),
             h("span.names", null, F.people(F.owners(e)).map(function (p) { return p.name; }).join(", ")));
         }) : h("p.nothing", null, F.knows(d) ? t("nothing") : t("not_known")))),
       h("aside", null, h("div.tvclock", { id: "clock" }, F.time(F.nowLocal())),

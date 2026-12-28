@@ -54,9 +54,9 @@
 
   function card(e, d) {
     var ps = people(F.owners(e)), past = F.isPast(e);
-    return h("button.ev" + (e.all_day ? ".whole" : "") + (past ? ".past" : "") + (F.isHit(e) ? ".hit" : ""), {
+    return h("button.ev" + (e.all_day ? ".whole" : "") + (past ? ".past" : "") + (F.isHit(e) ? ".hit" : "") + (e.unsure ? ".unsure" : ""), {
       style: past ? "box-shadow:inset 0 0 0 2px " + F.colour(e) : F.paintEvent(e), "data-nav": "1", "data-ev": e.feed ? null : e.id, "data-day": d,
-      "aria-label": e.title + ", " + F.when(e, d) + (ps.length ? ", " + ps.map(function (p) { return p.name; }).join(", ") : ""),
+      "aria-label": e.title + ", " + F.when(e, d) + (ps.length ? ", " + ps.map(function (p) { return p.name; }).join(", ") : "") + (e.unsure ? ", " + t("not_sure") : ""),
       onclick: function () { F.editEvent(e); }
     },
     h("span.top", null, h("span.time", null, e.all_day ? null : F.when(e, d)),

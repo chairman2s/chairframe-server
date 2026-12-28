@@ -69,6 +69,7 @@
       if (status === 200 && r && !r.set_up) return F.setup();
       if (status === 200 && r && !r.known) return F.locked();
       var today = r && r.today || F.day(F.nowLocal()), w;
+      F.told(r, F.mono());
       if (r && r.week_start !== undefined) F.weekStartsOn = r.week_start;
       if (!S.day) S.day = today;
       w = F.range(S.day, today);

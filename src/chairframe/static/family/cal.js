@@ -75,7 +75,7 @@
   function said(d, n) { return F.long(d) + (n ? ", " + (n === 1 ? t("one_event") : t("n_events", { n: n })) : ""); }
   function line(e, d, more) {
     var past = F.isPast(e) || d < F.view.today;
-    return h("span.mev" + (e.all_day ? ".whole" : "") + (past ? ".past" : "") + (more || ""), { style: past ? "border-color:" + F.colour(e) : F.paintEvent(e) }, more && more.indexOf("on") > 0 ? "\u00a0" : [e.all_day || F.day(e.start) !== d ? null : h("i", null, F.time(e.start)), e.title]);
+    return h("span.mev" + (e.all_day ? ".whole" : "") + (past ? ".past" : "") + (e.unsure ? ".unsure" : "") + (more || ""), { style: past ? "border-color:" + F.colour(e) : F.paintEvent(e) }, more && more.indexOf("on") > 0 ? "\u00a0" : [e.all_day || F.day(e.start) !== d ? null : h("i", null, F.time(e.start)), e.title]);
   }
   /* What lasts several days keeps the same line in the whole week, so that it is seen as one. */
   function monthWeek(from) {

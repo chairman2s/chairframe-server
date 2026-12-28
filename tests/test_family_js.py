@@ -1,9 +1,10 @@
 """Runs the tests of the pages' own scripts (tests/js/) with Node, where there is one."""
 
 import ast
+import contextlib
+import itertools
 import json
 import os
-import random
 import re
 import shutil
 import subprocess
@@ -89,6 +90,19 @@ def test_the_pages_know_the_words_of_the_server():
     said = {x.rstrip(".") for x in _said()}
     assert [x for x in texts if re.sub(r"\{\w\}", "{}", x).rstrip(".") not in said] == []
     assert [x for x in codes if x not in said and not x.startswith("deleted_")] == []
+
+
+def test_the_pages_know_every_code_an_edit_can_be_refused_with():
+    """From the table in docs/family.md, and from the server itself."""
+    docs = (Path(__file__).parents[1] / "docs/family.md").read_text()
+    table = docs.split("### What an op can be refused for")[1].split("## What the pages read")[0]
+    codes = {c for row in re.findall(r"^\| (`.+?) \|", table, re.M) for c in re.findall(r"`(\w+)`", row)} - {"code"}
+    page = (Path(fields.__file__).parent.parent / "static/family/trouble.js").read_text()
+    known = set(re.findall(r"\be_(\w+): \[", page)) | set(
+        re.findall(r'"(\w+)"', re.search(r"ODD = \[(.+?)\]", page)[1])
+    )
+    assert len(codes) > 30
+    assert codes - known == {"damaged"}
 
 
 # ---- what an edit will look like, against what the server makes of it ----
@@ -315,80 +329,96 @@ def _view(store):
     return View(store, lambda: NOW).read(FROM, TO) | {"from": FROM.isoformat(), "to": TO.isoformat()}
 
 
-def _compared(tmp_path, cases):
-    out = []
-    for i, (name, ops) in enumerate(cases.items()):
-        store = Store(tmp_path / f"{i}.sqlite3", durable=False, clock=lambda: NOW)
-        try:
-            assert not [a for a in store.apply("start", START, tz="Europe/Oslo") if "error" in a]
-            before = _view(store)
-            answers = store.apply("start", ops, tz="Europe/Oslo")
-            assert not [a for a in answers if "error" in a], (name, answers)
-            out.append({"name": name, "before": before, "ops": ops, "after": _view(store)})
-        finally:
-            store.close()
+LINKED = [  # as they come from other calendars: rules and time zones the pages do not make
+    _set(
+        "events",
+        "far",
+        title="Call",
+        start="2026-12-07T14:00",
+        end="2026-12-07T15:00",
+        rrule=WEEKLY + "MO,TH",
+        tz="America/New_York",
+    ),
+    _set(
+        "events", "ten", title="Pills", start="2026-12-27", end="2026-12-28", all_day=True, rrule="FREQ=DAILY;COUNT=5"
+    ),
+    _set(
+        "events",
+        "fifth",
+        title="Club",
+        start="2026-09-30T19:00",
+        end="2026-09-30T20:00",
+        rrule="FREQ=MONTHLY;BYDAY=5WE",
+        tz="Europe/Oslo",
+    ),
+]
+
+
+def _edits(cases):
+    """What somebody could do on a page that shows these views, without the server (tests/js/guess.random.js)."""
+    done = subprocess.run(
+        [NODE, str(JS / "guess.random.js")],
+        input=json.dumps(cases),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    return json.loads(done.stdout)
+
+
+def _home(path, more=()):
+    path.mkdir()  # its copies are beside it
+    ticks = itertools.count()
+    store = Store(path / "family.sqlite3", durable=False, clock=lambda: NOW + next(ticks) / 1000)
+    assert not [a for a in store.apply("start", [*START, *more]) if "error" in a]
+    return store
+
+
+def _after(store, case):
+    """With what the server makes of the edits, and of the first half of them."""
+    ops, half = case["ops"], len(case["ops"]) // 2
+    answers = store.apply("start", ops[:half], tz="Europe/Oslo")
+    middle = _view(store)
+    answers += store.apply("start", ops[half:], tz="Europe/Oslo")
+    # A date that was only guessed at may not be there: then nothing is done, and the page is told.
+    assert not [a for a in answers if "error" in a and a["code"] != "no_date"], (case, answers)
+    return case | {"half": half, "middle": middle, "after": _view(store)}
+
+
+def _same(tmp_path, cases):
     path = tmp_path / "cases.json"
-    path.write_text(json.dumps(out))
+    path.write_text(json.dumps(cases))
     said = run("guess", GUESS_CASES=str(path))
     assert said.count("ok ") > len(cases)
 
 
 @needs_node
 def test_a_guess_is_what_the_server_makes_of_it(tmp_path):
-    _compared(tmp_path, CASES)
+    cases = []
+    for i, (name, ops) in enumerate(CASES.items()):
+        with contextlib.closing(_home(tmp_path / f"{i}")) as store:
+            cases.append(_after(store, {"name": name, "before": _view(store), "ops": ops}))
+    _same(tmp_path, cases)
 
 
 @needs_node
-def test_guesses_after_many_edits(tmp_path):
-    """Edits as the pages make them, one after the other while the server is away."""
-    cases = {}
-    for seed in range(40):
-        rnd, ops, made = random.Random(seed), [], []
-        for n in range(6):
-            day = f"2026-12-{rnd.randint(28, 31)}"
-            kind = rnd.choice(["event", "event", "chore", "tick", "item", "title", "delete", "back", "meal"])
-            if kind == "event":
-                made.append(f"n{n}")
-                rule = rnd.choice(["", "FREQ=DAILY", "FREQ=DAILY;INTERVAL=3", WEEKLY + "MO,WE,SA"])
-                hour = rnd.randint(8, 20)
-                if "BYDAY" in rule:
-                    day = "2026-12-30"
-                ops.append(
-                    _set(
-                        "events",
-                        f"n{n}",
-                        title=f"E{n}",
-                        start=f"{day}T{hour:02}:00",
-                        end=f"{day}T{hour + 1:02}:00",
-                        rrule=rule,
-                        tz="Europe/Oslo",
-                    )
-                )
-            elif kind == "chore":
-                ops.append(
-                    _set(
-                        "chores",
-                        f"c{n}",
-                        title="C",
-                        person=rnd.choice(["", "ida"]),
-                        days=rnd.sample(range(7), 2),
-                        stars=1,
-                        every=rnd.randint(1, 3),
-                        order=n,
-                        from_=day,
-                    )
-                )
-            elif kind == "tick":
-                ops.append(_set("done", f"bins@{day}", person=rnd.choice(["ida", "per"]), stars=1))
-            elif kind == "item":
-                ops.append(_set("items", f"i{n}", list=rnd.choice(["shop", "todo"]), text=f"I{n}", order=n + 2))
-            elif kind == "meal":
-                ops.append(_set("meals", day, title=f"M{n}", notes="", shopping=[]))
-            elif made and kind == "title":
-                ops.append(_set("events", rnd.choice(made), title=f"T{n}", people=["ida"]))
-            elif made and kind == "delete":
-                ops.append(_gone("events", made[-1]))
-            elif made:
-                ops.append(_set("events", made[-1], title=f"T{n}"))
-        cases[f"seed {seed}"] = ops
-    _compared(tmp_path, cases)
+@pytest.mark.parametrize(("kind", "homes"), [("events", 100), ("home", 60)])
+def test_guesses_after_many_edits(tmp_path, kind, homes):
+    """Edits as the pages offer them, one after the other while the server is away; then again on what came of them.
+    What the page is not sure of it must say so (`unsure`), and that is not to be much."""
+    homes = int(os.environ.get("GUESS_HOMES", homes))
+    stores = [_home(tmp_path / f"{i}", LINKED if i % 3 == 0 else ()) for i in range(homes)]
+    try:
+        cases = []
+        for turn in range(2):
+            new = [
+                {"name": f"{kind} {i}", "kind": kind, "seed": i, "before": _view(stores[i % homes])}
+                for i in range(turn * homes, (turn + 1) * homes)
+            ]
+            for store, case, ops in zip(stores, new, _edits(new), strict=True):
+                cases.append(_after(store, case | {"ops": ops}))
+    finally:
+        for store in stores:
+            store.close()
+    _same(tmp_path, cases)

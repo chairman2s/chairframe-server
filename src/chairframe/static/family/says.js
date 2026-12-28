@@ -7,7 +7,7 @@
     damaged: "Filen til kalenderen er skadet. Den er tatt vare på, og ingenting skrives til den.", empty: "Filen til kalenderen er tom eller borte, men det finnes kopier fra før.", unavailable: "Kalenderen kan ikke åpnes akkurat nå. Serverens logg sier hvorfor.",
     events: ["1 avtale er ikke oppdatert der.", "{n} avtaler er ikke oppdatert der."], away: "Kalenderen svarte ikke. Prøver igjen av seg selv.", fault: "Noe gikk galt på hjemmeserveren. Prøver igjen av seg selv.", login: "Du må logge inn på nytt.",
     deleted_there: "{n} av {of} avtaler er slettet i den kalenderen. Stemmer det?", deleted_here: "{n} av {of} avtaler er slettet her. Stemmer det?", check: "En eldre kopi av kalenderen er lagt inn her. Skal avtaler som ikke er med i den, slettes?",
-    stars: "Ikke nok stjerner: {have} av {cost}."
+    stars: "Ikke nok stjerner: {have} av {cost}.", gone: "Det dette hører til, finnes ikke lenger.", no_date: "Avtalen er ikke på denne datoen lenger."
   };
   var AGAIN = " Trying again by itself.", TEXTS = {
     // letting in, and saving
