@@ -8,14 +8,13 @@ const STATUS = {
     ["A touch screen on a wall, and two or three families", "For the one-week run on 1 GB of memory, and for timing a first setup without help."]
   ],
   next: [
-    "Reminders to phones, and the calendar, lists and stars in Home Assistant",
     "Sync that never loses or doubles an event",
     "School notes with a month grid"
   ],
   checks: [
     ["This page on wall, phone, TV and e-ink", true, "Opened and used in a desktop browser at each size. Not yet on a real frame, TV or e-ink panel."],
     ["The two sample notes", true, "All dates found, and nothing saved before a yes."],
-    ["103 hidden school notes, no wrong date shown as certain", false, "Not passed. In the first round a separate tester found 12 wrong dates shown as certain in typed text and 4 in photos. The reader has been corrected, and the tester is trying it again with new notes too. You still confirm every date before it is saved. The notes are made up, 40 of them after published wording, so they do not replace real ones."],
+    ["165 hidden school notes, no wrong date shown as certain", false, "Not passed after two rounds. On the first 103 notes, wrong dates shown as certain fell from 16 to 5. On 62 new notes there were 9, so the reader still trusts itself too much, and that is being changed. You confirm every date before it is saved. The notes are made up, so they do not replace real ones."],
     ["100,000 edits at the same time, identical everywhere", false, "Not passed. A separate tester is running it against stand-ins for the three services and still finds lost and doubled events, which are being fixed."],
     ["A new family set up in under five minutes", false, "A script has gone through the first start and let a phone in, on the real server. Installing the server is not timed, and no family has tried it."],
     ["A week on a real frame with 1 GB of memory", false, "Needs your frame."]
