@@ -8,7 +8,7 @@ body{display:flex;flex-direction:column}#app{flex:1 1 0;min-height:0;height:auto
 .look{display:flex;margin-left:16px;background:var(--field);border-radius:22px;flex:none}.look button{height:44px;padding:0 13px;border-radius:22px;font-weight:600;color:var(--soft)}.look button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
 .find{margin-left:8px}.chips{min-width:0}.chip .ini{display:none}
 .slim .chip .all,.phone .chip .all{display:none}.slim .chip .ini,.phone .chip .ini{display:inline}
-.slim .chip,.phone .chip{width:44px;height:44px;line-height:44px;border-radius:22px;padding:0;text-align:center;flex:none}.slim .chip.hollow,.phone .chip.hollow{line-height:40px}
+.slim header .chip,.phone header .chip{width:44px;height:44px;line-height:44px;border-radius:22px;padding:0;text-align:center;flex:none}.slim header .chip.hollow,.phone header .chip.hollow{line-height:40px}
 .faded{-webkit-mask-image:linear-gradient(90deg,#000 80%,transparent);mask-image:linear-gradient(90deg,#000 80%,transparent)}@media (max-width:380px){#app.phone header{padding-left:10px;padding-right:10px}#app.phone .look button{padding:0 5px;font-size:15px}#app.phone .look{margin-right:4px}#app.phone header .chip{margin-left:2px}#app.phone header .chip:first-child{margin-left:0}}.slim .chips{overflow-x:auto}.slim .chip{margin-left:4px!important}
 
 /* what a day is */
@@ -95,4 +95,4 @@ aside .marks{flex:none;margin-bottom:8px}aside .wx{font-size:20px;padding-bottom
 /* tv */
 .tvday{min-width:0}.tvev.gone .title,.tvev.gone .names{opacity:.7}.tvev.gone:focus span{opacity:1}.tvday .wx{font-size:2.6vh;padding:.9vh 0 0}.tvday .wx b{font-size:2.8vh;margin:0 .6vw 0 0}.tvday .wx .icon{width:3.4vh;height:3.4vh;margin-right:.4vw}.tvday .wx .mm{display:none}.tvday.on .wx i{color:inherit}
 .tvmain .holiday,.tvmain .bday{font-size:4vh;padding:0 0 1.6vh;flex:none}.tvmain .bday .tag{width:5.4vh;height:5.4vh;border-radius:50%}.tvmain .bday .tag .icon{width:3.4vh;height:3.4vh}
-.tv aside{display:flex;flex-direction:column;margin-bottom:2vh;overflow:hidden}.tv aside>*{flex:none}.tv aside ul:not(.tvcounts){flex:0 1 auto;min-height:0;overflow:hidden}.tv li{line-height:1.2}.tv li.done{opacity:1;color:var(--soft)}.tv li.done .tag{text-decoration:none;display:inline-block}.tvcounts{margin-top:3vh}.tvcounts b{margin-right:1vw;white-space:nowrap}
+.tv aside{display:flex;flex-direction:column;margin-bottom:2vh;overflow:hidden}.tv aside>*{flex:none}.tv aside .tvtodo{flex:0 1 auto}.tv li{line-height:1.2}.tv li.done{opacity:1;color:var(--soft)}.tv li.done .tag{text-decoration:none;display:inline-block}.tvcounts{margin-top:3vh}.tvcounts b{margin-right:1vw;white-space:nowrap}

@@ -7,6 +7,7 @@ var Family = window.Family || {};
   F.view = null;
   F.offline = false; // no answer from the calendar; F.status is what came instead, 0: nothing
   F.status = 0;
+  F.trouble = null; // what the server says is wrong with the calendar itself: { code, detail, known, copies }
   F.unsent = 0; // the server answers, but did not take the edits: its status
   F.onview = function () {};
   F.onfail = function () {}; // an edit the server refused: { op, error, code, args }
@@ -87,8 +88,10 @@ var Family = window.Family || {};
     return out;
   };
 
-  function away(status) {
-    var news = !F.offline || F.status !== status;
+  function wrong(status, r) { return status === 503 && r && typeof r.code === "string" && r.code ? r : null; }
+  function away(status, r) {
+    var now = wrong(status, r), news = !F.offline || F.status !== status || JSON.stringify(now) !== JSON.stringify(F.trouble);
+    F.trouble = now;
     F.offline = true;
     F.status = status;
     if (news) render();
@@ -106,8 +109,8 @@ var Family = window.Family || {};
       if (status === 401) return lock();
       if (status !== 200 || !v || !v.settings) {
         if (!raw && (old = get(CACHE)) && old.settings) { raw = old; text = JSON.stringify(old); }
-        if (raw) { away(status); if (was) render(); } // the days asked for may be others
-        else { F.offline = true; F.onview(null); }
+        if (raw) { away(status, v); if (was) render(); } // the days asked for may be others
+        else { F.offline = true; F.trouble = wrong(status, v); F.onview(null); }
         if (!was) look(1000);
         return then && then();
       }
@@ -124,6 +127,7 @@ var Family = window.Family || {};
       if (v.today >= w.from && v.today < w.to) put(CACHE, v); // after a power cut with the server away: today, not some week in March
       landed = landed.filter(function (l) { return l.asked >= mine; });
       F.offline = false;
+      F.trouble = null;
       if (was) { tries = probes = 0; flush(); }
       render();
       if (then) then();
@@ -166,7 +170,8 @@ var Family = window.Family || {};
         return;
       }
       if (status === 200) status = 502; // an answer, but not from the calendar
-      if (status) { F.unsent = status; render(); }
+      if (wrong(status, r)) { away(status, r); look(1000); }
+      else if (status) { F.unsent = status; render(); }
       else if (!F.offline) { away(0); look(1000); }
       retry = setTimeout(flush, Math.min(5000, 1000 * Math.pow(2, tries++)));
     });
@@ -204,7 +209,7 @@ var Family = window.Family || {};
         if (lost || F.offline || r.rev !== raw.rev) return F.load(null, null, function () { look(F.offline ? RETRY : 500); });
         look(500);
       } else {
-        if (raw) away(status);
+        if (raw) away(status, r);
         look(RETRY);
       }
     }, lost ? (++probes % 4 ? 3000 : 10000) : 0); // briefly, so that it is seen soon that the server is back; now and then with more patience

@@ -30,7 +30,7 @@
   function account(a) {
     return h("button.row.account", { "data-nav": "1", onclick: function () { if (F.account) F.account(a); } },
       h("i.dot." + (a.state === "ok" ? "ok" : "bad")), h("span", null, a.name, h("small", null, (SERVICE[a.service] || a.service) + " · " + (a.state === "ok" ? t("synced") : a.state === "login" ? t("login_again") : t("trouble")) +
-        (a.synced_at ? " · " + t("last_sync", { t: clock(a.synced_at) }) : "")), a.problem ? h("small.wrong", null, a.problem) : null));
+        (a.synced_at ? " · " + t("last_sync", { t: clock(a.synced_at) }) : "")), a.problem ? h("small.wrong", null, F.said(a)) : null));
   }
   F.phoneCode = function () {
     var box = h("div.qr");
@@ -46,7 +46,7 @@
   function letIn() {
     var code = h("input", { id: "code", "data-nav": "1", autocomplete: "off", autocapitalize: "characters", maxlength: 12 }), state = h("p.wrong", { role: "alert" });
     var s = F.sheet(t("let_in"), [h("label.field", null, h("span", null, t("code")), code), state], [h("button.act.main", { "data-nav": "1", onclick: function () {
-      F.request("POST", "/let-in", { code: code.value.trim() }, function (status, r) { if (status === 200) { s.close(); F.toast(t("done")); } else state.textContent = (r && r.detail) || t("no_server"); });
+      F.request("POST", "/let-in", { code: code.value.trim() }, function (status, r) { if (status === 200) { s.close(); F.toast(t("done")); } else state.textContent = F.said(r, "no_server"); });
     } }, t("let_in"))], { focus: "#code" });
   }
   function devices() {
@@ -54,7 +54,7 @@
     F.request("GET", "/devices", null, function (status, r) {
       box.innerHTML = "";
       (r && r.devices || []).forEach(function (d) {
-        box.appendChild(h("div.row", null, h("span", null, d.name || "?", d.me ? h("small", null, t("this_one")) : null), d.me ? null : h("button.act.kill", { "data-nav": "1", onclick: function () {
+        box.appendChild(h("div.row", null, h("span", null, d.name ? F.device(d.name) : "?", d.me ? h("small", null, t("this_one")) : null), d.me ? null : h("button.act.kill", { "data-nav": "1", onclick: function () {
           F.request("DELETE", "/devices/" + encodeURIComponent(d.id), null, function () { s.close(); devices(); });
         } }, t("take_out"))));
       });
@@ -87,7 +87,7 @@
       F.request("POST", "/setup", { name: "", tz: tz, lang: F.lang, week_start: /^en-US/.test(navigator.language) ? 6 : 0, people: folk, device: S.screen }, function (status, r) {
         go.disabled = false;
         if (status === 200) F.boot();
-        else wrong.textContent = (r && r.detail) || t("no_server");
+        else wrong.textContent = F.said(r, "no_server");
       });
     } }, t("start"));
     app.className = "welcome";
@@ -97,19 +97,23 @@
     rows[0].input.focus();
   };
   F.locked = function () {
-    var app = document.getElementById("app"), code = h("strong.code", null, "·····");
+    var app = document.getElementById("app"), code = h("strong.code", null, "·····"), state = h("p", { role: "status" });
     app.className = "welcome";
     app.innerHTML = "";
-    app.appendChild(h("div.first", null, h("h1", null, t("locked")), h("p", null, t("locked_text")), code));
+    app.appendChild(h("div.first", null, h("h1", null, t("locked")), h("p", null, t("locked_text")), code, state));
+    function said(status, r) { state.textContent = status === 0 ? t("no_server") : status >= 400 && status !== 404 ? F.said(r, "no_server") + (status === 503 && r && (r.code === "damaged" || r.code === "empty") ? " " + t("ask_other") : "") : ""; }
     function ask() {
       F.request("POST", "/ask", { name: S.screen }, function (status, r) {
-        if (status !== 200 || !r) return setTimeout(ask, 10000);
+        said(status, r);
+        if (status === 409) return F.boot(); // nobody has set the calendar up any more
+        if (status !== 200 || !r) { code.textContent = "·····"; return setTimeout(ask, 10000); }
         code.textContent = r.ask;
         (function poll() {
           setTimeout(function () {
             F.request("GET", "/ask/" + r.ask, null, function (status, a) {
+              said(status, a);
               if (status === 200 && a && a.known) return F.boot();
-              if (status === 404 || status === 410) return ask();
+              if (status === 404 || status === 410 || status === 503) return ask(); // the code is worth nothing any more
               poll();
             });
           }, 3000);

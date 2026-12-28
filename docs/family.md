@@ -65,7 +65,7 @@ in place. An override whose date the pattern no longer has is dormant: kept, not
 ```
 
 → `{"rev": 415, "results": [{"id": "k3j9…", "rev": 413}, …]}`. An op that cannot be applied gives `{"id", "error"}` and the others still count.
-`error` is in English. Where a page can say more, `code` and `code_args` say it too. There is one so far: `"stars"` with `{"have": 3, "cost": 5}`.
+`error` is in English; `code` and `code_args` say the same for a page with its own words: [the list](#what-an-op-can-be-refused-for).
 
 - The server's order decides. An op's `id` is remembered, so a repeated one does nothing and gives its first answer.
 - `set` changes only the fields it names. Two people changing different fields both get their way; for the same field the
@@ -93,8 +93,33 @@ in place. An override whose date the pattern no longer has is dormant: kept, not
 - At most 1,000 ops in a request. **Only a result for an op says that it was taken or refused.** After any other answer, or none, send the same again: 404 or 403 may come from
   a server without its calendar, or from something else at its address. 401: wait until the device is let in again. 400, 413 or 422: send fewer at a time.
 
-`GET /api/family/rev` → `{"rev": 415, "page": "<version of the page>"}`. Cheap; pages ask every 3 s. With `?after=415&wait=25` it
+`GET /api/family/rev` → `{"rev": 415, "time": 1798466400.0, "page": "<version of the page>"}`. Cheap; pages ask every 3 s. With `?after=415&wait=25` it
 answers as soon as there is something newer, or after 25 s.
+
+### What an op can be refused for
+
+`{"id": "k3j9…", "error": "title: is too long", "code": "too_long", "code_args": {"field": "title", "max": 300}}`. `field` is the field it is about, or the part of the op; one inside another is `place.lat`.
+
+| `code` | `code_args` besides `field` | |
+|---|---|---|
+| `text`, `flag`, `number`, `date`, `time`, `key`, `link`, `color`, `place`, `object` | | is not one |
+| `empty`, `missing` | | |
+| `too_long`, `list` | `max` | too many letters; not a list, or too many in it |
+| `whole_number`, `range` | `min`, `max` | |
+| `one_of` | `allowed` | |
+| `zone`, `rule` | | no such time zone; a repetition we cannot follow (`error` says why) |
+| `end_first`, `end_kind` | | the end is before the start; one is a date and the other a time |
+| `end_far` | `max` (days) | |
+| `series_only` | | `rrule` or `tz` of a single date |
+| `name`, `unkept` | | a field name we cannot take; something JSON cannot hold |
+| `too_big` | `max` (bytes) | the whole record |
+| `kind` | | no such `coll` |
+| `revision` | | `base` |
+| `both`, `nothing`, `events_only` | no `field` | `set` with `delete`; neither; `split` or `occurrence` of something else than an event |
+| `gone`, `there_already` | | no such event; `to` is taken |
+| `no_repeat`, `no_later` | | `split` of a single event, or after the last date |
+| `stars` | `have`, `cost`, no `field` | |
+| `damaged` | no `field` | only in the log |
 
 ## What the pages read
 
@@ -102,7 +127,7 @@ answers as soon as there is something newer, or after 25 s.
 
 ```json
 {
-  "rev": 415, "now": "2026-12-28T14:03", "today": "2026-12-28",
+  "rev": 415, "time": 1798462980.0, "now": "2026-12-28T14:03", "today": "2026-12-28",
   "settings": {"name": "", "tz": "Europe/Oslo", "lang": "en", "week_start": 0},
   "people": [{"key": "p1", "name": "Ida", "color": "#d6336c", "child": false, "stars": 0}],
   "events": [{"id": "e1@2026-12-29", "event": "e1", "date": "2026-12-29", "repeats": true, "rrule": "FREQ=WEEKLY", "changed": false,
@@ -116,10 +141,24 @@ answers as soon as there is something newer, or after 25 s.
 }
 ```
 
+`time`, here, in `/rev` and in `/hello`, is the server's clock in Unix seconds.
+
 `events` are occurrences, sorted by start; `start` and `end` are in the household's time zone whatever the event's own is. For a
 single event `id` and `event` are the same and `date` is `null`. `stars` is what a person has earned and not spent.
 Events also have their own `tz`; people, chores, lists and items their `order`; chores `from` and `until`. `UNTIL` in `rrule` is given as the last
 date on the wall clock (`UNTIL=20270309T235959`), not in UTC. A person who is gone is left out of `people` of an event, and a chore of theirs is anyone's.
+
+### The nights the clocks change
+
+An event is from one moment to another, and that is what counts. Its times are what the clock on the wall shows then, in its own zone:
+
+1. **A time that comes twice is the first of the two**, unless the record's `second` names it: `["start"]`, `["end"]` or both. An end that would else be before the start is the second, also when nobody said so.
+2. **A start that is skipped** (02:30 in March) is as much later, and the end with it. An end alone that is skipped is as much later. The record keeps what was said.
+3. **The end shown is never before the start.** Where the clock would say so, the end is the start and the length: 02:30 to the second 02:00 shows as 02:30–03:00.
+4. **The length shown is the real one.** Where the two times do not say it, the event has `minutes`: 01:00–06:00 in October is 360. Without `minutes`, it is what the times say.
+
+`second` goes when someone names another time, and is only kept for a time that does come twice. A series has none, since its times are for every date; its single dates can. Naming the times again just as they were
+shown changes nothing, so what a linked calendar said stays exactly as it was. A calendar's adapter has to hand over `second` from the offset it gets, and send a time with its offset, or in UTC, when `second` names it.
 
 ## Sync
 
@@ -243,7 +282,7 @@ not `application/json` or a picture (415), and any request for a name that a str
 
 | Under `/api/family` | | Without the cookie |
 |---|---|---|
-| `GET /hello` | `{"set_up", "known", "page", "today", "week_start"}` (the last two when set up) | yes |
+| `GET /hello` | `{"set_up", "known", "time", "page", "today", "week_start"}` (the last two when set up) | yes |
 | `POST /setup` | `{name, tz, lang, week_start, people: [{name, color, child}], device}`; makes a shopping list too. The same again within 10 minutes is let in; else 409 | yes |
 | `POST /ask` | `{name}` → `{"ask": "<code>"}` | yes |
 | `GET /ask/<code>` | `{"known": false}`; once let in `true`, with the cookie. 404: ask again | yes |
@@ -317,6 +356,11 @@ in its place and runs the same files.
 are there; the ids make repeats harmless. One leaves only with the server's result for it. When there is no room to keep one, the page says so, asks before it closes, and sends it from memory.
 One the server refuses moves to `family.no.<id>`, and a sheet shows all that was written, with the field that is wrong, to put right and save again (`trouble.js`).
 What an input lets in is what `fields.py` takes (`limits.js`, compared by a test).
+
+**What the server says** is in English. `says.js` has the Norwegian for each code and each text a page can get; `tests/test_family_js.py` finds every one of them in the server, so a text
+that is changed there must be changed here too. What it does not know is shown as the server wrote it.
+
+**A damaged calendar:** an open page shows what it had, says what is wrong, and lets a screen that was let in go back to a copy. One that was not let in is told where that can be done.
 
 **With the server away** a page shows what it had with the edits on top (`guess.js`), says so, and asks every 2.5 s whether it is back. `tests/test_family_js.py` compares what the page guesses
 with what the server makes of the same edits. A reward's stars go at once, so it is not taken twice.

@@ -50,6 +50,9 @@ class View:
         self._countdown: tuple[Any, list[dict[str, Any]]] = (None, [])
         self._fed: tuple[Any, dict[tuple[date, date], list[dict[str, Any]]]] = (None, {})
 
+    def time(self) -> float:
+        return self._clock()
+
     def now(self) -> datetime:
         """The household's wall clock."""
         tz = recur.zone(self._store.settings()["tz"])
@@ -64,6 +67,7 @@ class View:
             today = now.date()
             return {
                 "rev": store.rev,
+                "time": self.time(),
                 "now": now.isoformat(timespec="minutes"),
                 "today": today.isoformat(),
                 "settings": {k: settings[k] for k in SETTINGS},
@@ -415,6 +419,8 @@ def _shown(key: str, common: dict[str, Any], occ: recur.Occurrence) -> dict[str,
         "end": recur.show(occ.end, occ.all_day),
         "all_day": occ.all_day,
     }
+    if occ.minutes is not None:
+        out["minutes"] = occ.minutes
     for name in ("title", "location", "notes", "people", "remind", "countdown"):
         if name in occ.change:
             out[name] = occ.change[name]

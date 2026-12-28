@@ -8,7 +8,7 @@
     days_left: ["{n} days", "{n} dager"], countdown: ["Count down the days to it", "Tell ned dagene til den"],
     remind: ["Remind us", "Minn oss på det"], at_start: ["When it starts", "Når den starter"], min_before: ["{n} min before", "{n} min før"], hour_before: ["1 hour before", "1 time før"], hours_before: ["{n} hours before", "{n} timer før"],
     day_before: ["1 day before", "1 dag før"], days_before: ["{n} days before", "{n} dager før"], week_before: ["1 week before", "1 uke før"], same_day: ["{t} that day", "{t} samme dag"], eve: ["{t} the day before", "{t} dagen før"], at_days: ["{t}, {n} days before", "{t}, {n} dager før"],
-    five_most: ["Five reminders are the most.", "Fem påminnelser er det meste."], seen: ["Got it", "Sett"], in_min: ["in {n} min", "om {n} min"], in_hour: ["in 1 hour", "om 1 time"], in_hours: ["in {n} hours", "om {n} timer"], started: ["now", "nå"],
+    five_most: ["At most five reminders.", "Høyst fem påminnelser."], seen: ["Got it", "Sett"], in_min: ["in {n} min", "om {n} min"], in_hour: ["in 1 hour", "om 1 time"], in_hours: ["in {n} hours", "om {n} timer"], started: ["now", "nå"],
     w_sun: ["Sun", "Sol"], w_partly: ["Partly cloudy", "Delvis skyet"], w_cloud: ["Cloudy", "Skyet"], w_fog: ["Fog", "Tåke"], w_rain: ["Rain", "Regn"], w_sleet: ["Sleet", "Sludd"], w_snow: ["Snow", "Snø"], w_thunder: ["Thunder", "Torden"], wx_says: ["{w}, {a} to {b} degrees", "{w}, {a} til {b} grader"],
     feed_name: ["Name (empty: the calendar's own)", "Navn (tomt: kalenderens eget)"],
     from_feed: ["From {name}", "Fra {name}"], feed_fixed: ["It is read from there, so it cannot be changed here.", "Den leses derfra, og kan ikke endres her."],
@@ -70,7 +70,7 @@
   F.paintEvent = function (e) { var who = F.owners(e); return F.people(who).length > 1 ? F.paint(who) : "background:" + F.colour(e); };
   F.feedEvent = function (e) {
     var f = F.feed(e.feed), names = F.people(F.owners(e)).map(function (p) { return p.name; }).join(", "), last = e.all_day ? F.add(e.end, -1) : F.day(e.end);
-    F.sheet(e.title, [h("p.readonly", null, F.long(F.day(e.start)) + (last > F.day(e.start) ? " – " + F.long(last) : "")), h("p.readonly", null, F.when(e)), names ? h("p.readonly", null, names) : null, e.location ? h("p.readonly", null, e.location) : null, e.notes ? h("p.readonly", null, e.notes) : null,
+    F.sheet(e.title, [h("p.readonly", null, F.long(F.day(e.start)) + (last > F.day(e.start) ? " – " + F.mid(last) : "")), h("p.readonly", null, F.when(e)), names ? h("p.readonly", null, names) : null, e.location ? h("p.readonly", null, e.location) : null, e.notes ? h("p.readonly", null, e.notes) : null,
       h("p.source", null, icon("link"), h("span", null, t("from_feed", { name: f && f.name || t("by_link").toLowerCase() }) + ". " + t("feed_fixed")))],
     [h("button.act.main", { "data-nav": "1", onclick: function () { F.closeTop(); } }, t("close"))]);
   };
@@ -81,7 +81,7 @@
     var colours = h("div.field", null, h("span", null, t("colour")), F.swatches(color, function (c) { color = c; }));
     function layout() { colours.style.display = who.length ? "none" : ""; } // somebody's: in that person's colour
     layout();
-    var s = F.sheet(t(f ? "edit_feed" : "add_feed"), [f ? null : h("p", null, t("feed_help")), f && f.problem ? h("p.wrong", null, f.problem) : null, field(t("feed_name"), name), field(t(f ? "new_link" : "link"), url),
+    var s = F.sheet(t(f ? "edit_feed" : "add_feed"), [f ? null : h("p", null, t("feed_help")), f && f.problem ? h("p.wrong", null, F.said(f)) : null, field(t("feed_name"), name), field(t(f ? "new_link" : "link"), url),
       h("div.field", null, h("span", null, t("whose")), F.picker(who, false, layout)), colours, wrong],
     [f ? h("button.act.kill", { "data-nav": "1", onclick: function () {
       F.ops([{ coll: "feeds", key: f.key, "delete": true }]);
@@ -98,7 +98,7 @@
     return (F.view.feeds || []).map(function (f) {
       var at = f.read_at ? atLocal(f.read_at) : "";
       return h("button.row.account", { "data-nav": "1", onclick: function () { F.editFeed(f); } }, h("i.mark", { style: "background:" + F.colour({ feed: f.key, people: [] }) }),
-        h("span", null, f.name || t("by_link"), h("small", null, t("by_link") + " · " + (at ? t("read_at", { t: (F.day(at) === F.view.today ? "" : F.date(F.day(at)) + " ") + F.time(at) }) : f.problem ? t("trouble") : t("reading_feed"))), f.problem ? h("small.wrong", null, f.problem) : null));
+        h("span", null, f.name || t("by_link"), h("small", null, t("by_link") + " · " + (at ? t("read_at", { t: (F.day(at) === F.view.today ? "" : F.date(F.day(at)) + " ") + F.time(at) }) : f.problem ? t("trouble") : t("reading_feed"))), f.problem ? h("small.wrong", null, F.said(f)) : null));
     });
   };
 
@@ -124,7 +124,7 @@
       F.request("GET", "/places?q=" + encodeURIComponent(text), null, function (status, r) {
         if (mine !== asked) return;
         out.innerHTML = "";
-        if (status !== 200 || !r) { out.appendChild(h("p.wrong", null, r && typeof r.detail === "string" ? r.detail : t("no_answer"))); return; }
+        if (status !== 200 || !r) { out.appendChild(h("p.wrong", null, F.said(r, "no_answer"))); return; }
         if (!(r.places || []).length) out.appendChild(h("p.nothing", null, t("no_place")));
         (r.places || []).forEach(function (p) {
           out.appendChild(h("button.row", { "data-nav": "1", onclick: function () { s.close(); set({ place: { name: p.name, lat: p.lat, lon: p.lon } }); } }, h("span", null, p.name, p.region ? h("small", null, p.region) : null)));

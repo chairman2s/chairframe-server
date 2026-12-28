@@ -362,7 +362,7 @@ class Store:
                 id_ = op.get("id")
                 if id_ is not None:
                     if not isinstance(id_, str) or not f.KEY.fullmatch(id_):
-                        out.append({"id": None, "error": "id: not a key"})
+                        out.append({"id": None, "error": "id: not a key", "code": "key", "code_args": {"field": "id"}})
                         continue
                     if row := db.execute("SELECT answer FROM answers WHERE id = ?", (id_,)).fetchone():
                         out.append({"id": id_} | self._answered(row[0]))
@@ -374,7 +374,7 @@ class Store:
                     if work.kept:
                         answer["kept"] = True
                 except Bad as e:
-                    answer = {"error": str(e)} | ({"code": e.code, "code_args": e.code_args} if e.code else {})
+                    answer = {"error": str(e), "code": e.code, "code_args": e.code_args}
                 if id_ is not None:
                     db.execute("INSERT INTO answers VALUES (?, ?, ?)", (id_, wall, json.dumps(answer)))
                 out.append({"id": id_} | answer)
@@ -550,7 +550,7 @@ def _record(row: tuple[Any, ...]) -> Record:
     fields = json.loads(fields)
     f.sound(coll, key, fields)
     if not all(type(n) is int for n in (rev, other, gone, created)) or not isinstance(client, str):
-        raise Bad("its revision is damaged")
+        raise Bad("its revision is damaged", "damaged")
     at = float(at)
     try:
         when = {k: (float(t[0]), int(t[1])) for k, t in json.loads(times).items()}
@@ -603,18 +603,18 @@ class _Work:
         coll, key, base = op.get("coll"), op.get("key"), op.get("base")
         f.check(coll, key)
         if base is not None and (isinstance(base, bool) or not isinstance(base, int)):
-            raise Bad("base: not a revision")
+            raise Bad("base: not a revision", "revision", field="base")
         delete, values = op.get("delete"), op.get("set")
         if delete is not None and not isinstance(delete, bool):
-            raise Bad("delete: is not true or false")
+            raise Bad("delete: is not true or false", "flag", field="delete")
         if delete and values:
-            raise Bad("set and delete do not go together")
+            raise Bad("set and delete do not go together", "both")
         if not delete and values is None:
-            raise Bad("nothing to do: set or delete")
+            raise Bad("nothing to do: set or delete", "nothing")
         new = {} if delete else f.clean(coll, values)
         day, whole = op.get("split"), op.get("occurrence")
         if (day is not None or whole is not None) and coll != "events":
-            raise Bad("split and occurrence are for events")
+            raise Bad("split and occurrence are for events", "events_only")
         if day is not None:
             self.split(key, f._named("split", f.day, day), op.get("to"), new, bool(delete), base)
         elif delete:
@@ -661,10 +661,14 @@ class _Work:
         if old and old.gone and coll in _BY_DATE and old.seen(base, self.client):
             before = {}
         if coll == "events":
-            new = self.in_zone(new, before.get("tz"))
+            new = self.in_zone(self.as_shown(new, before), before.get("tz"))
         elif coll == "overrides":
             event = self.find("events", key[:-11])
-            new = self.in_zone(new, event.fields.get("tz") if event else None)
+            tz = event.fields.get("tz") if event else None
+            new = self.in_zone(self.as_shown(new, before, tz or self.household()), tz)
+            if new.get("start") and new.get("end") and (tz or self.household()):
+                said = recur.second(new["start"], new["end"], tz or self.household(), new.get("second") or ())
+                new = {k: v for k, v in new.items() if k != "second"} | ({"second": said} if said else {})
             others = new.keys() - {"cancelled"}
             if new.get("cancelled") and not others:
                 if old and not old.gone and before.keys() - {"cancelled"} and not old.seen(base, self.client):
@@ -759,13 +763,32 @@ class _Work:
         """Times said in the household's zone, in the event's own."""
         if not self.tz or not tz or tz == self.tz or "tz" in new:
             return new
-        return new | {k: recur.convert(new[k], self.tz, tz) for k in ("start", "end") if new.get(k)}
+        out, second = dict(new), []
+        for name in ("start", "end"):
+            if new.get(name):
+                out[name], again = recur.convert_exactly(new[name], self.tz, tz, name in (new.get("second") or ()))
+                second += [name] if again else []
+        if second or "second" in new:
+            out["second"] = second
+        return out
+
+    def as_shown(self, new: dict[str, Any], old: dict[str, Any], tz: str = "") -> dict[str, Any]:
+        """Naming the times again as they were shown changes nothing: 02:30 to 03:00 can be 02:30 to the second 02:00,
+        and what a calendar said must stay as it was. `tz`: of the series, for one of its dates."""
+        said = [k for k in ("start", "end") if new.get(k)]
+        if not self.tz or not said or "second" in new or not old.get("start") or not old.get("end") or old.get("rrule"):
+            return new
+        shown = recur.Expanded(old | {"tz": old.get("tz") or tz}, {}, self.tz).once
+        if any(new[k] != recur.show(getattr(shown, k), shown.all_day) for k in said):
+            return new
+        new = new | {k: old[k] for k in said if "tz" not in new}
+        return new | ({"second": old["second"]} if old.get("second") else {})
 
     def live(self, key: str, base: int | None) -> Record:
         """The event an edit is about; one that was deleted without knowing of the edit comes back."""
         old = self.find("events", key)
         if old is None:
-            raise Bad("key: no such event")
+            raise Bad("key: no such event", "gone", field="key")
         if old.gone:
             self.write("events", key, old.fields)
             self.revive_under("events", key, old.gone)
@@ -801,19 +824,19 @@ class _Work:
         if not delete:
             f.check("events", to)
             if self.find("events", to):
-                raise Bad("to: there is one already")
+                raise Bad("to: there is one already", "there_already", field="to")
         key = self.follow_day(key, on)
         if delete and ((r := self.find("events", key)) is None or r.gone):
             return
         old = self.live(key, base).fields
         r = recur.rule_of(old)
         if r is None:
-            raise Bad("split: the event does not repeat")
+            raise Bad("split: the event does not repeat", "no_repeat", field="split")
         first = r.next(on)
         if first is None:
             if delete:
                 return
-            raise Bad("split: the series has no later dates")
+            raise Bad("split: the series has no later dates", "no_later", field="split")
         if delete and first == r.start:
             self.delete("events", key, base)
             return
@@ -854,7 +877,7 @@ class _Work:
         there = {k[-10:]: r.fields for _, k, r in self.under("events", key) if not r.gone}
         this = there.get(on.isoformat(), {})
         now = _at(old, on)
-        shown = {"start": this.get("start") or now["start"]}
+        shown = {"start": this.get("start") or now["start"], "tz": old["tz"], "second": this.get("second")}
         shown["end"] = this.get("end") or self.as_long(shown["start"], now)
         if new.keys() & {"start", "end"}:
             if not new.get("start"):
@@ -870,7 +893,11 @@ class _Work:
     @staticmethod
     def as_long(start: str, as_: Mapping[str, Any]) -> str:
         """The end for this start, as far from it as that of `as_`."""
-        length = datetime.fromisoformat(as_["end"]) - datetime.fromisoformat(as_["start"])
+        a, b = (datetime.fromisoformat(as_[k]) for k in ("start", "end"))
+        length = b - a
+        if as_.get("second") and as_.get("tz"):
+            a, b = recur.moments(a, b, as_["tz"], as_["second"])
+            length = b - a
         return recur.show(datetime.fromisoformat(start) + length, len(start) == 10)
 
     def shift(
@@ -907,6 +934,10 @@ class _Work:
             by = to - date.fromisoformat(d)
             if by:
                 change = dict(change)
+                if change.pop("second", None) and change.get("start") and change.get("end"):
+                    a, b = (datetime.fromisoformat(change[k]) for k in ("start", "end"))
+                    a_, b_ = recur.moments(a, b, old["tz"], there[d]["second"])
+                    change["end"] = recur.show(a + (b_ - a_), False)
                 for name in ("start", "end"):
                     if v := change.get(name):
                         change[name] = recur.show(datetime.fromisoformat(v) + by, len(v) == 10)

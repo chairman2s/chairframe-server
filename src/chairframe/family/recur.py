@@ -10,6 +10,7 @@ occurs_on(series, date), dates(series, first, last)     the pattern, without sin
 end_before(rrule, start, date, tz), rest_from(...)      the two halves of "this and all later dates"
 moved(rrule, start, old, new)                           the series after one of its dates was moved to another day
 convert(text, from_tz, to_tz)                           a local time in another zone
+moments(start, end, tz, second)                         when it really begins and ends; twice(at, tz)
 Expanded(fields, overrides, zone).window(a, b)          what a page shows; .near(day): the next one, else the last
 
 `series` is a model.Series or a mapping with the same names.
@@ -19,7 +20,7 @@ from __future__ import annotations
 
 import re
 from calendar import monthrange
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from functools import cached_property, lru_cache
@@ -61,11 +62,68 @@ def local(dt: datetime, from_tz: str, to_tz: str) -> datetime:
     return dt.replace(tzinfo=zone(from_tz)).astimezone(UTC).astimezone(zone(to_tz)).replace(tzinfo=None, fold=0)
 
 
+def _jump(at: datetime, tz: str) -> timedelta:
+    """How far the clocks go forward over this time of day; negative: they go back, and it comes twice."""
+    there = at.replace(tzinfo=zone(tz))
+    return (there.replace(fold=1).utcoffset() or timedelta()) - (there.replace(fold=0).utcoffset() or timedelta())
+
+
+def twice(at: str, tz: str) -> bool:
+    return len(at) > 10 and bool(tz) and _jump(datetime.fromisoformat(at), tz) < timedelta()
+
+
+def moments(start: datetime, end: datetime, tz: str, second: Collection[str] = ()) -> tuple[datetime, datetime]:
+    """When an event with these times on the wall clock of `tz` begins and ends, in UTC; the end is never the earlier
+    (docs/family.md, The nights the clocks change).
+
+    A time that comes twice is the first of the two, unless `second` names it ("start", "end"), or the end would
+    otherwise be before the start. A start that is skipped is later by what is skipped, and the end with it; else only
+    an end that is skipped."""
+    length = max(end - start, timedelta())
+    if (jump := _jump(start, tz)) > timedelta():
+        start, end = start + jump, end + jump
+    a = _utc(start, tz, "start" in second and jump < timedelta())
+    again = _jump(end, tz) < timedelta()
+    b = _utc(end, tz, "end" in second and again)
+    if b < a and again:
+        b = _utc(end, tz, True)
+    return a, b if b >= a else a + length
+
+
+def _utc(at: datetime, tz: str, second: bool = False) -> datetime:
+    return at.replace(tzinfo=zone(tz), fold=int(second)).astimezone(UTC)
+
+
+def second(start: str, end: str, tz: str, said: Collection[str] = ()) -> list[str]:
+    """What an event's `second` is to be: of those `said` the ones that do come twice, and the end when it has to."""
+    if len(start) == 10 or not tz:
+        return []
+    out = [name for name, at in (("start", start), ("end", end)) if name in said and twice(at, tz)]
+    if twice(end, tz):
+        a, b = datetime.fromisoformat(start), datetime.fromisoformat(end)
+        begins = _utc(a, tz, "start" in out)
+        if begins > _utc(b, tz, True):
+            return [name for name in out if name != "end"]
+        if "end" not in out and _utc(b, tz) < begins:
+            out.append("end")
+    return out
+
+
 def convert(text: str, from_tz: str, to_tz: str) -> str:
     """The same for `YYYY-MM-DDTHH:MM`; a date stays as it is."""
     if len(text) == 10 or from_tz == to_tz:
         return text
     return show(local(datetime.fromisoformat(text), from_tz, to_tz), False)
+
+
+def convert_exactly(text: str, from_tz: str, to_tz: str, second: bool = False) -> tuple[str, bool]:
+    """The same, and whether it is the second of two there."""
+    if len(text) == 10:
+        return text, False
+    at = datetime.fromisoformat(text)
+    again = second and _jump(at, from_tz) < timedelta()
+    there = _utc(at, from_tz, again).astimezone(zone(to_tz))
+    return show(there.replace(tzinfo=None, fold=0), False), bool(there.fold)
 
 
 def show(dt: datetime, all_day: bool) -> str:
@@ -516,9 +574,11 @@ def moved(rrule: str, start: date, old: date, new: date) -> Move:
 class Occurrence:
     date: date | None  # in the pattern; None: the event does not repeat
     start: datetime  # in the household's zone; midnight for all day
-    end: datetime
+    end: datetime  # after the start by the clock too: 02:30 to the second 02:00 is 02:30 to 03:00
     all_day: bool
     change: dict[str, Any] = field(default_factory=dict)  # the single-date change on it
+    begins: datetime | None = None  # in UTC; None for all day
+    minutes: int | None = None  # how long it is, when the times do not say that: the clocks change in between
 
     def overlaps(self, a: datetime, b: datetime) -> bool:
         return self.start < b and (self.end > a or (self.start == self.end and self.start >= a))
@@ -527,7 +587,7 @@ class Occurrence:
 class Expanded:
     """One event with its single-date changes, made ready for windows. `overrides` is by pattern date."""
 
-    __slots__ = ("_length", "_moved", "_one", "_rule", "_start", "_tz", "_zone", "all_day", "overrides")
+    __slots__ = ("_length", "_moved", "_one", "_rule", "_second", "_start", "_tz", "_zone", "all_day", "overrides")
 
     def __init__(self, fields: Mapping[str, Any], overrides: Mapping[str, dict[str, Any]], zone_name: str) -> None:
         self.all_day = bool(fields.get("all_day"))
@@ -535,6 +595,7 @@ class Expanded:
         self._start = datetime.fromisoformat(fields["start"])
         self._length = datetime.fromisoformat(fields["end"]) - self._start
         self._rule = rule_of(fields)
+        self._second = () if self._rule else fields.get("second") or ()  # a series has it on its single dates only
         self._one = self._occurrence(None, {}) if self._rule is None else None
         self.overrides: dict[date, dict[str, Any]] = {}
         self._moved: list[Occurrence] = []
@@ -545,6 +606,12 @@ class Expanded:
             self.overrides[day] = change
             if (change.get("start") or change.get("end")) and not change.get("cancelled") and occurs_on(fields, day):
                 self._moved.append(self._occurrence(day, change))
+
+    @property
+    def once(self) -> Occurrence:
+        """The event itself, when it does not repeat."""
+        assert self._one is not None
+        return self._one
 
     def window(self, a: datetime, b: datetime) -> list[Occurrence]:
         """Overlapping from a, before b, both midnights in the household's zone."""
@@ -598,7 +665,7 @@ class Expanded:
 
     def _occurrence(self, day: date | None, change: dict[str, Any]) -> Occurrence:
         start = self._start if day is None else datetime.combine(day, self._start.time())
-        end, all_day = start + self._length, self.all_day
+        end, all_day, second = start + self._length, self.all_day, self._second
         new_start, new_end = change.get("start"), change.get("end")
         if new_start or new_end or change.get("all_day") is not None:
             all_day = change.get("all_day")
@@ -610,11 +677,17 @@ class Expanded:
             if all_day:
                 start, end = datetime.combine(start, time()), datetime.combine(end, time())
                 end = max(end, start + DAY)
-            elif end < start:
-                end = start + length
-        if not all_day:
-            length = end - start
-            start, end = local(start, self._tz, self._zone), local(end, self._tz, self._zone)
-            if end < start:  # the clocks skipped the start but not the end
-                end = start + length
-        return Occurrence(day, start, end, all_day, change)
+            else:
+                second = change.get("second") or ()
+                if end < start and not ("end" in second or _jump(end, self._tz) < timedelta()):
+                    end = start + length
+        if all_day:
+            return Occurrence(day, start, end, True, change)
+        a, b = moments(start, end, self._tz, second)
+        home = zone(self._zone)
+        start = a.astimezone(home).replace(tzinfo=None, fold=0)
+        end = b.astimezone(home).replace(tzinfo=None, fold=0)
+        if end < start or (end == start and b > a):
+            end = start + (b - a)
+        minutes = None if end - start == b - a else (b - a) // timedelta(minutes=1)
+        return Occurrence(day, start, end, False, change, a, minutes)

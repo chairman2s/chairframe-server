@@ -266,7 +266,7 @@
     var s = F.sheet(t("edit_item"), [field(t("what"), what), h("div.field", null, h("span", null, t("who")), picker(who, false)), field(t("due"), due),
       h("div.pick", null, [["today", 0], ["tomorrow", 1], ["in_a_week", 7]].map(function (x) { return h("button.chip.dayc", { "data-nav": "1", onclick: function () { due.value = F.add(F.view.today, x[1]); } }, t(x[0])); }),
         h("button.chip.dayc", { "data-nav": "1", onclick: function () { due.value = ""; } }, t("no_due"))),
-      h("div.two", null, shelf ? field(t("shelf"), shelf) : null, where ? field(t("on_which"), where) : null)], [
+      h("div.two.narrow", null, shelf ? field(t("shelf"), shelf) : null, where ? field(t("on_which"), where) : null)], [
       kill(function () { F.ops([{ coll: "items", key: it.key, "delete": true }]); s.close(); F.toast(t("deleted", { t: it.text }), function () { F.ops([{ coll: "items", key: it.key, set: { list: l.key, text: it.text } }]); }); }),
       save(store)]);
     function store() {
@@ -326,10 +326,10 @@
       } }, t(k || "any_time"));
     }));
     people();
-    var s = F.sheet(t(c ? "edit_chore" : "new_chore"), [field(t("what"), name), h("div.field", null, h("span", null, t("who") + " (" + t("anyone").toLowerCase() + ")"), whoBox),
+    var s = F.sheet(t(c ? "edit_chore" : "new_chore"), [field(t("what"), name), h("div.field", null, h("span", null, t("who_any")), whoBox),
       F.view.people.length > 1 ? sw(t("take_turns"), turning, function (on) { turning = on; people(); }) : null,
       h("div.field", null, h("span", null, t("which_days")), dayBox), h("div.field", null, h("span", null, t("part_of_day")), partBox),
-      h("div.two", null, field(t("how_often"), weeks), firstRow), plan,
+      h("div.two.narrow", null, field(t("how_often"), weeks), firstRow), plan,
       h("div.field", null, h("span", null, t("stars")), h("div.stepper", null, h("button.round", { "data-nav": "1", "aria-label": "−", onclick: function () { step(-1); } }, "−"), starBox, h("button.round", { "data-nav": "1", "aria-label": "+", onclick: function () { step(1); } }, icon("plus"))))],
     [c ? kill(function () { F.ops([{ coll: "chores", key: c.key, "delete": true }]); s.close(); F.toast(t("deleted", { t: c.title }), function () { F.ops([{ coll: "chores", key: c.key, set: { title: c.title } }]); }); }) : null,
       save(function () {
@@ -358,7 +358,7 @@
 
   F.editReward = function (r) {
     var name = text(r && r.title, { id: "reward", maxlength: Limits.of("rewards", "title") }), cost = text(r ? r.cost : 10, { type: "number", min: 1, max: 1000000 }), who = r && r.person ? [r.person] : [];
-    var s = F.sheet(t(r ? "edit_reward" : "new_reward"), [field(t("what"), name), field(t("cost"), cost), h("div.field", null, h("span", null, t("who") + " (" + t("anyone").toLowerCase() + ")"), picker(who, false))],
+    var s = F.sheet(t(r ? "edit_reward" : "new_reward"), [field(t("what"), name), field(t("cost"), cost), h("div.field", null, h("span", null, t("who_any")), picker(who, false))],
       [r ? kill(function () { F.ops([{ coll: "rewards", key: r.key, "delete": true }]); s.close(); }) : null, save(function () {
         if (!name.value.trim()) return name.focus();
         F.ops([{ coll: "rewards", key: r ? r.key : F.id(), set: { title: name.value.trim(), cost: Math.max(1, Math.min(1000000, Math.round(+cost.value || 1))), person: who[0] || "" } }]);
@@ -401,7 +401,7 @@
       shrink(file.files[0], function (blob) {
         F.request("POST", "/notes?lang=" + F.lang, blob, function (status, r) {
           state.textContent = "";
-          if (status !== 200 || !r) { state.textContent = t("note_failed") + (r && r.detail ? " " + r.detail : ""); return; }
+          if (status !== 200 || !r) { state.textContent = F.said(r, "note_failed"); return; }
           check(r.text, blob, r.lines, r.warning);
         });
       });
@@ -451,7 +451,7 @@
       function label() { says.textContent = r.day.value ? F.long(r.day.value) + " " + r.day.value.slice(0, 4) + (r.last > 1 ? " – " + F.date(F.add(r.day.value, r.last - 1)) : "") : ""; }
       label();
       r.el = h("div.found" + (doubt ? ".doubt" : ""), null, h("q", null, f.line), says,
-        doubt ? h("p.why", null, t("check_this") + (f.why && f.why.length ? ": " + f.why.join(". ") : "")) : null,
+        doubt ? h("p.why", null, t("check_this") + (f.why && f.why.length ? ": " + f.why.join(" ") : "")) : null,
         r.title, h("div.three", null, r.day, r.from, r.to), f.location ? h("p", null, f.location) : null, r.ok);
       r.place = f.location || "";
       r.notes = f.notes || "";
@@ -471,7 +471,7 @@
       F.toast(t("added", { n: ops.length }), function () { F.ops(ops.map(function (o) { return { coll: "events", key: o.key, "delete": true }; })); });
     };
     count();
-    var s = F.sheet(t("note"), [warning ? h("p.wrong", { role: "alert" }, warning) : null, h("p", null, found.length ? t("found", { n: found.length }) : t("found_none")),
+    var s = F.sheet(t("note"), [warning ? h("p.wrong", { role: "alert" }, warning) : null, h("p", null, found.length === 1 ? t("found_one") : found.length ? t("found", { n: found.length }) : t("found_none")),
       found.length ? h("div.field", null, h("span", null, t("who")), picker(chosen, true)) : null,
       h("div.noteboard" + (url ? "" : ".notext"), null, url ? h("img", { src: url, alt: t("from_note") }) : null, h("div", null, rows.map(function (r) { return r.el; }), found.length ? null : h("pre", null, raw)))],
     found.length ? [add] : null, { wide: true, keep: true, onclose: function () { if (url) URL.revokeObjectURL(url); } });
@@ -532,7 +532,7 @@
     if (n && ev.type !== "touchcancel") {
       var len = g.e.all_day ? 10 : 16;
       F.change(g.e, { start: (F.add(F.day(g.e.start), n) + g.e.start.slice(10)).slice(0, len), end: (F.add(F.day(g.e.end), n) + g.e.end.slice(10)).slice(0, len) }, function () {
-        F.toast(t("moved", { t: g.e.title, d: F.long(to) }));
+        F.toast(t("moved", { t: g.e.title, d: F.mid(to) }));
       });
     } else F.draw();
   }

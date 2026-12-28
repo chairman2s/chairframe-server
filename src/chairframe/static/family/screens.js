@@ -11,14 +11,14 @@
         h("div.dots", null, F.eventsOn(x).slice(0, 6).map(function (e) { return h("i", { style: F.paintEvent(e) }); })), F.weather(x)));
     }
     return [F.banner(), h("div.tvweek", null, days), F.tvBoard ? F.tvBoard() : null, h("main.tv", null,
-      h("div.tvmain", null, h("h1", null, d === v.today ? t("today") + ", " + (F.lang === "nb" ? F.long(d).toLowerCase() : F.long(d)) : F.long(d)), F.holiday(d), F.birthdays(d),
+      h("div.tvmain", null, h("h1", null, d === v.today ? t("today") + ", " + F.mid(d) : F.long(d)), F.holiday(d), F.birthdays(d),
         h("div.tvevs", { "data-scroll": "tv" }, evs.length ? evs.map(function (e) {
           return h("button.tvev" + (F.isPast(e) ? ".gone" : ""), { "data-nav": "1", "data-tv": e.id, "data-k": "e:" + e.id, onclick: function () { detail(e); } }, h("i.mark", { style: F.paintEvent(e) }), h("span.time", null, F.when(e, d)), h("span.title", null, e.title),
             h("span.names", null, F.people(F.owners(e)).map(function (p) { return p.name; }).join(", ")));
         }) : h("p.nothing", null, F.knows(d) ? t("nothing") : t("not_known")))),
       h("aside", null, h("div.tvclock", { id: "clock" }, F.time(F.nowLocal())),
         h("h2", null, t("dinner")), h("p", null, meal && meal.title ? meal.title : t("no_dinner")),
-        chores.length ? h("h2", null, t("chores")) : null, h("ul", null, chores.map(function (c) { return h("li", null, choreRow(c, d)); })), (v.countdowns || []).length ? h("ul.tvcounts", null, v.countdowns.slice(0, 2).map(function (c) { return h("li", null, h("b", null, F.daysLeft(c.days)), h("span", null, c.title)); })) : null, h("p.keys", null, t("keys"))))];
+        chores.length ? h("div.tvtodo", null, h("h2", null, t("chores")), h("ul", null, chores.map(function (c) { return h("li", null, choreRow(c, d)); }))) : null, (v.countdowns || []).length ? h("ul.tvcounts", null, v.countdowns.slice(0, 2).map(function (c) { return h("li", null, h("b", null, F.daysLeft(c.days)), h("span", null, c.title)); })) : null)), h("p.keys", null, t("keys"))];
   };
   /* OK ticks it, and once more takes the tick away. */
   function choreRow(c, d) {
@@ -37,16 +37,55 @@
       });
     }
     draw();
-    F.sheet(t("chores") + ", " + (d === F.view.today ? t("today").toLowerCase() : F.long(d)), [box], [h("button.act.main", { "data-nav": "1", onclick: function () { F.closeTop(); } }, t("close"))], { redraw: draw });
+    F.sheet(t("chores") + ", " + (d === F.view.today ? t("today").toLowerCase() : F.mid(d)), [box], [h("button.act.main", { "data-nav": "1", onclick: function () { F.closeTop(); } }, t("close"))], { redraw: draw });
   }
-  F.fitTv = function () { // chores without room are counted, and opened from there
-    var ul = document.querySelector(".tv aside ul:not(.tvcounts)"), li = ul && ul.children, i, hidden = 0, more;
-    if (!ul || ul.scrollHeight <= ul.clientHeight + 1) return;
-    more = h("button.tvchore.rest", { "data-nav": "1", "data-k": "chores", onclick: function () { allChores(S.day); } }, t("n_more", { n: 1 }));
-    ul.appendChild(h("li", null, more));
-    for (i = li.length - 2; i >= 0 && ul.scrollHeight > ul.clientHeight + 1; i--) { li[i].style.display = "none"; hidden++; }
-    more.textContent = t("n_more", { n: hidden });
+  /* Chores beside the events, or under them when there is more room there. They matter more than the days left to something, and than a large
+     clock: at least three show. Those without room are counted, and opened from there. */
+  F.fitTv = function () {
+    var todo = document.querySelector(".tvtodo"), side = document.querySelector(".tv aside"), main = document.querySelector(".tvmain"), counts = document.querySelector(".tvcounts"), n, least, high;
+    fitEvents(main);
+    if (!todo) return;
+    n = todo.querySelectorAll("li").length;
+    least = Math.min(3, n);
+    high = fitChores(todo, side);
+    if (high === n) return;
+    main.appendChild(todo);
+    main.className = "tvmain shared";
+    if (fitChores(todo, main) === n) return;
+    main.className += " close"; // long names on one line
+    if (fitChores(todo, main) >= Math.max(high + 1, least)) return;
+    main.className = "tvmain";
+    side.insertBefore(todo, counts);
+    if (counts && fitChores(todo, side) < least) { side.removeChild(counts); counts = null; }
+    if (fitChores(todo, side) < least) side.className = "tight";
+    fitChores(todo, side);
   };
+  function fitEvents(main) { // those under the edge are counted too: the arrows bring them up
+    var box = main.querySelector(".tvevs"), more;
+    if (box.scrollHeight <= box.clientHeight + 1) return;
+    more = main.appendChild(h("p.tvmore"));
+    box.onscroll = function () {
+      var edge = box.getBoundingClientRect().bottom, n = Array.prototype.filter.call(box.children, function (e) { return e.getBoundingClientRect().bottom > edge + 4; }).length;
+      more.textContent = n ? t("n_more", { n: n }) : "";
+    };
+    var edge = box.getBoundingClientRect(), last = 0;
+    Array.prototype.forEach.call(box.children, function (e) { var b = e.getBoundingClientRect().bottom; if (b <= edge.bottom) last = b; });
+    if (last) { box.style.flex = "none"; box.style.height = last - edge.top + 2 + "px"; } // whole lines only
+    box.onscroll();
+  }
+  function fitChores(todo, place) { // → how many show
+    var ul = todo.querySelector("ul"), more = ul.querySelector(".rest"), li, i, hidden = 0;
+    function full() { return ul.scrollHeight > ul.clientHeight + 1 || place.scrollHeight > place.clientHeight + 1; }
+    if (more) ul.removeChild(more.parentNode);
+    li = Array.prototype.slice.call(ul.children);
+    li.forEach(function (x) { x.style.display = ""; });
+    if (!full()) return li.length;
+    more = h("button.tvchore.rest", { "data-nav": "1", "data-k": "chores", onclick: function () { allChores(S.day); } }, t("n_more", { n: li.length }));
+    ul.appendChild(h("li", null, more));
+    for (i = li.length - 1; i >= 0 && full(); i--) { li[i].style.display = "none"; hidden++; }
+    more.textContent = t("n_more", { n: hidden });
+    return li.length - hidden;
+  }
   function detail(e) {
     var names = F.people(F.owners(e)).map(function (p) { return p.name; }).join(", ");
     F.sheet(e.title, [h("p.tvbig", null, F.long(F.day(e.start)) + ", " + F.when(e).toLowerCase()), names ? h("p.tvbig", null, names) : null, e.location ? h("p.tvbig", null, e.location) : null, e.notes ? h("p.tvbig", null, e.notes) : null, e.feed ? h("p.tvbig.source", null, icon("link"), t("from_feed", { name: (F.feed(e.feed) || { name: t("by_link") }).name })) : null],
@@ -80,7 +119,7 @@
       h("div.inkrow", null, h("p", null, h("strong", null, t("dinner")), meal && meal.title ? meal.title : "–"),
         chores.length ? h("p", null, h("strong", null, t("chores")), chores.slice(0, 4).map(function (c) { var p = F.person(c.person); return c.title + (p ? " (" + p.name + ")" : ""); }).join(", ") + (chores.length > 4 ? ", " + t("n_more", { n: chores.length - 4 }) : "")) : null),
       h("div.inkweek", null, rest),
-      h("div.inkfoot", null, h("strong", null, t("made", { t: F.time(v.now), d: F.long(d) }))))];
+      h("div.inkfoot", null, h("strong", null, t("made", { t: F.time(v.now), d: F.mid(d) }))))];
   };
   F.fitInk = function () { // no scrolling: what has no room is counted
     Array.prototype.forEach.call(document.querySelectorAll(".inktoday, .inkweek ul"), function (ul) {

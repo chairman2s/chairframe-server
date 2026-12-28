@@ -134,7 +134,7 @@ def router(
     @api.get("/api/family/hello", dependencies=door)
     async def hello(request: Request) -> Response:
         known = access.open or access.device(request) is not None
-        out = {"set_up": access.set_up, "known": known, "page": await run_in_threadpool(page.look)}
+        out = {"set_up": access.set_up, "known": known, "time": view.time(), "page": await run_in_threadpool(page.look)}
         if access.set_up:
             out |= {"today": view.now().date().isoformat(), "week_start": store.settings()["week_start"]}
         r = _json(out)
@@ -145,7 +145,7 @@ def router(
     async def rev(request: Request, after: int | None = None, wait: float = 0) -> Response:
         if after is not None and wait > 0:
             await bell.wait(after, min(wait, MAX_WAIT))
-        r = _json({"rev": store.rev, "page": await run_in_threadpool(page.look)})
+        r = _json({"rev": store.rev, "time": view.time(), "page": await run_in_threadpool(page.look)})
         await run_in_threadpool(access.renew, r, request)
         return r
 

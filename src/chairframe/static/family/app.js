@@ -16,7 +16,8 @@
     if (v && F.busy) F.redrawSheets();
     if (!v || F.busy || hidden) return;
     F.typing = null;
-    if (v.settings.lang) F.lang = v.settings.lang;
+    if (v.settings.lang && F.lang !== v.settings.lang || !F.saved("family.lang")) { F.lang = v.settings.lang || F.lang; F.save("family.lang", F.lang); }
+    document.title = F.t("title");
     F.weekStartsOn = v.settings.week_start || 0;
     document.documentElement.lang = F.lang;
     if (!S.day) S.day = v.today;
@@ -42,7 +43,13 @@
 
   F.onview = function (v) {
     if (!v) {
-      if (!app.children.length || app.className === "loading") { app.className = "loading"; app.textContent = F.t("no_server"); }
+      if (F.view) return;
+      var none = F.nothingYet(), said = none ? none.textContent : F.t("no_server");
+      if (app.textContent !== said) { // else whoever is choosing there would lose the place
+        app.className = none ? "welcome none" : "loading";
+        app.innerHTML = "";
+        app.appendChild(none || document.createTextNode(said));
+      }
       clearTimeout(again);
       again = setTimeout(F.boot, 3000);
       return;

@@ -296,6 +296,8 @@ def _before(occ: recur.Occurrence, minutes: int, tz: str) -> float:
     between. The rest is counted as it passes."""
     start = datetime.combine(occ.start, MORNING) if occ.all_day else occ.start
     days, rest = divmod(minutes, 1440)
+    if occ.begins and not days:  # exactly, also in the hour that comes twice
+        return occ.begins.timestamp() - rest * 60
     return _instant(start - days * recur.DAY, tz) - rest * 60
 
 
@@ -324,7 +326,9 @@ def _reminder(
         location=said["location"] or "",
         people=tuple(p for p in said["people"] or () if p in people),
         minutes=minutes,
-        until=_instant(datetime.combine(occ.start, clock_time()) + recur.DAY if occ.all_day else occ.start, tz),
+        until=occ.begins.timestamp()
+        if occ.begins
+        else _instant(datetime.combine(occ.start, clock_time()) + recur.DAY, tz),
     )
 
 

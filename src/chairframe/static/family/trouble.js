@@ -4,9 +4,12 @@
   "use strict";
   var h = F.h, t = F.t;
   F.words({
-    no_calendar: ["The home server answers, but not with the calendar ({s}). This is from {t}. Edits are kept here until it is right again.", "Hjemmeserveren svarer, men ikke med kalenderen ({s}). Dette er fra {t}. Endringer tas vare på her til den er i orden igjen."],
-    not_taken: ["The home server cannot save just now ({s}). What you wrote is kept here and sent again.", "Hjemmeserveren kan ikke lagre akkurat nå ({s}). Det du skrev, tas vare på her og sendes på nytt."],
+    no_calendar: ["The home server answers, but not with the calendar ({s}). This is from {t}. Edits are kept here until it is right again.", "Hjemmeserveren svarer, men ikke med kalenderen ({s}). Dette er fra {t}. Endringer blir liggende her til den er i orden igjen."],
+    not_taken: ["The home server cannot save just now ({s}). What you wrote is kept here and sent again.", "Hjemmeserveren kan ikke lagre akkurat nå ({s}). Det du skrev, blir liggende her og sendes på nytt."],
     unkept: ["This device has no room to keep what you wrote. Do not close this page until it is sent. Not sent: {n}", "Denne enheten har ikke plass til å ta vare på det du skrev. Ikke lukk siden før det er sendt. Ikke sendt: {n}"],
+    kept_here: ["This is from {t}. Edits are kept here until it is right again.", "Dette er fra {t}. Endringer blir liggende her til den er i orden igjen."], away_title: ["The calendar is not here", "Kalenderen er ikke her"], photos_go: ["The photos go on as before.", "Bildene går som før."],
+    go_back: ["Choose what to do", "Velg hva du vil gjøre"], ask_other: ["On a phone or a screen that has the calendar you can go back to a copy.", "På en mobil eller skjerm som har kalenderen, kan du gå tilbake til en kopi."], which_copy: ["Go back to the calendar as it was on one of these days. What was changed later is not in it.", "Gå tilbake til kalenderen slik den var en av disse dagene. Det som er endret senere, er ikke med."],
+    copy_ask: ["Go back to {d}?", "Gå tilbake til {d}?"], copy_yes: ["Yes, go back", "Ja, gå tilbake"], copy_gone: ["What was changed later goes away, on every screen and phone.", "Det som er endret senere, blir borte på alle skjermer og mobiler."], new_calendar: ["Begin with an empty calendar", "Begynn med en tom kalender"], new_help: ["The copies are kept on the home server.", "Kopiene blir liggende på hjemmeserveren."], new_yes: ["Yes, begin again", "Ja, begynn på nytt"], went_back: ["The calendar is back.", "Kalenderen er tilbake."],
     n_refused: ["Not saved: {n}", "Ikke lagret: {n}"], look_refused: ["See what was written", "Se det som ble skrevet"], not_saved: ["Not saved", "Ikke lagret"], refused_help: ["The home server did not take this. Nothing you wrote is lost: put right what is marked, and save again.", "Hjemmeserveren tok ikke imot dette. Ingenting av det du skrev er borte: rett det som er merket, og lagre på nytt."],
     throw_away: ["Throw away", "Kast"], thrown: ["Thrown away", "Kastet"], see_board: ["Not saved. See the top of the page.", "Ikke lagret. Se øverst på siden."],
     e_long: ["is too long, at most {n} characters", "er for lang, høyst {n} tegn"], e_line: ["line {l} is too long, at most {n} characters", "linje {l} er for lang, høyst {n} tegn"], e_many: ["has too many lines, at most {n}", "har for mange linjer, høyst {n}"], e_empty: ["is empty", "er tom"], e_date: ["is not a date", "er ikke en dato"],
@@ -28,10 +31,42 @@
     return true;
   };
 
-  function dated(d) { return F.day(d) === F.view.today ? "" : F.long(F.day(d)) + " "; }
+  function dated(d) { return F.day(d) === F.view.today ? "" : F.mid(F.day(d)) + " "; }
+  // ---- the calendar's file is damaged or gone (docs/family.md, When it cannot be opened) ----
+
+  function choices(r) { return r.code !== "unavailable" && r.known && (r.copies || []).length > 0; }
+  function recover(title, help, yes, body, then) {
+    var state = h("p.wrong", { role: "alert" }), go = h("button.act.danger", { "data-nav": "1", onclick: function () {
+      go.disabled = true;
+      state.textContent = t("restoring");
+      F.request("POST", "/recover", body, function (status, a) {
+        go.disabled = false;
+        if (status !== 200) { state.textContent = F.said(a, "no_server"); return; }
+        while (F.closeTop()) { /* the choice under it too */ }
+        then();
+      }, 60000);
+    } }, t(yes)), s = F.sheet(title, [h("p.plainp", null, t(help)), state], [h("button.act.atleft", { "data-nav": "1", onclick: function () { s.close(); } }, t("cancel")), go], { keep: true, focus: ".sheetfoot .atleft" });
+  }
+  F.goBack = function () {
+    var r = F.trouble;
+    if (!r) return;
+    F.sheet(t("away_title"), [h("p", null, F.said(r)), h("p", null, t("which_copy")), r.copies.map(function (c) {
+      var year = " " + c.day.slice(0, 4), day = F.long(c.day) + year;
+      return h("button.act.wide", { "data-nav": "1", onclick: function () { recover(t("copy_ask", { d: F.mid(c.day) + year }), "copy_gone", "copy_yes", { copy: c.name }, function () { F.toast(t("went_back")); F.load(); }); } }, day);
+    }), h("button.act.wide.kill", { "data-nav": "1", onclick: function () { recover(t("new_calendar") + "?", "new_help", "new_yes", { "new": true }, function () { location.reload(); }); } }, t("new_calendar"))]);
+  };
+  function chooser() { return h("button.act", { "data-nav": "1", "data-k": "goback", onclick: F.goBack }, t("go_back")); }
+  /* Instead of the pages, when this screen has nothing from before to show. */
+  F.nothingYet = function () {
+    var r = F.trouble, s = F.saved("family.lang");
+    if (!r) return null;
+    if (s) F.lang = s;
+    return h("div.first", null, h("h1", null, t("away_title")), h("p", null, F.said(r)), h("p", null, t("photos_go")), r.code === "unavailable" ? null : choices(r) ? chooser() : h("p", null, t("ask_other")));
+  };
   F.banner = function () {
     var out = [], at = F.view.now, n = F.waiting;
-    if (F.offline) out.push(h("p", null, t(F.status ? "no_calendar" : "offline", { s: F.status, t: dated(at) + F.time(at) }) + (n ? " " + t("waiting", { n: n }) : "")));
+    if (F.offline && F.trouble) out.push(h("p", null, F.said(F.trouble) + " " + t("kept_here", { t: dated(at) + F.time(at) }) + (n ? " " + t("waiting", { n: n }) : "") + (F.trouble.code === "unavailable" || choices(F.trouble) ? "" : " " + t("ask_other"))), choices(F.trouble) ? h("p", null, h("button", { "data-nav": "1", "data-k": "goback", onclick: F.goBack }, t("go_back"))) : null);
+    else if (F.offline) out.push(h("p", null, t(F.status ? "no_calendar" : "offline", { s: F.status, t: dated(at) + F.time(at) }) + (n ? " " + t("waiting", { n: n }) : "")));
     else if (F.unsent && n) out.push(h("p", null, t("not_taken", { s: F.unsent }) + " " + t("waiting", { n: n })));
     if (F.loose && (F.offline || F.unsent || F.late)) out.push(h("p.unkept", null, t("unkept", { n: F.loose })));
     if (F.refused && F.refused.length) out.push(h("p", null, t("n_refused", { n: F.refused.length }) + " ", F.S.screen === "tv" ? null : h("button", { "data-nav": "1", "data-k": "refused", onclick: F.showRefused }, t("look_refused"))));
@@ -80,7 +115,7 @@
         return o;
       };
       me.say = function (y) { wrong.textContent = F.says(y); };
-      me.el = h("section.refused", null, h("h3", null, (kind === "k_" + op.coll ? t("not_saved") : kind) + (day ? ", " + F.long(day[1]) : "")), wrong, fields,
+      me.el = h("section.refused", null, h("h3", null, (kind === "k_" + op.coll ? t("not_saved") : kind) + (day ? ", " + F.mid(day[1]) : "")), wrong, fields,
         h("button.act.kill", { "data-nav": "1", onclick: function () {
           me.gone = true;
           me.el.style.display = "none";

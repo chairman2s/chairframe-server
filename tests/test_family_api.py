@@ -343,7 +343,7 @@ def test_bad_ops(wall):
 
 def test_waiting_for_news(wall):
     r = wall.get("/api/family/rev").json()
-    assert set(r) == {"rev", "page"} and r["page"]
+    assert set(r) == {"rev", "time", "page"} and r["page"]
     began = time.perf_counter()
     assert wall.get(f"/api/family/rev?after={r['rev'] - 1}&wait=25").json() == r
     assert wall.get(f"/api/family/rev?after={r['rev']}&wait=0.05").json() == r

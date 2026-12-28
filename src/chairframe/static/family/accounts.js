@@ -3,18 +3,18 @@
   "use strict";
   var h = F.h, t = F.t, icon = F.icon;
   F.words({
-    c_apple: ["Apple (iCloud)", "Apple (iCloud)"], c_google: ["Google", "Google"], c_outlook: ["Outlook", "Outlook"], c_caldav: ["Another calendar server", "En annen kalendertjener"],
+    c_apple: ["Apple (iCloud)", "Apple (iCloud)"], c_google: ["Google", "Google"], c_outlook: ["Outlook", "Outlook"], c_caldav: ["Another calendar server", "En annen kalenderserver"],
     not_ready: ["Not set up on this server yet", "Ikke satt opp på denne serveren ennå"],
     apple_1: ["Apple needs a password made for this calendar, not your usual one. Your usual password never goes in here.", "Apple krever et eget passord for denne kalenderen, ikke det vanlige. Det vanlige passordet skal aldri inn her."],
     apple_2: ["Open account.apple.com, choose Sign-In and Security, then App-Specific Passwords, and make one.", "Åpne account.apple.com, velg Pålogging og sikkerhet, så App-spesifikke passord, og lag ett."],
     apple_id: ["Apple Account (e-mail)", "Apple-konto (e-post)"], app_pass: ["The password you made there", "Passordet du laget der"], user: ["User name", "Brukernavn"], pass: ["Password", "Passord"], address: ["Address", "Adresse"],
     login: ["Log in", "Logg inn"], open_google: ["Log in at Google", "Logg inn hos Google"], google_1: ["You log in at Google. Then you come back here by yourself.", "Du logger inn hos Google, og kommer tilbake hit av deg selv."],
     google_paste: ["When the page says it cannot be reached, copy its address and paste it here.", "Når siden sier at den ikke kan nås, kopier adressen og lim den inn her."], ms_1: ["Open this page, and type the code:", "Åpne denne siden, og skriv koden:"], ms_wait: ["This page goes on by itself when you are done there.", "Denne siden går videre av seg selv når du er ferdig der."],
-    copy: ["Copy the code", "Kopier koden"], copied: ["Copied", "Kopiert"], which_cal: ["Which calendar?", "Hvilken kalender?"], make_family: ["A new calendar called Family", "En ny kalender som heter Family"], read_only: ["can only be read", "kan bare leses"], whose: ["Whose is it? (nobody: the whole family's)", "Hvem sin er den? (ingen: hele familiens)"],
+    copy: ["Copy the code", "Kopier koden"], copied: ["Copied", "Kopiert"], which_cal: ["Which calendar?", "Hvilken kalender?"], make_family: ["A new calendar called “Family”", "En ny kalender som heter «Family»"], read_only: ["can only be read", "kan bare leses"], whose: ["Whose is it? (nobody: the whole family's)", "Hvem er den for? (ingen: hele familien)"],
     mirror: ["Show the whole family calendar there too", "Vis hele familiekalenderen der også"], mirror_help: ["Then everything on the wall is in this calendar on the phone.", "Da er alt på veggen også i denne kalenderen på mobilen."], connect_it: ["Connect", "Koble til"], connected: ["Connected. The events are on their way.", "Koblet til. Avtalene er på vei."], disconnect: ["Disconnect", "Koble fra"], disconnect_help: ["The events stay in both places.", "Avtalene blir værende begge steder."],
-    sync_now: ["Sync now", "Synkroniser nå"], asked: ["Asked for new events", "Spurte etter nye avtaler"], check_del: ["Delete them in both places", "Slett dem begge steder"], check_back: ["Keep them: put them back in both places", "Behold dem: legg dem tilbake begge steder"], failed: ["That did not work. Try again.", "Det virket ikke. Prøv igjen."], wait: ["One moment…", "Et øyeblikk…"]
+    sync_now: ["Sync now", "Synkroniser nå"], asked: ["Asked for new events", "Spurte etter nye avtaler"], check_del: ["Delete them in both places", "Slett dem begge steder"], check_back: ["Keep them in both places", "Behold dem begge steder"], failed: ["That did not work. Try again.", "Det virket ikke. Prøv igjen."], wait: ["One moment…", "Et øyeblikk…"]
   });
-  function why(r) { return r && typeof r.detail === "string" ? r.detail : t("failed"); }
+  function why(r) { return F.said(r, "failed"); }
   function input(attrs) { attrs["data-nav"] = "1"; attrs.autocapitalize = "none"; attrs.spellcheck = "false"; return h("input", attrs); }
   function field(k, el) { return h("label.field", null, h("span", null, t(k)), el); }
   function main(k, f) { return h("button.act.main", { "data-nav": "1", onclick: f }, t(k)); }
@@ -118,7 +118,7 @@
 
   F.account = function (a) {
     function send(method, path, body, said) { F.request(method, "/accounts/" + a.key + path, body, function (status, r) { s.close(); F.toast(status === 200 ? said : why(r)); F.load(); }); }
-    var s = F.sheet(a.name, [a.problem ? h("p", null, a.problem) : null,
+    var s = F.sheet(a.name, [a.problem ? h("p", null, F.said(a)) : null,
       a.state === "check" ? [h("button.act.wide", { "data-nav": "1", onclick: function () { send("POST", "/check", { answer: "restore" }, t("done")); } }, t("check_back")), h("button.act.wide.kill", { "data-nav": "1", onclick: function () { send("POST", "/check", { answer: "accept" }, t("done")); } }, t("check_del"))] : null,
       a.state === "login" ? h("button.act.wide", { "data-nav": "1", onclick: function () { s.close(); F.connect(); } }, t("login_again")) : null,
       h("button.act.wide", { "data-nav": "1", onclick: function () { send("POST", "/sync-now", {}, t("asked")); } }, icon("loop"), t("sync_now")),
@@ -130,7 +130,7 @@
     var m = /^#login(-failed)?=(.+)$/.exec(location.hash);
     if (!m) return;
     if (window.history.replaceState) history.replaceState(null, "", location.pathname + location.search);
-    if (m[1]) return F.toast(decodeURIComponent(m[2]));
+    if (m[1]) return F.toast(F.said({ detail: decodeURIComponent(m[2]) }, "failed"));
     F.request("POST", "/accounts/calendars", { login: decodeURIComponent(m[2]) }, function (status, r) { if (status === 200) choose(r); else F.toast(why(r)); });
   };
 })(Family);

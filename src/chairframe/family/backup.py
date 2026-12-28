@@ -110,7 +110,7 @@ def _week_after(raw: bytes) -> str:
 def _record(coll: str, key: str, fields: Any, tz: str) -> dict[str, Any]:
     f.check(coll, key)
     if not isinstance(fields, dict):
-        raise f.Bad(f"{coll} {key}: not a record")
+        raise f.Bad(f"{coll} {key}: not a record", "object")
     names = list(fields)
     good: dict[str, Any] = {}
     for i in range(0, len(names), 100):  # an edit has at most so many; a record can have got more

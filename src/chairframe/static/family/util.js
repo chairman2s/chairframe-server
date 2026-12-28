@@ -34,44 +34,54 @@
   F.shortOf = function (i) { return up(names("s", i).replace(".", "")); };
   F.month = function (d) { return names("m", +d.slice(5, 7) - 1); };
   F.long = function (d) { return F.dayName(d) + " " + F.date(d); };
+  F.mid = function (d) { return F.lang === "nb" ? F.long(d).toLowerCase() : F.long(d); }; // in the middle of a sentence
   F.date = function (d) { return F.lang === "nb" ? +d.slice(8, 10) + ". " + F.month(d) : +d.slice(8, 10) + " " + F.month(d); };
   function up(s) { return s.charAt(0).toUpperCase() + s.slice(1); }
 
   var WORDS = {
-    week: ["Week", "Uke"], today: ["Today", "I dag"], tomorrow: ["Tomorrow", "I morgen"], chores: ["Chores", "Oppgaver"],
+    title: ["Family calendar", "Familiekalender"], week: ["Week", "Uke"], today: ["Today", "I dag"], tomorrow: ["Tomorrow", "I morgen"], chores: ["Chores", "Oppgaver"],
     dinners: ["Dinners", "Middager"], lists: ["Lists", "Lister"], more: ["More", "Mer"], note: ["School note", "Lapp fra skolen"],
     phone: ["Phone", "Mobil"], settings: ["Settings", "Innstillinger"], add: ["Add", "Legg til"], new_event: ["New event", "Ny avtale"],
     edit_event: ["Edit event", "Endre avtale"], what: ["What", "Hva"], who: ["Who", "Hvem"], everyone: ["Everyone", "Alle"],
     all_day: ["All day", "Hele dagen"], day: ["Day", "Dag"], last_day: ["Last day", "Siste dag"], from: ["From", "Fra"], to: ["To", "Til"],
     repeat: ["Repeat", "Gjenta"], never: ["Does not repeat", "Gjentas ikke"], daily: ["Every day", "Hver dag"],
-    weekdays: ["Every weekday", "Hver ukedag"], weekly: ["Every week", "Hver uke"], biweekly: ["Every second week", "Annenhver uke"],
+    weekdays: ["Monday to Friday", "Mandag til fredag"], weekly: ["Every week", "Hver uke"], biweekly: ["Every second week", "Annenhver uke"],
     monthly: ["Every month", "Hver måned"], yearly: ["Every year", "Hvert år"], own_rule: ["As it is now", "Som nå"],
     until: ["Until (empty: no end)", "Til (tomt: uten slutt)"], place: ["Where", "Hvor"], notes: ["Notes", "Notater"], save: ["Save", "Lagre"], cancel: ["Cancel", "Avbryt"],
     remove: ["Delete", "Slett"], close: ["Close", "Lukk"], done: ["Done", "Ferdig"], back: ["Back", "Tilbake"],
-    which: ["This event repeats. Change which dates?", "Avtalen gjentas. Hvilke datoer?"], only_this: ["Only this date", "Bare denne datoen"],
+    which: ["This event repeats. Which dates?", "Avtalen gjentas. Hvilke datoer?"], only_this: ["Only this date", "Bare denne datoen"],
     this_later: ["This and later dates", "Denne og senere"], all_dates: ["All dates", "Alle datoer"],
     dinner: ["Dinner", "Middag"], no_dinner: ["No dinner yet", "Ingen middag ennå"], shopping_for: ["To buy (one per line)", "Å handle (én per linje)"],
     to_list: ["Put on the shopping list", "Legg på handlelista"], on_list: ["{n} put on {list}", "{n} lagt på {list}"],
-    new_chore: ["New chore", "Ny oppgave"], edit_chore: ["Edit chore", "Endre oppgave"], stars: ["Stars", "Stjerner"], anyone: ["Anyone", "Hvem som helst"],
+    new_chore: ["New chore", "Ny oppgave"], edit_chore: ["Edit chore", "Endre oppgave"], stars: ["Stars", "Stjerner"], anyone: ["Anyone", "Hvem som helst"], who_any: ["Who (nobody: anyone)", "Hvem (ingen: hvem som helst)"],
     which_days: ["Which days (none: every day)", "Hvilke dager (ingen: hver dag)"], rewards: ["Rewards", "Belønninger"], new_reward: ["New reward", "Ny belønning"],
     edit_reward: ["Edit reward", "Endre belønning"],
     cost: ["Costs, in stars", "Koster, i stjerner"], use_stars: ["Get it", "Bruk"], stars_left: ["{n} to go", "{n} igjen"], who_did: ["Who did it?", "Hvem gjorde det?"],
     got: ["{name}: {what}", "{name}: {what}"], all_done: ["All done today", "Alt gjort i dag"], no_chores: ["No chores today", "Ingen oppgaver i dag"],
     new_list: ["New list", "Ny liste"], list_name: ["Name of the list", "Navn på lista"], add_item: ["Add to the list", "Legg til på lista"], clear_done: ["Remove ticked", "Fjern avkryssede"],
-    nothing: ["Nothing planned", "Ingenting planlagt"], offline: ["The home server does not answer. This is from {t}. Edits are kept here until it is back.", "Hjemmeserveren svarer ikke. Dette er fra {t}. Endringer tas vare på her til den er tilbake."],
+    nothing: ["Nothing planned", "Ingenting planlagt"], offline: ["The home server does not answer. This is from {t}. Edits are kept here until it is back.", "Hjemmeserveren svarer ikke. Dette er fra {t}. Endringer blir liggende her til den er tilbake."],
     refused: ["Not saved: {e}", "Ikke lagret: {e}"], undo: ["Undo", "Angre"], deleted: ["Deleted: {t}", "Slettet: {t}"], moved: ["{t} moved to {d}", "{t} flyttet til {d}"],
     made: ["Made at {t}, {d}", "Laget kl. {t}, {d}"], next_made: ["Next update about {t}", "Neste oppdatering ca. {t}"], n_more: ["+{n} more", "+{n} til"], now: ["Now", "Nå"], next: ["Next", "Neste"], then: ["Later", "Senere"],
     note_help: ["Take a photo of the note. You see every date before anything is saved.", "Ta bilde av lappen. Du ser alle datoene før noe lagres."],
     take_photo: ["Take or choose a photo", "Ta eller velg et bilde"], or_type: ["Or paste the text of the note", "Eller lim inn teksten"], read: ["Find the dates", "Finn datoene"],
-    reading: ["Reading the note…", "Leser lappen…"], found: ["{n} found. Check each one against the note.", "{n} funnet. Sjekk hver av dem mot lappen."], found_none: ["No dates found. Try a sharper photo, or paste the text.", "Fant ingen datoer. Prøv et skarpere bilde, eller lim inn teksten."],
+    reading: ["Reading the note…", "Leser lappen…"], found: ["{n} found. Check each one against the note.", "{n} funnet. Sjekk hver av dem mot lappen."], found_one: ["1 found. Check it against the note.", "1 funnet. Sjekk den mot lappen."], found_none: ["No dates found. Try a sharper photo, or paste the text.", "Fant ingen datoer. Prøv et skarpere bilde, eller lim inn teksten."],
     from_note: ["From the note", "Fra lappen"], check_this: ["Unsure, check this", "Usikker, sjekk denne"], add_checked: ["Add {n} to the calendar", "Legg {n} i kalenderen"], correct: ["This is right", "Dette stemmer"], added: ["{n} added", "{n} lagt til"], note_failed: ["The photo could not be read.", "Bildet kunne ikke leses."],
     phone_help: ["Scan with the phone's camera. The phone must be on the home network.", "Skann med kameraet på mobilen. Mobilen må være på hjemmenettet."], family: ["Family", "Familien"], calendars: ["Calendars", "Kalendere"], screens: ["Screens and phones", "Skjermer og mobiler"],
     name: ["Name", "Navn"], colour: ["Colour", "Farge"], child: ["A child, who earns stars", "Et barn, som samler stjerner"], new_person: ["Add a person", "Legg til en person"], edit_person: ["Edit person", "Endre person"], language: ["Language", "Språk"],
     welcome: ["Who lives here?", "Hvem bor her?"], welcome_text: ["Each person gets a colour. Everything can be changed later.", "Hver person får en farge. Alt kan endres senere."], start: ["Open the calendar", "Åpne kalenderen"], one_more: ["One more", "En til"],
     locked: ["This screen is not let in yet", "Denne skjermen er ikke sluppet inn ennå"], locked_text: ["On a phone that already has the calendar: More, Screens and phones, Let a screen in. Then type this code.", "På en mobil som allerede har kalenderen: Mer, Skjermer og mobiler, Slipp inn en skjerm. Skriv så denne koden."], let_in: ["Let a screen in", "Slipp inn en skjerm"], code: ["The code it shows", "Koden den viser"], take_out: ["Shut out", "Steng ute"],
-    this_one: ["this one", "denne"], connect: ["Connect a calendar", "Koble til en kalender"], none_linked: ["No calendars are connected. The wall works without them.", "Ingen kalendere er koblet til. Veggen virker uten."], synced: ["In step", "I takt"], last_sync: ["Last in step {t}", "Sist i takt {t}"], trouble: ["Needs a look", "Må ses på"], login_again: ["Log in again", "Logg inn på nytt"], waiting: ["Waiting to be sent: {n}", "Venter på å bli sendt: {n}"], keys: ["Left and right: day. Up and down: choose. OK: open or tick.", "Venstre og høyre: dag. Opp og ned: velg. OK: åpne eller kryss av."], title_needed: ["Write what it is.", "Skriv hva det er."], bad_year: ["The year must be from 1900 to 2199.", "Året må være fra 1900 til 2199."], too_far: ["An event can last ten years at most.", "En avtale kan vare i høyst ti år."], end_first: ["It ends before it starts.", "Den slutter før den starter."], loading: ["Opening the calendar…", "Åpner kalenderen…"], no_server: ["The home server does not answer. Trying again…", "Hjemmeserveren svarer ikke. Prøver igjen…"], show_everyone: ["Show everyone", "Vis alle"]
+    this_one: ["this one", "denne"], connect: ["Connect a calendar", "Koble til en kalender"], none_linked: ["No calendars are connected. The family calendar works without them.", "Ingen kalendere er koblet til. Familiekalenderen virker uten."], synced: ["Up to date", "Oppdatert"], last_sync: ["last synced {t}", "sist synkronisert {t}"], trouble: ["Needs a look", "Må ses på"], login_again: ["Log in again", "Logg inn på nytt"], waiting: ["Waiting to be sent: {n}", "Venter på å bli sendt: {n}"], keys: ["Left and right: day. Up and down: choose. OK: open or tick.", "Venstre og høyre: dag. Opp og ned: velg. OK: åpne eller kryss av."], title_needed: ["Write what it is.", "Skriv hva det er."], bad_year: ["The year must be from 1900 to 2199.", "Året må være fra 1900 til 2199."], too_far: ["An event can last ten years at most.", "En avtale kan vare i høyst ti år."], end_first: ["It ends before it starts.", "Den slutter før den starter."], loading: ["Opening the calendar…", "Åpner kalenderen…"], no_server: ["The home server does not answer. Trying again…", "Hjemmeserveren svarer ikke. Prøver igjen…"], show_everyone: ["Show everyone", "Vis alle"]
   };
   F.words = function (more) { for (var k in more) WORDS[k] = more[k]; };
+  /* What the server says, in the home's language: {detail or problem, code, code_args}. Without words of its own: `other`. */
+  F.said = function (r, other) {
+    var en = r && (r.detail || r.problem), nb = r && F.lang === "nb" ? Says.nb(r) : "";
+    if (nb) return nb;
+    return typeof en === "string" && en ? up(en) + (/[.!?\/]$/.test(en) ? "" : ".") : other ? F.t(other) : "";
+  };
+  /* The names that the pages and the server give a screen or a phone. */
+  var DEVICE = { wall: ["Wall", "Veggskjerm"], phone: ["Phone", "Mobil"], tv: ["TV", "TV"], eink: ["E-ink frame", "E-blekkramme"], "Android phone": ["Android phone", "Android-mobil"], "Android tablet": ["Android tablet", "Android-nettbrett"], "Windows PC": ["Windows PC", "Windows-PC"], "Linux PC": ["Linux PC", "Linux-PC"], Browser: ["Browser", "Nettleser"] };
+  F.device = function (name) { return DEVICE.hasOwnProperty(name) ? DEVICE[name][F.lang === "nb" ? 1 : 0] : name; };
   F.lang = /^(nb|no|nn)/.test(navigator.language || "") ? "nb" : "en";
   F.t = function (k, v) {
     var w = WORDS[k];

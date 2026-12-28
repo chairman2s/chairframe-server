@@ -29,9 +29,10 @@ MAX_LENGTH = timedelta(days=3700)
 
 
 class Bad(ValueError):
-    """This edit cannot be done; the text says why. `code` and `args` say the same to a page that has its own words."""
+    """This edit cannot be done; the text says why. `code` and `args` say the same to a page that has its own words
+    (docs/family.md, What an op can be refused for)."""
 
-    def __init__(self, text: str = "", code: str = "", **args: Any) -> None:
+    def __init__(self, text: str, code: str, **args: Any) -> None:
         super().__init__(text)
         self.code, self.code_args = code, args
 
@@ -42,12 +43,12 @@ class Bad(ValueError):
 def text(limit: int, needed: bool = False) -> Callable[[Any], str]:
     def f(v: Any) -> str:
         if not isinstance(v, str):
-            raise Bad("is not a text")
+            raise Bad("is not a text", "text")
         v = _CONTROL.sub("", v.replace("\r\n", "\n").replace("\r", "\n"))
         if len(v) > limit:
-            raise Bad("is too long")
+            raise Bad("is too long", "too_long", max=limit)
         if needed and not v.strip():
-            raise Bad("is empty")
+            raise Bad("is empty", "empty")
         return v
 
     return f
@@ -55,20 +56,20 @@ def text(limit: int, needed: bool = False) -> Callable[[Any], str]:
 
 def flag(v: Any) -> bool:
     if not isinstance(v, bool):
-        raise Bad("is not true or false")
+        raise Bad("is not true or false", "flag")
     return v
 
 
 def number(v: Any) -> float:
     if isinstance(v, bool) or not isinstance(v, int | float) or not math.isfinite(v) or abs(v) > 1e15:
-        raise Bad("is not a number")
+        raise Bad("is not a number", "number")
     return v
 
 
 def whole_number(low: int, high: int) -> Callable[[Any], int]:
     def f(v: Any) -> int:
         if number(v) != int(v) or not low <= v <= high:
-            raise Bad(f"is not a whole number from {low} to {high}")
+            raise Bad(f"is not a whole number from {low} to {high}", "whole_number", min=low, max=high)
         return int(v)
 
     return f
@@ -76,7 +77,7 @@ def whole_number(low: int, high: int) -> Callable[[Any], int]:
 
 def ref(v: Any) -> str:
     if v != "" and not (isinstance(v, str) and KEY.fullmatch(v)):
-        raise Bad("is not a key")
+        raise Bad("is not a key", "key")
     return v
 
 
@@ -85,7 +86,7 @@ def many(of: Callable[[Any], Any], limit: int, twice: bool = False) -> Callable[
 
     def f(v: Any) -> list:
         if not isinstance(v, list) or len(v) > limit:
-            raise Bad(f"is not a list of at most {limit}")
+            raise Bad(f"is not a list of at most {limit}", "list", max=limit)
         out = [of(x) for x in v]
         return out if twice else list(dict.fromkeys(out))
 
@@ -99,7 +100,7 @@ def day(v: Any) -> str:
         if not recur.FIRST_DAY <= date.fromisoformat(v) < recur.LAST_DAY:
             raise ValueError
     except ValueError:
-        raise Bad("is not a date") from None
+        raise Bad("is not a date", "date") from None
     return v
 
 
@@ -109,7 +110,7 @@ def moment(v: Any) -> str:
         try:
             datetime.fromisoformat(v)
         except ValueError:
-            raise Bad("is not a time") from None
+            raise Bad("is not a time", "time") from None
         day(v[:10])
         return v[:16]
     return day(v)
@@ -127,6 +128,11 @@ def _birthday(v: Any) -> str:
     return _day_or_none(v)
 
 
+def _second(v: Any) -> list[str]:
+    """Of the times that come twice, the night the clocks go back, those that are the second."""
+    return sorted(many(_one_of("start", "end"), 2)(v), reverse=True)
+
+
 def _remind(v: Any) -> list[int]:
     return sorted(many(whole_number(0, 40_320), 5)(v))
 
@@ -141,7 +147,7 @@ def link(v: Any) -> str:
     except ValueError:  # the port, or half an IPv6 address
         ok = False
     if not ok or re.search(r"[\s\\\x7f]", v):
-        raise Bad("is not a link (http or https)")
+        raise Bad("is not a link (http or https)", "link")
     return v
 
 
@@ -151,20 +157,20 @@ def _link_or_none(v: Any) -> str:
 
 def _degrees(v: Any, high: int) -> float:
     if abs(number(v)) > high:
-        raise Bad(f"is not from -{high} to {high}")
+        raise Bad(f"is not from -{high} to {high}", "range", min=-high, max=high)
     return round(float(v), 2) + 0.0  # a kilometre is near enough for the weather, and tells nobody the house
 
 
 def _place(v: Any) -> dict[str, Any]:
     if not isinstance(v, dict):
-        raise Bad("is not {name, lat, lon}")
+        raise Bad("is not {name, lat, lon}", "place")
     lat, lon = (_named(k, lambda x, high=high: _degrees(x, high), v.get(k)) for k, high in (("lat", 90), ("lon", 180)))
     return {"name": _named("name", text(200), v.get("name", "")), "lat": lat, "lon": lon}
 
 
 def _color(v: Any) -> str:
     if not isinstance(v, str) or not _COLOR.fullmatch(v):
-        raise Bad("is not a colour (#rrggbb)")
+        raise Bad("is not a colour (#rrggbb)", "color")
     return v
 
 
@@ -174,7 +180,7 @@ def _tz(v: Any) -> str:
     try:
         recur.zone(v)
     except ValueError as e:
-        raise Bad(str(e)) from None
+        raise Bad(str(e), "zone") from None
     return v
 
 
@@ -185,14 +191,14 @@ def _rrule(v: Any) -> str:
         try:
             recur.parse(v)
         except recur.BadRule as e:
-            raise Bad(str(e).removeprefix("rrule: ")) from None
+            raise Bad(str(e).removeprefix("rrule: "), "rule") from None
     return v
 
 
 def _one_of(*allowed: Any) -> Callable[[Any], Any]:
     def f(v: Any) -> Any:
         if isinstance(v, bool) or v not in allowed:
-            raise Bad("is not one of " + ", ".join(str(a) for a in allowed))
+            raise Bad("is not one of " + ", ".join(str(a) for a in allowed), "one_of", allowed=list(allowed))
         return v
 
     return f
@@ -207,6 +213,7 @@ _EVENT = {
     "start": moment,
     "end": moment,
     "all_day": flag,
+    "second": _second,
     "location": text(2000),
     "notes": text(100_000),
     "people": many(ref, 50),
@@ -283,43 +290,45 @@ NEEDED = {
 
 
 def _missing() -> str:
-    raise Bad("is empty")
+    raise Bad("is empty", "empty")
 
 
 def check(coll: Any, key: Any) -> None:
     if not isinstance(coll, str) or coll not in FIELDS:
-        raise Bad("coll: no such kind of record")
+        raise Bad("coll: no such kind of record", "kind", field="coll")
     if not isinstance(key, str) or not KEY.fullmatch(key):
-        raise Bad("key: not a key")
+        raise Bad("key: not a key", "key", field="key")
     if coll in ("events", "chores") and len(key) > 109:  # with a date behind it, it is a key too
-        raise Bad("key: too long")
+        raise Bad("key: too long", "too_long", field="key", max=109)
     if coll in ("overrides", "done"):
         parent, _, on = key.rpartition("@")
         if not parent:
-            raise Bad("key: not <key>@<date>")
+            raise Bad("key: not <key>@<date>", "key", field="key")
         _named("key", day, on)
     elif coll == "meals":
         _named("key", day, key)
     elif coll == "settings" and key != "family":
-        raise Bad("key: settings are for the family")
+        raise Bad("key: settings are for the family", "key", field="key")
 
 
 def _named(name: str, f: Callable[[Any], Any], v: Any) -> Any:
     try:
         return f(v)
     except Bad as e:
-        raise Bad(f"{name}: {e}") from None
+        inner = e.code_args.get("field")
+        said = e.code_args | {"field": f"{name}.{inner}" if inner else name}
+        raise Bad(f"{name}: {e}", e.code, **said) from None
 
 
 def clean(coll: str, values: Any) -> dict[str, Any]:
     if not isinstance(values, dict) or len(values) > 100:
-        raise Bad("set: not an object with at most 100 fields")
+        raise Bad("set: not an object with at most 100 fields", "object", field="set")
     known, out = FIELDS[coll], {}
     for name, v in values.items():
         if not isinstance(name, str) or not _NAME.fullmatch(name):
-            raise Bad("set: a field has a name we cannot take")
+            raise Bad("set: a field has a name we cannot take", "name", field="set")
         if coll == "overrides" and name in ("rrule", "tz"):
-            raise Bad(f"{name}: is for the whole series")
+            raise Bad(f"{name}: is for the whole series", "series_only", field=name)
         out[name] = None if v is None else _named(name, known.get(name, _anything), v)
     return out
 
@@ -328,15 +337,15 @@ def sound(coll: Any, key: Any, fields: Any) -> None:
     """For a record from the disk: raises Bad when it is not one that an edit here could have made."""
     check(coll, key)
     if not isinstance(fields, dict):
-        raise Bad("not an object")
+        raise Bad("not an object", "object")
     names = list(fields)
     for i in range(0, len(names), 100):
         clean(coll, {n: fields[n] for n in names[i : i + 100]})
     for name in (*NEEDED.get(coll, ()), *(("end",) if coll == "events" else ())):
         if fields.get(name) in (None, ""):
-            raise Bad(f"{name}: is missing")
+            raise Bad(f"{name}: is missing", "missing", field=name)
     if coll == "events" and len(fields["start"]) != len(fields["end"]):
-        raise Bad("end: is not of the same kind as the start")
+        raise Bad("end: is not of the same kind as the start", "end_kind", field="end")
 
 
 def dump(fields: dict[str, Any]) -> str:
@@ -345,9 +354,9 @@ def dump(fields: dict[str, Any]) -> str:
         out = json.dumps(fields, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
         size = len(out.encode())
     except (ValueError, TypeError, RecursionError):  # NaN, half a surrogate pair, too deep
-        raise Bad("set: holds something that cannot be kept") from None
+        raise Bad("set: holds something that cannot be kept", "unkept", field="set") from None
     if size > MAX_RECORD:
-        raise Bad("set: the record would be too big")
+        raise Bad("set: the record would be too big", "too_big", field="set", max=MAX_RECORD)
     return out
 
 
@@ -370,7 +379,7 @@ def whole(coll: str, old: dict[str, Any], new: dict[str, Any], tz: str) -> dict[
     out = merged(old, new)
     for name in NEEDED.get(coll, ()):
         if out.get(name) in (None, ""):
-            raise Bad(f"{name}: is missing")
+            raise Bad(f"{name}: is missing", "missing", field=name)
     if coll == "events":
         _event(old, out, {k for k, v in new.items() if v is not None}, tz)
     elif coll == "overrides":
@@ -402,24 +411,38 @@ def _event(old: dict[str, Any], out: dict[str, Any], named: set[str], tz: str) -
     length = default
     if old.get("start") and old.get("end") and bool(old.get("all_day")) == all_day:
         length = datetime.fromisoformat(old["end"]) - datetime.fromisoformat(old["start"])
-    begin = datetime.fromisoformat(start)
+        if old.get("second"):
+            a, b = recur.moments(*(datetime.fromisoformat(old[k]) for k in ("start", "end")), old["tz"], old["second"])
+            length = b - a
+    begin, zone = datetime.fromisoformat(start), "" if all_day else out.get("tz") or tz
+    # The second 02:30 of the night the clocks go back: for as long as nobody names another time.
+    second: list[str] = []
+    if not all_day and not out.get("rrule"):
+        said = out.get("second") or () if "second" in named else set(old.get("second") or ()) - named
+        if out.get("end") and ("end" in named or "end" in said):
+            second = recur.second(start, as_kind(out["end"], False, end=True), zone, said)
+        elif "start" in said:
+            second = recur.second(start, start, zone, said)
     if out.get("end") is None:
         end = begin + length
     else:
         end = datetime.fromisoformat(as_kind(out["end"], all_day, end=True))
         if all_day and end == begin:
             end = begin + recur.DAY
-        if end < begin:
+        if end < begin and "end" not in second:
             if "start" in named and "end" in named:
-                raise Bad("end: is before the start")
+                raise Bad("end: is before the start", "end_first", field="end")
             if "end" in named:  # said of another day: the time of day is what was meant
                 end = datetime.combine(begin, end.time())
             if end < begin or "end" not in named or (all_day and end == begin):
                 end = begin + max(length, default if all_day else timedelta())
     if end - begin > MAX_LENGTH:
-        raise Bad("end: is too long after the start")
+        raise Bad("end: is too long after the start", "end_far", field="end", max=MAX_LENGTH.days)
     out |= {"start": start, "end": _named("end", moment, recur.show(end, all_day)), "all_day": all_day}
-    out["tz"] = "" if all_day else out.get("tz") or tz
+    out["tz"] = zone
+    out.pop("second", None)
+    if second:
+        out["second"] = second
     if not (rrule := out.get("rrule")):
         return
     new_day = begin.date()
@@ -444,12 +467,18 @@ def _override(out: dict[str, Any], named: set[str]) -> None:
     if out.get("all_day") is not None:
         start = out["start"] = as_kind(start, out["all_day"]) if start else None
         end = out["end"] = as_kind(end, out["all_day"], end=True) if end else None
-    if start and end and end < start:
+    if out.get("all_day") or not start or len(start) == 10:
+        out.pop("second", None)
+    elif "second" not in named and out.get("second"):
+        out["second"] = [name for name in out["second"] if name not in named and out.get(name)]
+    if not out.get("second"):
+        out.pop("second", None)
+    if start and end and end < start and "end" not in out.get("second", ()):
         if "start" in named and "end" in named:
-            raise Bad("end: is before the start")
+            raise Bad("end: is before the start", "end_first", field="end")
         out["end" if "start" in named else "start"] = None
     if start and end and datetime.fromisoformat(end) - datetime.fromisoformat(start) > MAX_LENGTH:
-        raise Bad("end: is too long after the start")
+        raise Bad("end: is too long after the start", "end_far", field="end", max=MAX_LENGTH.days)
     for name in ("start", "end"):
         if out.get(name) is None:
             out.pop(name, None)

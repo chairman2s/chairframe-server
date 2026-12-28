@@ -5,7 +5,7 @@
   F.words({
     message: ["Message", "Beskjed"], new_message: ["Write a message", "Skriv en beskjed"], messages: ["Messages", "Beskjeder"], msg_help: ["It stands above the week on every screen.", "Den står over uka på alle skjermene."],
     msg_from: ["From", "Fra"], show_until: ["Show until", "Vis til og med"], take_down: ["Take down", "Ta ned"], taken_down: ["Taken down", "Tatt ned"], put_up: ["Put it up", "Heng opp"], change: ["Change", "Endre"], three_days: ["3 days", "3 dager"], a_week: ["A week", "En uke"], a_month: ["A month", "En måned"],
-    until_day: ["Until {d}", "Til og med {d}"], chars_left: ["{n} characters left", "{n} tegn igjen"]
+    until_day: ["Until {d}", "Til og med {d}"], chars_left: ["Characters left: {n}", "Tegn igjen: {n}"]
   });
   F.icons({ message: "M4 5h16v11.500h-9.500L6 20.500v-4H4zM8.500 9.500h7M8.500 12.500h4.500" });
   function current() { var d = F.view.today; return (F.view.messages || []).filter(function (m) { return m.text && (!m.until || m.until >= d); }); }
@@ -45,7 +45,7 @@
   F.openMessage = function (m) {
     var p = m.person && F.person(m.person);
     if (F.S.screen === "tv") return F.sheet(p ? p.name : t("message"), [h("p.msgtext", null, m.text)], [h("button.act.main", { "data-nav": "1", onclick: function () { F.closeTop(); } }, t("close"))], { focus: ".sheetfoot .main" });
-    var s = F.sheet(p ? p.name : t("message"), [h("p.msgtext", null, m.text), m.until ? h("p", null, t("until_day", { d: F.lang === "nb" ? F.long(m.until).toLowerCase() : F.long(m.until) })) : null], [
+    var s = F.sheet(p ? p.name : t("message"), [h("p.msgtext", null, m.text), m.until ? h("p", null, t("until_day", { d: F.mid(m.until) })) : null], [
       h("button.act.atleft", { "data-nav": "1", onclick: function () { s.close(); F.editMessage(m); } }, t("change")),
       h("button.act.main", { "data-nav": "1", onclick: function () {
         s.close();

@@ -80,7 +80,7 @@
   /* The number and the name open the day; the plus beside them adds to it. */
   F.dayHead = function (d, name) {
     return h("div.dayhead", null, h("button.today-of", { "data-nav": "1", "aria-label": F.long(d), onclick: function () { F.look("day", d); } }, h("b", null, "" + +d.slice(8, 10)), h("span", null, name)),
-      h("button.plus", { "data-nav": "1", "aria-label": t("new_event") + ", " + F.long(d), onclick: function () { F.editEvent(null, d); } }, icon("plus")));
+      h("button.plus", { "data-nav": "1", "aria-label": t("new_event") + ", " + F.mid(d), onclick: function () { F.editEvent(null, d); } }, icon("plus")));
   };
   F.empty = function (d) { return F.knows(d) ? d === F.view.today ? t("nothing") : "" : t("not_known"); };
 

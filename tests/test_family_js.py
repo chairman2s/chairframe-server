@@ -1,8 +1,10 @@
 """Runs the tests of the pages' own scripts (tests/js/) with Node, where there is one."""
 
+import ast
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 from datetime import UTC, date, datetime
@@ -34,7 +36,7 @@ def run(name, **env):
 
 
 @needs_node
-@pytest.mark.parametrize("name", ["notes", "shelves", "clock", "outbox", "limits", "guess"])
+@pytest.mark.parametrize("name", ["notes", "shelves", "clock", "outbox", "limits", "guess", "says"])
 def test_js(name):
     run(name)
 
@@ -65,6 +67,28 @@ def test_the_pages_know_the_limits_of_the_server():
             for v in bad:
                 with pytest.raises(fields.Bad):
                     check(v)
+
+
+def _said():
+    """Every text in the calendar's part of the server, with {} for what is put into it."""
+    for path in Path(fields.__file__).parent.glob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                yield node.value
+            elif isinstance(node, ast.JoinedStr):
+                yield "".join(v.value if isinstance(v, ast.Constant) else "{}" for v in node.values)
+
+
+@needs_node
+def test_the_pages_know_the_words_of_the_server():
+    """A text that is changed in the server would else be shown in English to a Norwegian home."""
+    code = "const s = require(process.argv[1]); console.log(JSON.stringify([s.texts, s.codes].map(Object.keys)))"
+    path = Path(fields.__file__).parent.parent / "static/family/says.js"
+    done = subprocess.run([NODE, "-e", code, str(path)], capture_output=True, text=True, check=True)
+    texts, codes = json.loads(done.stdout)
+    said = {x.rstrip(".") for x in _said()}
+    assert [x for x in texts if re.sub(r"\{\w\}", "{}", x).rstrip(".") not in said] == []
+    assert [x for x in codes if x not in said and not x.startswith("deleted_")] == []
 
 
 # ---- what an edit will look like, against what the server makes of it ----

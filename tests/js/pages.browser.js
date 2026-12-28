@@ -11,10 +11,10 @@ const ask = (method, where, body) => new Promise((ok, no) => {
   r.on('error', no);
   r.end(text);
 });
-async function up() {
+async function up(status = 200) {
   const log = fs.openSync(path.join(HOME, 'log.txt'), 'a');
   child = spawn(PY, ['-m', 'chairframe'], { env: { ...process.env, DATA_DIR: HOME + '/data', PHOTOS_DIR: HOME + '/photos', PORT: '' + port }, stdio: ['ignore', log, log] });
-  for (let i = 0; i < 200; i++) { try { if ((await ask('GET', '/api/family/hello')).status === 200) return; } catch { /* not yet */ } await sleep(50); }
+  for (let i = 0; i < 200; i++) { try { if ((await ask('GET', '/api/family/hello')).status === status) return; } catch { /* not yet */ } await sleep(50); }
   throw new Error('the server does not start: ' + fs.readFileSync(path.join(HOME, 'log.txt'), 'utf8').slice(-800));
 }
 const down = () => new Promise((r) => { if (!child || child.exitCode !== null || child.signalCode) return r(); child.once('exit', r); child.kill('SIGKILL'); });
@@ -23,7 +23,7 @@ const edit = (...ops) => ask('POST', '/api/family/ops', { client: 'test', ops: o
 const today = () => ask('GET', '/api/family/hello').then((r) => r.json.today);
 const add = (d, k) => new Date(Date.parse(d) + k * 864e5).toISOString().slice(0, 10);
 const view = async () => { const d = await today(); return (await ask('GET', `/api/family/view?from=${add(d, -7)}&to=${add(d, 14)}`)).json; };
-const things = async () => (await view()).lists.flatMap((l) => l.items.map((i) => i.text));
+const things = async () => (await view().catch(() => ({ lists: [] }))).lists.flatMap((l) => l.items.map((i) => i.text));
 async function until(f, ms = 6000) { const t = Date.now(); for (;;) { const x = await f(); if (x) return Date.now() - t; if (Date.now() - t > ms) return assert.fail('waited in vain for ' + f); await sleep(50); } }
 
 async function context(o = {}) {
@@ -166,7 +166,7 @@ const TESTS = {
   },
   async 'the TV with the remote alone'() {
     const d = await today(), folk = (await view()).people, c = await context({ viewport: { width: 1920, height: 1080 } });
-    await edit({ coll: 'chores', key: 'bins', set: { title: 'Bins', person: '', stars: 1 } }, { coll: 'messages', key: 'hi', set: { text: 'The key is with Berit. ' + 'And more. '.repeat(15) } }, ...[1, 2, 3, 4, 5, 6].map((i) => ({ coll: 'chores', key: 'c' + i, set: { title: 'Chore number ' + i + ' of the day', person: folk[1].key, stars: 1, order: i } })));
+    await edit({ coll: 'chores', key: 'bins', set: { title: 'Bins', person: '', stars: 1 } }, { coll: 'messages', key: 'hi', set: { text: 'The key is with Berit. ' + 'And more. '.repeat(15) } }, ...Array.from({ length: 16 }, (_, i) => i + 1).map((i) => ({ coll: 'chores', key: 'c' + i, set: { title: 'Chore number ' + i + ' of the day', person: folk[1].key, stars: 1, order: i } })));
     const p = await open(c, 'tv'), press = async (...ks) => { for (const k of ks) await p.keyboard.press(k); await sleep(60); }, at = () => p.evaluate(() => document.activeElement.getAttribute('data-k') || document.activeElement.textContent);
     const go = async (key, want) => { for (let i = 0; i < 25; i++) { if ((await at()) === want) return; await press(key); } assert.fail('not reached: ' + want + ', at ' + (await at())); };
     const done = async (k) => (await view()).chores.find((x) => x.key === k).done[d];
@@ -185,12 +185,58 @@ const TESTS = {
     await until(async () => (await done('bins')) === undefined);
     await go('ArrowDown', 'chores'); // those without room
     await press('Enter');
-    await go('ArrowDown', 'c:c6');
+    await go('ArrowDown', 'c:c16');
     await press('Enter');
-    await until(async () => (await done('c6')) === folk[1].key);
-    assert.equal(await at(), 'c:c6');
+    await until(async () => (await done('c16')) === folk[1].key);
+    assert.equal(await at(), 'c:c16');
     await press('Escape', 'ArrowRight');
     assert.equal(await p.evaluate(() => Family.S.day), add(d, 1));
+    await c.close();
+  },
+  async 'at least three chores on the TV, and the help under it all'() {
+    const c = await context({ viewport: { width: 1280, height: 720 } }), p = await open(c, 'tv');
+    for (const chores of [0, 3, 10]) for (const events of [0, 2, 9]) {
+      const r = await p.evaluate(([chores, events]) => {
+        const v = JSON.parse(JSON.stringify(Family.view)), who = v.people[0].key, make = (n, f) => Array.from({ length: n }, (_, i) => f(i));
+        v.chores = make(chores, (i) => ({ key: 'x' + i, title: 'Empty the dishwasher ' + i, person: who, days: [], stars: 1, done: {}, turns: [] }));
+        v.events = make(events, (i) => ({ id: 'e' + i, event: 'e' + i, title: 'Event ' + i, start: v.today + 'T1' + i + ':00', end: v.today + 'T1' + i + ':30', people: [who] }));
+        v.messages = make(2, (i) => ({ key: 'm' + i, text: 'A message', person: who, until: '' }));
+        v.countdowns = make(2, (i) => ({ title: 'Holiday', date: v.today, days: 9 + i, event: 'q' + i }));
+        v.meals[v.today] = { title: 'Fish soup', shopping: [] };
+        Family.view = v; Family.S.day = v.today; Family.draw();
+        const seen = (s) => [...document.querySelectorAll(s)].filter((e) => e.offsetWidth), low = (s) => Math.max(...seen(s).map((e) => e.getBoundingClientRect().bottom));
+        return { chores: seen('.tvchore:not(.rest)').length, low: low('.tvchore,.tvcounts li,.tv aside p'), help: seen('.keys')[0].getBoundingClientRect(), more: (document.querySelector('.tvmore') || {}).textContent };
+      }, [chores, events]);
+      assert.ok(r.chores >= Math.min(3, chores), chores + ' chores, ' + events + ' events: ' + r.chores);
+      assert.ok(r.low <= r.help.top + 1 && r.help.bottom <= 720, chores + ' ' + events + JSON.stringify(r));
+      assert.equal(!!r.more, events === 9);
+    }
+    await c.close();
+  },
+  async 'a damaged calendar: every page says so in its language, and one that was let in goes back'() {
+    const FILE = HOME + '/data/family.sqlite3', wreck = async () => { await down(); for (const x of ['-wal', '-shm']) fs.rmSync(FILE + x, { force: true }); fs.writeFileSync(FILE, 'no calendar at all '.repeat(500)); };
+    await edit({ coll: 'settings', key: 'family', set: { lang: 'nb' } });
+    const c = await context(), p = await open(c), tv = await open(c, 'tv'), stranger = await browser.newContext({ locale: 'nb-NO' }), s = await stranger.newPage();
+    await s.goto(url + '/family?screen=wall');
+    await until(async () => /^[A-Z0-9]{6}$/.test(await s.innerText('.code').catch(() => '')));
+    await until(() => p.evaluate(() => Family.lang === 'nb'));
+    await down();
+    if (!fs.existsSync(HOME + '/data/family-backups') || !fs.readdirSync(HOME + '/data/family-backups').length) { fs.mkdirSync(HOME + '/data/family-backups', { recursive: true }); }
+    require('node:child_process').execFileSync(PY, ['-c', 'import sqlite3,sys; a=sqlite3.connect(sys.argv[1]); b=sqlite3.connect(sys.argv[2]); a.backup(b); b.close()', FILE, HOME + '/data/family-backups/family-2026-12-01.sqlite3']);
+    await wreck();
+    await up(503);
+    for (const x of [p, tv]) await until(async () => /Filen til kalenderen er skadet/.test(await x.innerText('.banner').catch(() => '')), 9000);
+    await until(async () => /skadet.*kopi/s.test(await s.innerText('.first')), 9000);
+    assert.equal(await s.$('[data-k=goback]'), null); // it cannot choose
+    await put(p, 'imens'); // kept meanwhile
+    await p.click('[data-k=goback]');
+    await p.click('.sheet .act:has-text("1. desember 2026")');
+    assert.match(await p.innerText('.sheet:last-child h2 >> nth=-1'), /Gå tilbake til tirsdag 1\. desember 2026\?/);
+    await p.click('.danger');
+    await until(async () => (await things()).includes('imens'), 9000);
+    for (const x of [p, tv]) await until(async () => !(await x.$('.banner')), 9000);
+    await until(async () => /^[A-Z0-9]{6}$/.test(await s.innerText('.code')) && !/skadet/.test(await s.innerText('.first')), 15000);
+    await stranger.close();
     await c.close();
   },
   async 'the try-it page on every screen'() {

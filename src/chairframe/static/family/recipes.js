@@ -179,7 +179,7 @@
       if (recipe || m.recipe) set.recipe = title.value.trim() ? recipe : "";
       if (F.send([empty ? { coll: "meals", key: d, "delete": true } : { coll: "meals", key: d, set: set }], s)) s.close();
     }
-    var fresh = !m.title, s = F.sheet(t("dinner") + ", " + F.long(d), [form.field(t("what"), title), offers, linked, form.field(t("shopping_for"), shop),
+    var fresh = !m.title, s = F.sheet(t("dinner") + ", " + F.mid(d), [form.field(t("what"), title), offers, linked, form.field(t("shopping_for"), shop),
       (F.view.lists || []).length ? h("button.act.flat", { "data-nav": "1", onclick: function () { F.toBuy(lines(shop.value)); } }, icon("lists"), t("to_buy")) : null, form.field(t("notes"), notes)],
     [m.title && !seed ? form.kill(function () {
       F.ops([{ coll: "meals", key: d, "delete": true }]);
@@ -337,7 +337,7 @@
             F.ops([{ coll: "meals", key: d, set: { title: r.title, recipe: r.key, shopping: (r.ingredients || []).map(function (x) { return F.scale(x, by).slice(0, Limits.of("meals", "shopping")); }) } }]);
             s.close();
             cooking.close();
-            F.toast(t("chosen_for", { t: r.title, d: F.long(d) }), function () { F.ops([m ? { coll: "meals", key: d, set: { title: m.title || "", recipe: m.recipe || "", shopping: m.shopping || [], notes: m.notes || "" } } : { coll: "meals", key: d, "delete": true }]); });
+            F.toast(t("chosen_for", { t: r.title, d: F.mid(d) }), function () { F.ops([m ? { coll: "meals", key: d, set: { title: m.title || "", recipe: m.recipe || "", shopping: m.shopping || [], notes: m.notes || "" } } : { coll: "meals", key: d, "delete": true }]); });
           } }, h("span", null, i === 0 ? t("today") : F.long(d)), m && m.title ? h("small", null, m.title) : null);
         })(d, meals[d]));
       }
