@@ -14,7 +14,7 @@ const STATUS = {
   checks: [
     ["This page on wall, phone, TV and e-ink", true, "Opened and used in a desktop browser at each size. Not yet on a real frame, TV or e-ink panel."],
     ["The two sample notes", true, "All dates found, and nothing saved before a yes."],
-    ["165 hidden school notes, no wrong date shown as certain", false, "Not passed after two rounds. On the first 103 notes, wrong dates shown as certain fell from 16 to 5. On 62 new notes there were 9, so the reader still trusts itself too much, and that is being changed. You confirm every date before it is saved. The notes are made up, so they do not replace real ones."],
+    ["268 hidden school notes, no wrong date shown as certain", false, "Nearly. In the third round one wrong date was shown as certain: the date a letter was written. The first round had 16. In 103 new notes the reader found 132 of 134 dates in typed text, and 81 of 85 in the photos that could be read. It now marks too many correct dates for checking, which is being improved. You confirm every date before it is saved. The notes are made up, so they do not replace real ones."],
     ["100,000 edits at the same time, identical everywhere", false, "Not passed. A separate tester is running it against stand-ins for the three services and still finds lost and doubled events, which are being fixed."],
     ["A new family set up in under five minutes", false, "A script has gone through the first start and let a phone in, on the real server. Installing the server is not timed, and no family has tried it."],
     ["A week on a real frame with 1 GB of memory", false, "Needs your frame."]
