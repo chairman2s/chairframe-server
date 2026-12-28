@@ -364,7 +364,7 @@
   /* Every date beside the line it came from. Nothing is saved that nobody has said yes to. */
   F.checkNote = function (raw, photo, boxes) {
     document.getElementById("toast").innerHTML = "";
-    var found = window.Notes ? Notes.read(raw, { today: F.view.today, lang: F.lang === "nb" ? "nb" : "" }) : [], url = photo && URL.createObjectURL(photo);
+    var found = window.Notes ? Notes.read(raw, { today: F.view.today, lang: F.lang === "nb" ? "nb" : "", lines: boxes || null }) : [], url = photo && URL.createObjectURL(photo);
     var add = h("button.act.main", { "data-nav": "1", disabled: true }), rows, chosen = [];
     function count() {
       var n = rows.filter(function (r) { return r.yes; }).length;
