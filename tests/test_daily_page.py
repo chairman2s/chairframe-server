@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+import re
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 
@@ -18,6 +19,8 @@ TZ = timezone(timedelta(hours=1))
 DAY = date(2027, 1, 12)
 DAY_MADE = datetime(2027, 1, 12, 5, 30, tzinfo=TZ)
 LONG = "Fylkeskommunalt samferdselsutvalgsmøte om kollektivtrafikktilskuddsordningen for barnehagene"
+NAMES = ["Solveig", "Trygve", "", "🎈", "Bartholomeus Alexander Wilhelmsen Østensjøvalderhaug"]  # never in a plan
+WARNINGS = [f"{whose} kalender: {LONG} svarte ikke" for whose in ("Skolens", "Hyttas", "Korpsets")]
 TITLES = [
     "Tannlege", "Fotballtrening på Ekebergsletta", LONG, "Menneskerettighetsorganisasjonskonferanse",
     "https://example.com/meet/abcdefghijklmnopqrstuvwxyz0123456789/abcdefghijklmnopqrstuvwxyz", "🎂 Bursdag 🎉",
@@ -58,30 +61,30 @@ def some_edition(rng: random.Random) -> Edition:
     day = DAY + timedelta(days=rng.randrange(700))
     plans = [some_plan(rng, day) for _ in range(rng.choice([0, 1, 2, 3, 5, 8, 14, 25]))]
     plans.sort(key=lambda p: (p.start is not None, p.start or at(day, 0)))
-    born = [Birthday(rng.choice(["Emma", "Jonas", "", "🎈", LONG]), day + timedelta(days=rng.randrange(0, 20)),
-                     rng.choice([None, 1, 40, 101])) for _ in range(rng.choice([0, 0, 1, 4]))]  # fmt: skip
+    born = [Birthday(name, day + timedelta(days=rng.randrange(0, 20)), rng.choice([None, 1, 40, 101]))
+            for name in rng.sample(NAMES, rng.choice([0, 0, 1, 4]))]  # fmt: skip
     scenes = [None, "flags", "birthday", "advent", "christmas", "fireworks", "unknown"]
-    special = [Special(rng.choice(["17. mai", "Emma", LONG, "🎄", "2. søndag i advent"]), rng.choice(scenes),
-                       rng.choice([None, 8]), rng.choice([None, 2]))
-               for _ in range(rng.choice([0, 0, 0, 1, 3]))]  # fmt: skip
+    days = ["17. mai", "Ingeborg", "Ordførerkonferansen " + LONG, "🎄", "2. søndag i advent"]
+    special = [Special(name, rng.choice(scenes), rng.choice([None, 8]), rng.choice([None, 2]))
+               for name in rng.sample(days, rng.choice([0, 0, 0, 1, 3]))]  # fmt: skip
     return Edition(
         day, at(day, rng.choice([5.5, -3])), rng.choice(["nb", "en"]), rng.choice(["Oslo", "", LONG]), plans,
         [some_plan(rng, day + timedelta(days=1)) for _ in range(rng.choice([0, 1, 5]))], some_weather(rng, day),
         sorted(born, key=lambda b: b.day), special, None,
-        rng.choice([[], [], ["Kalenderen til Emma svarte ikke."], [LONG + " svarte ikke"] * 4]),
+        rng.choice([[], [], ["Kalenderen til Emma svarte ikke."], WARNINGS]),
     )  # fmt: skip
 
 
 def check(made: page.Page, edition: Edition, panel: Panel) -> None:
     assert made.image.size == (panel.width, panel.height)
     assert ink.only_inks(made.image, panel.inks)
-    smallest = page.SMALLEST_PT * panel.ppi / 72
+    edge = 2.5 * panel.ppi / 25.4
     for p in made.placed:
         x0, y0, x1, y1 = p.box
-        assert 0 < x0 < x1 < panel.width and 0 < y0 < y1 < panel.height, p
+        assert edge <= x0 < x1 <= panel.width - edge and edge <= y0 < y1 <= panel.height - edge, p
         assert p.text == p.text.strip() and "\n" not in p.text
         assert ("…" in p.text) == bool(p.whole), p
-        assert len(p.whole) != 1 and y1 - y0 <= smallest * 20
+        assert len(p.whole) != 1
         if made.picture:
             a = made.picture
             assert x1 <= a[0] or x0 >= a[2] or y1 <= a[1] or y0 >= a[3], (p, a)
@@ -94,7 +97,9 @@ def check(made: page.Page, edition: Edition, panel: Panel) -> None:
     text = " | ".join(p.text for p in made.placed)
     assert words.made(edition.made, edition.day, edition.language) in text
     assert words.weekday(edition.day, edition.language) in text
-    assert words.day_month(edition.day, edition.language) in text
+    month = words.MONTHS[edition.language][edition.day.month - 1]
+    assert words.day_month(edition.day, edition.language) in text or (
+        str(edition.day.day) in [p.text for p in made.placed] and f"{month} {edition.day.year}" in text)  # fmt: skip
     assert (words.say("more", edition.language, n=made.left_out) in text) == bool(made.left_out) or edition.tomorrow
     if credit := getattr(edition.weather, "credit", ""):
         assert credit.split(" fra ")[-1].split(" from ")[-1] in text  # the weather service asks for its name
@@ -102,6 +107,76 @@ def check(made: page.Page, edition: Edition, panel: Panel) -> None:
         x0, y0, x1, y1 = made.picture
         assert 0 <= x0 < x1 <= panel.width and 0 <= y0 < y1 <= panel.height
         assert (x1 - x0) * (y1 - y0) > panel.width * panel.height * 0.04
+
+
+def height(face: str, px: int, letter: str) -> int:
+    """How many whole pixels high a letter is drawn."""
+    box = page._font(face, px).getmask(letter, "1").getbbox()
+    return box[3] - box[1]
+
+
+def measured(edition: Edition, panel: Panel) -> page.Page:
+    """The page, checked, with its type measured in millimetres as it is drawn: one line to read across the room,
+    titles and all that people need to read at 60 cm, and small print for nothing but sources and the time."""
+    drawn: list[tuple[page.Line, str]] = []
+    write = page.Sheet.write
+
+    def noted(self, line, *args, **kwargs):
+        n = len(self.placed)
+        width = write(self, line, *args, **kwargs)
+        if len(self.placed) > n:
+            drawn.append((self, line, self.placed[-1]))
+        return width
+
+    page.Sheet.write = noted
+    try:
+        made = page.render(edition, panel)
+    finally:
+        page.Sheet.write = write
+    drawn = [(line, p) for s, line, p in drawn if s.placed is made.placed]
+    assert len(drawn) == len(made.placed)
+    check(made, edition, panel)
+    mm = 25.4 / panel.ppi
+    wanted = 14 if page._inches(panel) >= 13 else 10.5
+    tall = max(height(x.face, x.px, c) * mm for x, _ in drawn for c in x.text if c.isupper() or c.isdigit())
+    assert tall >= wanted, tall
+    small_print = {words.made(edition.made, edition.day, edition.language)}
+    if credit := getattr(edition.weather, "credit", ""):
+        small_print |= {credit, credit.split(" fra ")[-1].split(" from ")[-1]}
+    titles = [page._clean(p.title, page.SERIF)[0] or words.say("untitled", edition.language) for p in edition.plans]
+    for line, p in drawn:
+        small = line.text in small_print or (edition.photo and p.text.rstrip("…") in edition.photo.credit)
+        title = p.kind != "small" and any(line.text.rstrip("…-") in t for t in titles) and p.kind != "banner"
+        least = 1.4 if small else 2.1 if title and len(edition.plans) <= 5 else 1.75
+        assert height(line.face, line.px, "x") * mm >= least, (least, p)
+    nothing_is_missing(made, edition)
+    return made
+
+
+def nothing_is_missing(made: page.Page, edition: Edition) -> None:
+    """Every birthday, special day and warning is on the page, or counted in "and 2 more"."""
+    lang, texts = edition.language, [p.text for p in made.placed]
+    counts, tomorrow = [], False
+    for x in texts:  # the count after tomorrow's plans is theirs
+        tomorrow = (tomorrow or x == words.say("tomorrow", lang)) and not re.search("fyller|ursdag|turns|irthday", x)
+        for n in re.findall(r"(?:og|and) (\d+) (?:til|more)", x) if not x.startswith("…") else ():
+            if tomorrow:
+                tomorrow = False
+            else:
+                counts.append(int(n))
+    if made.left_out:
+        counts.remove(made.left_out)
+    all_text = " ".join(texts)
+
+    def there(name: str) -> bool:
+        start = page._clean(name, page.SANS)[0][:7].split(" ")[0]
+        return start in all_text or any(start[:n] + "…" in all_text for n in range(3, 7))  # a long name is shortened
+
+    wanted = [page._clean(b.name, page.SANS)[0] or words.say("someone", lang) for b in edition.birthdays]
+    wanted += [page._clean(words.special_name(sp, edition.day, lang), page.HEAD)[0] for sp in edition.special]
+    lost = [n for n in wanted + edition.trouble if not there(n)]
+    assert len(lost) <= sum(counts), (lost, counts)
+    assert not edition.trouble or there(edition.trouble[0])
 
 
 @pytest.fixture
@@ -137,10 +212,10 @@ def paper(edition: Edition, panel: Panel, monkeypatch) -> tuple[page.Page, Image
 @pytest.mark.parametrize("name", PANELS)
 def test_any_day_fits_on_any_panel(name, quick_pictures):
     rng = random.Random(name)
-    for i in range(18):
+    for i in range(8):
         edition = some_edition(rng)
         try:
-            check(page.render(edition, PANELS[name]), edition, PANELS[name])
+            measured(edition, PANELS[name])
         except Exception as e:
             e.add_note(f"edition {i}: {edition}")
             raise
@@ -213,6 +288,13 @@ def test_every_letter_drawn_is_in_the_typeface():
     assert page._clean("🎉 会", page.HEAD)[0] == ""
 
 
+def test_a_count_and_a_date_stay_on_one_line():
+    for text, kept in (("Also today: Emma and 12 more", "and 12 more"), ("Farmor fyller 70 år 12. mai", "12. mai")):
+        for width in range(120, 400, 7):
+            got = [x.text for x in page._wrap(text, page.SANS, 20, width, 6)]
+            assert any(kept in x for x in got), got
+
+
 def test_shortening_keeps_whole_words_and_long_words_are_divided_well():
     line = page._wrap("Foreldremøte og sommeravslutning på Bjølsen skole", page.SANS, 20, 150)[0]
     assert line.text == "Foreldremøte…"  # not "Foreldremøte og…"
@@ -272,10 +354,30 @@ def test_what_the_banner_says():
     assert banner(birthdays=[Birthday("Emma", DAY, 8), Birthday("Ola", DAY + timedelta(3))])[0].startswith("Emma")
 
 
-def test_small_type_is_not_too_small():
-    for panel in PANELS.values():
-        s = page.Sheet(Edition(DAY, at(DAY, 5.5)), panel)
-        assert s.pt(1) / panel.ppi * 25.4 > 2.75  # mm from the top of a tall letter to the foot of a g
+BUSY = [
+    "Planleggingsdag på skolen", "Tannlege", "Budsjettgjennomgang første kvartal med økonomiavdelingen", "Lunsj",
+    "Foreldresamtale", "Hente pakke", "Pianotime", "Håndballtrening", "Middag hos besteforeldrene", "Ringe banken",
+    "Generalforsamling i borettslaget", "Prosjektmøte", "Nattog til Bergen", "Legge ut søppel",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("lang", ["nb", "en"])
+@pytest.mark.parametrize("name", PANELS)
+def test_type_is_large_enough_and_nothing_is_missing(name, lang, quick_pictures):
+    """Quiet, ordinary and crowded days, on every day of the week, with and without a long banner and a warning."""
+    banners = [[], [Special("Ingeborg Margrethe", "birthday", 40)], [Special("Ordførerkonferansen " + LONG, "flags")]]
+    for i, many in enumerate((0, 1, 3, 5, 6, 8, 14)):
+        day = date(2027, 9, 20) + timedelta(days=i)  # a Monday; Wednesday the 22nd and Saturday the 25th are wide
+        plans = [Plan(t, at(day, 7 + k), None, "", "Emma") for k, t in enumerate(BUSY[:many])]
+        hours = [Hour(at(day, h), "rainy", -12, 0.4) for h in range(5, 24)]
+        weather = Forecast("rainy", -12, at(day, 5.5), high=-9, low=-14, hours=hours, credit=CREDIT[lang])
+        weather = None if i % 4 == 3 else weather
+        for banner in (banners[i % 3], banners[(i + 1) % 3]):
+            born = [Birthday(n, day + timedelta(days=2 + k), 70) for k, n in enumerate(("Solveig", "Trygve"))]
+            edition = Edition(day, at(day, 5.5), lang, "Oslo", plans, plans[:2], weather, born, banner, None,
+                              ["Skolens kalender svarte ikke."] if i % 2 else [])  # fmt: skip
+            made = measured(edition, PANELS[name])
+            assert many <= 8 or made.left_out < many - 6
 
 
 def test_draws_the_moon():

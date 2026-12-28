@@ -222,6 +222,14 @@ def special_name(s: Special, day: date, lang: Language) -> str:
     return _IN_ENGLISH.get(name, name) if lang == "en" else name
 
 
+def unnamed(s: Special, lang: Language) -> str:
+    """A special day whose name has no letters to print."""
+    nb = lang == "nb"
+    names = {"flags": ("Flaggdag", "Flag day"), "christmas": ("Jul", "Christmas"), "advent": ("Advent", "Advent"),
+             "fireworks": ("Nyttår", "New Year")}  # fmt: skip
+    return names.get(s.scene or "", ("Merkedag", "A special day"))[0 if nb else 1]
+
+
 def greeting(s: Special, day: date, lang: Language) -> str:
     """A few words under the name, or none."""
     nb = lang == "nb"
