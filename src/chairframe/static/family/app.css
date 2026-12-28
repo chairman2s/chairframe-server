@@ -54,10 +54,10 @@ nav button.big{color:var(--bg);background:var(--ink);margin:8px 0 8px 12px;borde
 .today .dayhead b{font-size:46px}
 .evs{flex:1;min-height:0;overflow:hidden}
 .ev{display:block;width:100%;color:#fff;border-radius:8px;padding:8px 10px;margin-bottom:6px;position:relative;font-size:17px;line-height:1.2;-webkit-touch-callout:none;overflow:hidden}
-.ev .top{display:flex;align-items:baseline;justify-content:space-between}.ev .time{font-size:15px;margin-bottom:1px;white-space:nowrap}
+.ev .top{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap}.ev .time{font-size:15px;margin-bottom:1px;white-space:nowrap}
 .ev .title{display:block;font-weight:600;overflow-wrap:break-word;word-wrap:break-word;-webkit-hyphens:auto;hyphens:auto}
 .ev .loc{display:block;font-size:15px}
-.ev .who{display:flex;align-items:center;overflow:hidden;margin-left:4px}
+.ev .who{display:flex;align-items:center}.ev .who i:first-child{margin-left:0}
 .ev .who i{font-style:normal;font-weight:700;font-size:14px;margin-left:4px}
 .ev .who .icon{width:14px;height:14px;margin-left:4px}
 .ev.whole{display:flex;flex-direction:row-reverse;justify-content:space-between}.ev.whole .icon{display:none}
@@ -149,7 +149,7 @@ textarea{height:auto;padding:10px 12px;resize:none;display:block}input:focus,sel
 /* phone */
 .phone header{flex-wrap:wrap;padding:12px 16px 8px}.phone h1{font-size:25px}.phone .steps{margin-right:-6px}.phone .weekno{min-width:70px;padding:0 2px}.phone .weekno.away{padding:0 14px}.phone .chips{width:calc(100% + 32px);margin:10px -16px 0;padding:0 8px;overflow-x:auto}
 .phone nav{height:62px;padding:0}.phone nav button{flex-direction:column;font-size:13px}.phone nav button span{margin:2px 0 0}
-.phone nav button.big{position:fixed;right:16px;bottom:78px;width:60px;height:60px;border-radius:30px;margin:0;z-index:5;box-shadow:0 4px 14px rgba(0,0,0,.3)}.phone nav button.big span{display:none}
+.phone nav button.big{position:fixed;right:16px;bottom:78px;width:60px;height:60px;border-radius:30px;margin:0;z-index:5;box-shadow:0 4px 14px rgba(0,0,0,.3)}.phone nav button.big span{display:none}.phone:not(.tab-week) nav button.big{display:none}
 .agenda{padding-bottom:80px;border-top:1px solid var(--line)}.aday{padding:4px 16px 10px;border-bottom:1px solid var(--line)}.aday.today{background:var(--now);color:var(--nowink)}
 .ahead{display:flex;align-items:baseline;width:100%;padding:8px 0;font-size:18px}.ahead b{font-size:30px;line-height:1;margin-right:10px}.ahead span{flex:1}.ahead .icon{align-self:center;opacity:.6}
 .aday .meal{border-top:0;min-height:44px;padding:0}
@@ -159,7 +159,7 @@ textarea{height:auto;padding:10px 12px;resize:none;display:block}input:focus,sel
 @media (max-width:640px){.shade{align-items:flex-end}.sheet,.sheet.wide{max-width:100%;width:100%;max-height:calc(100% - 24px);border-radius:16px 16px 0 0}.sheetbody{padding:8px 18px 14px}.noteboard{display:block}.noteboard img{max-width:100%;max-height:34vh;object-fit:contain;margin:0 0 12px;position:static}.three{flex-wrap:wrap}.three>:first-child{flex:1 0 calc(100% - 12px)}.code{font-size:60px}}
 /* a wall that stands upright: the week in rows */
 @media (orientation:portrait){.wall h1{font-size:28px}.wall header{flex-wrap:wrap}.wall .chips{width:100%;margin:10px 0 0 -8px}.wall .week{flex-direction:column}.wall .day{flex-direction:row;border-left:0;border-top:1px solid var(--line);padding:6px 16px}.wall .day.today{flex-grow:1.8}.wall .dayhead{width:110px;display:block}.wall .dayhead span{display:block}.wall .dayhead .icon{display:none}.wall .evs{display:flex;flex-wrap:wrap;align-content:flex-start}.wall .ev{width:calc(33.33% - 6px);margin-right:6px}.wall .meal{width:150px;border-top:0;border-left:2px solid;padding:0 0 0 10px}}
-@media (max-width:1150px) and (orientation:landscape){.wall h1{font-size:26px}.wall .chip{padding:0 12px;margin-left:6px}.wall .chips{margin-left:10px}.wall header{padding:10px 14px}.wall nav button.big span{display:none}.wall nav button.big{flex:0 0 72px}}
+@media (max-width:1150px) and (orientation:landscape){.wall h1{font-size:26px}.wall .chip{padding:0 12px;margin-left:6px}.wall .chips{margin-left:10px}.wall .ev .who .icon{display:none}.wall header{padding:10px 14px}.wall nav button.big span{display:none}.wall nav button.big{flex:0 0 72px}}
 
 /* tv: dark, large, one day at a time */
 .tv{--bg:#16181a;--ink:#f7f7f5;--soft:#b0b5b9;--line:#33373a;--field:#26292c;background:var(--bg);color:var(--ink)}
