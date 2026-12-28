@@ -4,10 +4,12 @@ The photo is straightened and evened out first, since a note photographed at the
 half in shadow, and then given to the `tesseract` program on this machine. Nothing is kept.
 """
 
+import contextlib
 import io
 import itertools
 import math
 import os
+import re
 import shutil
 import statistics
 import subprocess
@@ -25,6 +27,10 @@ LONG_SIDE = 2800
 TEXT_HEIGHT = 24
 """The height of small letters (x-height) that Tesseract reads best is some 20–30 pixels."""
 TIMEOUT = 60.0
+EXTRA = 8.0
+"""Seconds for each further look at an unclear photo; the first may take what is left of TIMEOUT on a busy machine."""
+ENOUGH = 14.0
+"""After this many seconds no further look is begun."""
 WAIT = 60.0
 FORMATS = ("JPEG", "PNG", "WEBP", "HEIF", "MPO")
 
@@ -71,7 +77,8 @@ def read(jpeg: bytes, lang: str = "") -> dict:
     → {"text": "…", "lines": [{"text", "x", "y", "w", "h", "conf", "digits", "n", "cells"}]}: the box as parts (0–1) of
     the upright photo's width and height, `conf` 0–100, `digits` the same for the least clear number on the
     line (-1: no number), and `n` the line's place in `text`, which also has empty lines between paragraphs.
-    `cells` are the parts of the line that stand apart, as in a table: [place in "text", left, right] on the page.
+    `cells` are the parts of the line that stand apart, as in a table: [place in "text", left, right,
+    middle from the top], all as parts of the width of the levelled page.
     A photo that was hard to read also has "warning", a sentence for the person. None read at all raises `Unreadable`.
     """
     if not available():
@@ -296,49 +303,94 @@ def _unread(im: Image.Image, words: list[dict]) -> float:
     return float(ink.sum()) / total
 
 
+def _month(words: list[dict]) -> bool:
+    """A month drawn as a table: a good part of the numbers 1–31, and little else."""
+    days = {w["text"].strip(".|") for w in words} & {str(n) for n in range(1, 32)}
+    if sum(re.match(r"\d{1,2}[./]\d", w["text"]) is not None for w in words) > 2:
+        return False  # a list of whole dates
+    return len(days) >= 9 and sum(w["conf"] > 50 for w in words) < 5 * len(days)
+
+
 def _read(picture: Image.Image, lang: str, until: float) -> dict:
     flat = even_light(picture)
+    begun = time.monotonic()
 
-    def attempt(im: Image.Image, layout: str = "4", creased: bool = False) -> tuple[list[dict], float, float]:
+    def attempt(
+        im: Image.Image,
+        layout: str = "4",
+        creased: bool = False,
+        limit: float = TIMEOUT,
+        own_size: bool = False,
+        most: float = 10e6,
+    ) -> tuple[list[dict], float, float]:
         nonlocal unread
         angle = skew(im)
         if creased and abs(angle) < 2:  # bent lines have no common slope, and creases no letter height
             angle = 0.0
         level = im.rotate(angle, Image.Resampling.BICUBIC, expand=True, fillcolor=255) if angle else im
         height = text_height(level) if not creased else TEXT_HEIGHT if max(im.size) > 1500 else TEXT_HEIGHT / 2
+        if own_size:
+            height = None
         scale = min(3.0, max(0.5, TEXT_HEIGHT / height)) if height else 1.0
-        scale = min(scale, 4200 / max(level.size))
+        scale = min(scale, 4200 / max(level.size), max(1.0, math.sqrt(most / (level.width * level.height))))
         if abs(scale - 1) > 0.15:
             level = level.resize((round(level.width * scale), round(level.height * scale)), Image.Resampling.LANCZOS)
         else:
             scale = 1.0
         args = ["-l", lang, "--oem", "1", "--psm", layout, "-c", "preserve_interword_spaces=1", "tsv"]
-        words = _words(_run(level, args, until))
-        if not creased:
+        words = _words(_run(level, args, min(until, time.monotonic() + limit)))
+        if not creased and not own_size:
             unread = _unread(level, words)
         return words, angle, scale
 
+    def poor() -> bool:
+        return _sure(words) < 90 or unread >= 0.2
+
+    def spent() -> bool:
+        return time.monotonic() - begun > ENOUGH
+
+    def table() -> tuple | None:
+        # the lines of a table hide its numbers from a reader that looks for lines of text; this one looks for words
+        try:
+            seen = attempt(flat.rotate(turned, expand=True), "11", limit=EXTRA, own_size=True)
+        except ReadError:
+            return None
+        # it is also right when the height of the letters was misjudged, and the first look saw next to nothing
+        clear = sum(_clear(w) for w in seen[0])
+        return seen if _month(seen[0]) or clear > max(3, 2 * sum(_clear(w) for w in words)) else None
+
     turned, unread = 0, 0.0
     words, angle, scale = attempt(flat)
-    if sum(_clear(w) for w in words) < min(8, 0.3 * len(words) + 2):
+    better = table() if poor() else None
+    if not better and sum(_clear(w) for w in words) < min(8, 0.3 * len(words) + 2):
         # taken from above, a phone does not always know which way is up
         for quarter in _turns(flat, until):
-            other = attempt(flat.rotate(quarter, expand=True))
+            if spent():
+                break
+            try:
+                other = attempt(flat.rotate(quarter, expand=True), limit=EXTRA, most=5e6)
+            except Busy:
+                continue
             if _quality(other[0]) > 1.5 * _quality(words):
                 (words, angle, scale), turned = other, quarter
+                if _sure(words) < 90 and not spent():  # that was a quick look
+                    with contextlib.suppress(Busy):
+                        words, angle, scale = attempt(flat.rotate(quarter, expand=True), limit=2 * EXTRA)
+                better = table() if poor() and not spent() else None
                 break
+    if better:
+        words, angle, scale = better
+    unclear = not better and poor()
     # creased or folded paper: another way to take the light away, and lines that need not be straight
     for layout in ("4", "11"):
-        if _sure(words) >= 90 and unread < 0.2:
-            break
-        if until - time.monotonic() < TIMEOUT / 2:  # better what there is than nothing at all
+        if not unclear or spent():  # better what there is than nothing at all
             break
         try:
-            other = attempt(creased_light(picture.rotate(turned, expand=True)), layout, creased=True)
+            other = attempt(creased_light(picture.rotate(turned, expand=True)), layout, creased=True, limit=EXTRA)
         except ReadError:
             break
         if _quality(other[0]) > 1.05 * _quality(words):
-            (words, angle, scale), unread = other, 0.0
+            (words, angle, scale), unclear = other, _sure(other[0]) < 90
         elif _sure(words) >= 90:
             break  # what is left dark is no text
     upright = flat.rotate(turned, expand=True).size if turned else flat.size
@@ -397,6 +449,10 @@ def _box(line: list[dict]) -> tuple[int, int, int, int]:
     )
 
 
+def _middle(w: dict) -> float:
+    return w["y"] + w["h"] / 2
+
+
 def _same_row(a: list[dict], b: list[dict]) -> bool:
     ax0, ay0, ax1, ay1 = _box(a)
     bx0, by0, bx1, by1 = _box(b)
@@ -417,12 +473,12 @@ def _result(lines: list[list[dict]], size: tuple[int, int], angle: float, scale:
             text.append("")
         bottom = y1
         words = group[0]["text"]
-        cells = [[0, x0, group[0]["x"] + group[0]["w"]]]
+        cells = [[0, x0, group[0]["x"] + group[0]["w"], _middle(group[0])]]
         for a, b in itertools.pairwise(group):
             gap = b["x"] - (a["x"] + a["w"])
             words += "   " if gap > 1.6 * tall else " "
             if gap > 1.6 * tall:
-                cells.append([len(words), b["x"], 0])
+                cells.append([len(words), b["x"], 0, _middle(b)])
             cells[-1][2] = b["x"] + b["w"]
             words += b["text"]
         # the box in the photo as it was taken: turn the corners back
@@ -442,7 +498,7 @@ def _result(lines: list[list[dict]], size: tuple[int, int], angle: float, scale:
                 "conf": round(statistics.fmean(w["conf"] for w in group)),
                 "digits": round(min(numbers)) if numbers else -1,
                 "n": len(text),
-                "cells": [[at, *(round(v / scale / level[0], 4) for v in ends)] for at, *ends in cells],
+                "cells": [[at, *(round(v / scale / level[0], 4) for v in where)] for at, *where in cells],
             }
         )
         text.append(words)

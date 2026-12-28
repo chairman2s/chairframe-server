@@ -93,7 +93,7 @@ fr 12. Karneval
   ['nb: dots with spaces', 'Torsdag 14 . januar kl . 18 . 00 - 20 . 00 Klassefest', [['2027-01-14T18:00/2027-01-14T20:00', /Klassefest/, '+']]],
   ['nb: moved, short', 'Foreldremøtet 14. januar flyttes til 21. januar.', [['2027-01-21', /Foreldremøte/, '']]],
   ['nb: two weekdays in a week', 'Vi går på ski tirsdag og torsdag i uke 6.', [['2027-02-09', /ski/i, '+'], ['2027-02-11', /ski/i, '+']]],
-  ['nb: two concerts', 'Skolens nyttårskonsert søndag 10. januar kl. 16 og 18.', [['2027-01-10T16:00/2027-01-10T17:00', /konsert/, '+']]],
+  ['nb: two concerts', 'Skolens nyttårskonsert søndag 10. januar kl. 16 og 18.', [['2027-01-10T16:00/2027-01-10T17:00', /konsert/, '+'], ['2027-01-10T18:00/2027-01-10T19:00', /konsert/, '+']]],
   ['nb: d/m-d/m', 'Påsketur 20/3-22/3 (Trysil)', [['2027-03-20/2027-03-23', /Påsketur/, '+']]],
   ['nb: price per week', 'Ferieklubb uke 26 og 27. Pris per uke: 1 850 kr', [['2027-06-28/2027-07-12', /Ferieklubb/, '+']]],
   ['nb: next week', 'Neste uke er det planleggingsdag på mandag og tur på torsdag.', [['2027-01-04', /planleggingsdag/i, ''], ['2027-01-07', /./, '']]],
@@ -1105,6 +1105,100 @@ Alle familier tar med en kake`,[['2027-02-25',/lotteri/i,'c']]],
 [`Husk ski og staver mandag 25. januar.`,[['2027-01-25',/ski/i,'c']]],
 [`Klassen vår har ansvar for morgensamling fredag 26. februar.`,[['2027-02-26',/samling|ansvar/i,'c']]],
 [`Loppemarked lørdag 20. februar kl. 10-15 og søndag 21. februar kl. 11-14.`,[['2027-02-20',/loppe/i,'c'],['2027-02-21',/loppe/i,'c']]],
+
+[`Middagsplan
+Mandag 11. januar: Fiskegrateng
+Tirsdag 12. januar: Pasta med tomatsaus
+Onsdag 13. januar: Kyllingsuppe
+Torsdag 14. januar: Pølser i brød`,[]],
+[`11.01 Lapskaus
+12.01 Torsk
+13.01 Pannekaker
+14.01 Grønnsakssuppe
+15.01 Pizza`,[]],
+[`School dinners
+Mon 11 Jan - Roast chicken
+Tue 12 Jan - Jacket potato
+Wed 13 Jan - Beef stew
+Thu 14 Jan - Cheese pie
+Fri 15 Jan - Fish fingers`,[]],
+[`Vaktliste kjøkken
+11.01 Aud
+12.01 Bo
+13.01 Eli
+14.01 Finn`,[['2027-01-11',/./,'u'],['2027-01-12',/./,'u'],['2027-01-13',/./,'u'],['2027-01-14',/./,'u']]],
+[`14. januar 2027: Skolen har innført nytt system for fravær. Alle meldinger går nå via appen.`,[]],
+[`Torsdag 14. januar 2027. Fire elever har fått stipend.`,[]],
+[`January 12, 2027 — The district opened its new kitchen. Meals will be served warm.`,[]],
+[`Lillevik, tirsdag 12. januar: Biblioteket har fått tusen nye bøker.`,[]],
+[`Hyttetur 14./15. mars for speiderne`,[['2027-03-14',/hyttetur/i,'u']]],
+[`Foreldresamtaler 9./10. februar i klasserommet.`,[['2027-02-09',/samtale/i,'u']]],
+[`Vinterleir 26./27./28. februar`,[['2027-02-26',/leir/i,'u']]],
+[`Turnoppvisning lørdag 13. mars kl. 12.00 og kl. 15.00 i Lillehallen.`,[['2027-03-13',/turn/i,'u']]],
+[`School musical, Friday 19 March. Performances at 2pm and 6.30pm.`,[['2027-03-19',/musical/i,'u']]],
+[`Fotballskole for barn født før 1. januar 2021. Oppstart lørdag 10. april.`,[['2027-04-10',/fotball|oppstart/i,'u']]],
+[`Children must be 5 by 31 August to join. Trial session on Saturday 6 March at 10am.`,[['2027-03-06',/trial/i,'c']]],
+[`Barn som har fylt 6 år innen 1. mai kan delta.`,[]],
+[`Foreldremøte torsdag 4. februar klokka kvart på sju.`,[['2027-02-04',/foreldremøte/i,'u']]],
+[`Konsert fredag 26. februar kl. l8.3O i aulaen`,[['2027-02-26',/konsert/i,'u']]],
+[`Disco Friday 5 March at 6ish until late`,[['2027-03-05',/disco/i,'u']]],
+[`Juniorklubb onsdag 10. februar, dørene åpner sytten tretti.`,[['2027-02-10',/klubb/i,'u']]],
+[`Kakefest tirsdag 16. februar kl 14:00–15:30 på SFO.`,[['2027-02-16',/kakefest/i,'c']]],
+[`Vi arrangerer pysjamasfest på biblioteket fredag 29. januar kl. 18–20.`,[['2027-01-29',/pysjamas/i,'c']]],
+[`Foreldregruppa møtes mandag 1. mars kl. 19.30 hos Anne.`,[['2027-03-01',/gruppa|møt/i,'c']]],
+[`Klassens time blir flyttet ut i skogen onsdag 24. februar.`,[['2027-02-24',/./,'u']]],
+[`Skidag for 5.–7. trinn onsdag 10. februar. Vi reiser med buss kl. 08.30 og er tilbake kl. 14.`,[['2027-02-10',/skidag/i,'c']]],
+[`Hei, minner om at det er dugnad på lekeplassen lørdag 24. april kl. 11!`,[['2027-04-24',/dugnad/i,'c']]],
+[`Vaccinations for Year 9 will be given on Thursday 4 February.`,[['2027-02-04',/vaccin/i,'c']]],
+[`The book bus comes to school on Monday 25 January.`,[['2027-01-25',/bus/i,'c']]],
+[`Family swim session Sunday 14 February 3-5pm`,[['2027-02-14',/swim/i,'c']]],
+[`Kjære foresatte, torsdag 25. februar inviterer 3. trinn til kunstutstilling i foajeen kl. 17.`,[['2027-02-25',/utstilling/i,'c']]],
+[`Barselgruppa har treff tirsdag 2. februar kl. 11 på helsestasjonen.`,[['2027-02-02',/treff|barsel/i,'c']]],
+[`Lucas skal til tannlegen torsdag 28. januar kl. 10.20.`,[['2027-01-28',/tannlege/i,'c']]],
+[`Exam: Maths paper 1, Tuesday 18 May, 9.00am`,[['2027-05-18',/math/i,'c']]],
+[`Skolens dag feires lørdag 8. mai fra kl. 11 til kl. 15 med boder og musikk.`,[['2027-05-08',/skolens dag/i,'c']]],
+[`Ta med gymtøy torsdag 21. januar.`,[['2027-01-21',/gymtøy/i,'c']]],
+
+[`Hva spiser vi?
+18.01 Kjøttkaker
+19.01 Laks
+20.01 Tomatsuppe
+21.01 Karbonader
+22.01 Taco`,[]],
+[`Menu week 3
+Monday 18 January: tomato soup
+Tuesday 19 January: meatballs
+Wednesday 20 January: baked salmon`,[]],
+[`Supper: 18 Jan burgers, 19 Jan curry, 20 Jan omelette, 21 Jan risotto`,[]],
+[`Ordensvakter
+Mandag 18. januar: Kim
+Tirsdag 19. januar: Sol
+Onsdag 20. januar: Pål
+Torsdag 21. januar: Ine`,[['2027-01-18',/./,'u'],['2027-01-19',/./,'u'],['2027-01-20',/./,'u'],['2027-01-21',/./,'u']]],
+[`13. januar 2027: Kommunen bygger ny gang- og sykkelvei forbi skolen.`,[]],
+[`Monday 11 January 2027 - The school kitchen won first prize for its bread.`,[]],
+[`Storvik 14. januar. Elevrådet har samlet inn penger til nye bøker.`,[]],
+[`15.01.2027 Ny lekeplass på plass i skolegården`,[]],
+[`Speiderhelg 20./21. februar på Granhytta`,[['2027-02-20',/speider/i,'u']]],
+[`Tentamen 3./4. mars`,[['2027-03-03',/tentamen/i,'u']]],
+[`Barneteater søndag 7. februar kl. 13 og 15.30.`,[['2027-02-07',/teater/i,'u']]],
+[`Carol service rehearsal Tuesday 2 March, 1.15pm and 5pm`,[['2027-03-02',/rehearsal|carol/i,'u']]],
+[`Open to children aged 4 before 1 September. Taster day is Friday 12 March.`,[['2027-03-12',/taster/i,'c']]],
+[`Deltakere må være fylt 10 år innen 1. juni.`,[]],
+[`Foreldrekveld mandag 8. mars, vi starter seks presis.`,[['2027-03-08',/foreldrekveld/i,'u']]],
+[`Kickoff tirsdag 9. februar kl. I8.oo`,[['2027-02-09',/kickoff/i,'u']]],
+[`Skøytekveld på dammen onsdag 27. januar kl. 18-20. Gratis utlån av skøyter.`,[['2027-01-27',/skøyte/i,'c']]],
+[`Emma har fysioterapi mandag 25. januar kl. 14.15.`,[['2027-01-25',/fysio/i,'c']]],
+[`Year 6 leavers' photo is on Friday 11 June at 10am.`,[['2027-06-11',/photo/i,'c']]],
+[`Korpset øver ekstra lørdag 6. mars kl. 10-14.`,[['2027-03-06',/korps|øver/i,'c']]],
+[`Det blir temauke om havet, og fredag 5. februar inviterer vi til utstilling kl. 13.`,[['2027-02-05',/utstilling/i,'c']]],
+[`The dentist van visits school on Tuesday 16 March.`,[['2027-03-16',/dentist/i,'c']]],
+[`Klassefest for 4B fredag 12. mars kl. 17.30 hos familien Berg.`,[['2027-03-12',/klassefest/i,'c']]],
+[`Innlevering av norskoppgave torsdag 11. februar.`,[['2027-02-11',/norsk|innlevering/i,'c']]],
+[`Skolen inviterer til kaffe og kake torsdag 18. mars kl. 8.15 i kantina.`,[['2027-03-18',/kaffe/i,'c']]],
+[`Vinteraktivitetsdag tirsdag 9. februar. Ta med ski, akebrett eller skøyter.`,[['2027-02-09',/aktivitet/i,'c']]],
+[`End of term is Thursday 25 March at 2pm.`,[['2027-03-25',/term/i,'c']]],
+[`Girls' football tournament, Saturday, April 17, 9:30 AM, North Field`,[['2027-04-17',/tournament/i,'c']]],
 ];
 
 test('sure means right, and what is plainly written is sure', () => {
@@ -1157,4 +1251,41 @@ test('hours without kl, and a place is not a name', () => {
   assert.equal(one('Dato | Tid | Hva\n21.01.2027 | 18-20 | Foreldremøte'), '2027-01-21T18:00 2027-01-21T20:00 Foreldremøte ');
   assert.equal(one('Sat 30 Jan 10-2 Fair'), '2027-01-30T10:00 2027-01-30T14:00 Fair ');
   assert.equal(one('Riverside Hall, Saturday 23 January, 7-9pm: Quiz night'), '2027-01-23T19:00 2027-01-23T21:00 Quiz night Riverside Hall');
+});
+
+test('a month in a photo is read from where its numbers stand, also when some are lost or misread', () => {
+  const lines = [];
+  const add = (text, cells) => lines.push({ text, cells, x: 0, y: 0, w: 1, h: 0.02, conf: 90, digits: 90, n: lines.length });
+  const names = { 2: 'Svømming', 12: 'Karneval', 16: 'Tur til gård', 26: 'Bakedag' };
+  add('Februar 2027', [[0, 0.4, 0.6, 0.05]]);
+  for (let week = 0; week < 4; week++) { // February 2027 starts on a Monday
+    for (const under of [false, true]) {
+      let text = '';
+      const cells = [];
+      for (let day = week * 7 + 1; day < week * 7 + 8; day++) {
+        const word = under ? names[day] : { 3: '31', 10: '', 20: '' }[day] ?? String(day);
+        if (!word) { continue; }
+        text += text ? '   ' : '';
+        const left = 0.05 + 0.13 * ((day - 1) % 7);
+        cells.push([text.length, left, left + 0.013 * word.length, 0.2 + 0.1 * week + (under ? 0.04 : 0)]);
+        text += word;
+      }
+      if (text) { add(text, cells); }
+    }
+  }
+  const got = Notes.read(lines.map((l) => l.text).join('\n'), { today: '2027-01-08', lang: 'nb', lines });
+  assert.deepEqual(got.map((g) => `${g.start} ${g.title}`), ['2027-02-02 Svømming', '2027-02-12 Karneval', '2027-02-16 Tur til gård', '2027-02-26 Bakedag']);
+  assert.ok(got.every((g) => g.sure < 0.75 && g.flags.includes('grid')));
+});
+
+test('menus, two days with a slash, two showings, ages, and times that were not understood', () => {
+  const read = (text) => Notes.read(text, { today: '2027-01-08', lang: '' });
+  assert.deepEqual(read('11.01 Lapskaus\n12.01 Torsk\n13.01 Pannekaker\n14.01 Grønnsakssuppe'), []);
+  assert.deepEqual(read('Hyttetur 14./15. mars').map((g) => [g.start, g.end, g.title]), [['2027-03-14', '2027-03-16', 'Hyttetur']]);
+  assert.deepEqual(read('Kurs 3./10. mars').map((g) => g.start), ['2027-03-03', '2027-03-10']);
+  assert.deepEqual(read('Konsert søndag 7. februar kl. 13 og 15.30.').map((g) => g.start), ['2027-02-07T13:00', '2027-02-07T15:30']);
+  assert.deepEqual(read('Children must be 5 by 31 August to join.'), []);
+  assert.equal(read('Påmelding for barn fra 6 år innen 1. februar').length, 1);
+  assert.ok(read('Konsert fredag 26. februar kl. l8.3O i aulaen').every((g) => g.sure < 0.75 || g.start.endsWith('T18:30')));
+  assert.ok(read('Foreldrekveld mandag 8. mars, vi starter seks presis.')[0].sure < 0.75);
 });

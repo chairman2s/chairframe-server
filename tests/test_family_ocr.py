@@ -217,3 +217,12 @@ def test_only_one_at_a_time(monkeypatch):
     monkeypatch.setattr(ocr, "WAIT", 0.01)
     with ocr._one_at_a_time, pytest.raises(ocr.Busy):
         ocr.read(jpeg(page()))
+
+
+def test_a_month_drawn_as_a_table_is_known_by_its_numbers():
+    def words(*texts):
+        return [{"text": t, "conf": 90.0} for t in texts]
+
+    assert ocr._month(words("Februar", *map(str, range(1, 20)), "Skidag", "Karneval"))
+    assert not ocr._month(words("Vi", "skal", "på", "tur", "3", "4"))
+    assert not ocr._month(words("04.01", "19.01", "03.02", *map(str, range(1, 12))))
