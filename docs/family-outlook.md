@@ -1,0 +1,141 @@
+# Outlook calendars
+
+`family/outlook.py` links a calendar of a Microsoft account (Outlook.com, Hotmail, Microsoft 365) through Microsoft Graph v1.0.
+It implements `Service` from [family.md](family.md). Read 28 December 2026.
+
+**No real account has been used yet.** Everything here is proved against `tests/family_fakes/outlook_fake.py`, a pretend Graph written from
+the pages listed below. What those pages leave open is under [Not certain](#not-certain), the most dangerous first.
+
+## What the owner must do once
+
+Without this, nobody can link an Outlook calendar. It gives one public number, the client id, which goes into the product.
+There is no secret, and no server of ours is involved: each home server talks to Microsoft directly.
+
+1. **Have a directory (tenant).** Since June 2024 an app cannot be registered on a personal account alone [1]. Microsoft's guide asks for an
+   Azure account with an active subscription, and links to a free one [2]. Use a work account of the company in that directory,
+   not a personal Microsoft account: an app registered with a personal account can never be publisher verified [3].
+2. Open <https://entra.microsoft.com> → **Entra ID** → **App registrations** → **New registration**.
+3. **Name**: `ChairFrame`. People see it when they log in.
+4. **Supported account types**: **Any Entra ID Tenant + Personal Microsoft accounts**. The login uses `/common`, which needs this one.
+5. No redirect URI. **Register**.
+6. **Authentication** → **Settings** → **Allow public client flows** → **Enabled** → **Save**. Without it the login with a code is refused.
+7. **API permissions** → **Add a permission** → **Microsoft Graph** → **Delegated permissions**: `Calendars.ReadWrite`, `User.Read`,
+   `offline_access`. No admin consent for these is granted here; each person consents for themselves.
+8. **Branding & properties**: the home page, terms and privacy pages, and a publisher domain that you own. Not `*.onmicrosoft.com`.
+9. **Overview** → copy **Application (client) ID**. Set it as `MS_CLIENT_ID` on the server.
+10. Try it with one Outlook.com account and one work account. Then work through [Not certain](#not-certain).
+
+Do **not** make a client secret: it would be in every home, and a public client needs none.
+
+### Publisher verification
+
+It puts a blue "verified" badge with the company's name on the consent page. Needed [3]:
+
+- a Microsoft AI Cloud Partner Program account (the partner *global* account) that has passed Microsoft's check of the company;
+- the directory with the app linked to that account;
+- the publisher domain equal to the domain of the e-mail address used in that check, or a DNS-verified domain of the directory;
+- a person with the right role in both places, signed in with multifactor authentication.
+
+Then: app registration → **Branding & properties** → **Publisher verification** → enter the Partner One ID.
+
+| | Without | With |
+|---|---|---|
+| Personal accounts (most families) | They can log in, and the consent page says **Unverified** | The company's name with the badge |
+| Work and school accounts | Where risk-based step-up consent is on, people cannot consent themselves to a new unverified app from another directory. An administrator has to | People can consent, where their administrator's policy allows it |
+
+The first row is our reading: Microsoft describes the block for people in *directories* and says nothing of one for personal accounts.
+
+**Cost: none.** "Microsoft doesn't charge developers for publisher verification", and there are no charges for the prerequisites [3]. The registration
+and Graph's calendar calls are not billed either, as far as the pages read here say. A free Azure account may ask for a payment card.
+The company check in Partner Center takes time and papers: begin early.
+
+## Logging in
+
+Device code flow [4]. `login_start` gives an address and a short code; the person types the code on their phone within 15 minutes; `login_poll` is asked every
+`interval` seconds. Nothing has to reach the home server from outside. A personal account is asked to sign in a second time on that page.
+
+Refresh tokens last 90 days since the last use, and each use gives a new one. Microsoft does not revoke the old one [5]. `Tokens` saves the new
+one before it uses the access token and keeps the one before it, so a crash at any point leaves one that works. A changed password ends them: `Denied`, and
+the person logs in again.
+
+## How it works
+
+| | |
+|---|---|
+| One series | the master, its `exceptionOccurrences` and `cancelledOccurrences`, read in one request [6][7]. The etag covers all of them |
+| What is new | a list of all events with their `changeKey`, compared with the last one, and `calendarView/delta` [8] for series where one date changed. The delta is only a hint: v1.0 has it for a window of dates only, it names deleted occurrences without their series, and people report that it misses deleted series. Everything is read once a day |
+| Deleted | not in the list, and not found when asked for. An empty list alone deletes nothing |
+| Same event twice | our key is in an extended property that `create` searches for first [9]; `transactionId` covers a repeat within one call |
+| Two writers | the state is read and compared before each write, and `If-Match` is sent. Only fields that changed are sent |
+| Texts | sent as plain text; Outlook makes HTML of it. A body people wrote is not touched unless the notes changed. The block with the link of an online meeting stays, as Microsoft requires [10] |
+| Time zones | Windows names [11]. `Europe/Oslo` and `Europe/Berlin` are the same zone in Outlook, so the event also remembers ours |
+| Cut off in the middle | the marker described at the top of `outlook.py` |
+
+Not touched by us: guests, reminders, categories, colours, attachments, how free or busy it shows.
+
+### What Outlook cannot hold
+
+`fits()` says these in words, and the event then stays on the wall:
+
+- hourly rules; more than one weekday-in-month or day of the month ("the 1st and 15th"); several months of the year; week numbers; the fifth Tuesday;
+- day 29, 30 or 31 "only in months that have it", and 29 February: Outlook takes the last day of a shorter month [12]. "The last day of the month" works;
+- an interval over 99 or more than 999 times [12][13];
+- a repeating event whose first date is not one its rule gives;
+- one date moved to or past the day of its neighbour [10]. A daily event can therefore never have a date moved to another day;
+- a repeating event that lasts into its next time;
+- events over five years [14]; the zone `Antarctica/Troll`.
+
+Titles and places are cut at 255 characters in Outlook [15]; the whole text stays with us.
+
+### Meetings
+
+- **Someone else organises it**: never written. `update` returns it as it is, `delete` leaves it. `Remote.raw["read_only"]` has the words.
+- **The person organises it and it has guests**: Outlook mails the guests on every change, and once more for each date that was changed separately [10]; deleting
+  it sends a cancellation [16]. Graph has no switch for this. We therefore write to a meeting only when something Outlook shows has changed. Moving a
+  series with single-date changes, or bringing back a cancelled date, takes several requests, and so may send several mails.
+
+### What a person's own change does
+
+- Moving a whole series in Outlook makes Outlook forget its single-date changes. We report that as it is.
+- "This and all later dates" in Outlook ends one series and starts another. The new one is an event of its own here.
+
+## Not certain
+
+To try with a real Outlook.com account **and** a Microsoft 365 account, in this order. The fake has a switch for those marked ⇄, and the tests run both ways.
+
+1. **Is `If-Match` honoured for events?** ⇄ Microsoft's page for updating events does not mention it; only the general list of errors has 412. If not, a person's edit of
+   the *same field* in the fraction of a second between our reading and writing is lost.
+2. **How large may an extended property be?** The marker holds all single-date changes of a series. If a very long one is refused, nothing has been written, and the
+   account says so.
+3. **Which changes make Outlook forget single dates?** ⇄ Documented for Exchange ActiveSync only (times or rule). Dates that survive are handled.
+4. **Does a cancelled date come back** when the series is made a single event (`recurrence: null`) and then a series again in the next request? Graph has
+   no other way. If not, we say so in words and the date stays cancelled there.
+5. **Does the master get a new `changeKey` when one date changes?** ⇄ If not, and the calendar has no delta either, such a change is seen at the next daily reading.
+6. **Can exceptions and extended properties be read in one request?** ⇄ If refused, two are used.
+7. **Does an event in Deleted Items still answer to its immutable id?** ⇄ Assumed yes; we check that it is in the calendar by its `iCalUId`.
+8. **Is delta there for calendars other than the main one in v1.0?** ⇄ Microsoft's pages disagree. If not, the list alone is used.
+9. **All-day events**: ⇄ midnight in the zone asked for, or converted to it. Both are read right.
+10. **Zones that are new in Unicode's table** (such as "Alberta Standard Time") may be refused by Exchange; the event then stays on the wall with the reason.
+11. **What is left when the last date of a series is deleted.** Not in the fake.
+12. **`31`** in a monthly rule as "the last day" is documented for Exchange Web Services and Planner, not for Graph's events.
+
+## Read
+
+1. <https://learn.microsoft.com/entra/identity-platform/reference-breaking-changes> (June 2024)
+2. <https://learn.microsoft.com/entra/identity-platform/quickstart-register-app>
+3. <https://learn.microsoft.com/entra/identity-platform/publisher-verification-overview>, <https://learn.microsoft.com/entra/identity-platform/howto-configure-publisher-domain>
+4. <https://learn.microsoft.com/entra/identity-platform/v2-oauth2-device-code>
+5. <https://learn.microsoft.com/entra/identity-platform/refresh-tokens>
+6. <https://learn.microsoft.com/graph/api/resources/event>
+7. <https://learn.microsoft.com/graph/api/event-get>, <https://learn.microsoft.com/graph/api/event-list-instances>
+8. <https://learn.microsoft.com/graph/api/event-delta>, <https://learn.microsoft.com/graph/delta-query-events>, <https://learn.microsoft.com/graph/delta-query-overview>;
+   missed deletions: <https://learn.microsoft.com/answers/questions/2123396/graph-api-calendar-delta-queries-not-reflecting-re>
+9. <https://learn.microsoft.com/graph/api/singlevaluelegacyextendedproperty-get>
+10. <https://learn.microsoft.com/graph/api/event-update>
+11. <https://learn.microsoft.com/graph/api/resources/datetimetimezone>, <https://github.com/unicode-org/cldr/blob/main/common/supplemental/windowsZones.xml>
+12. <https://learn.microsoft.com/exchange/client-developer/web-service-reference/absolutemonthlyrecurrence>, <https://learn.microsoft.com/graph/api/resources/recurrencepattern>, <https://learn.microsoft.com/graph/outlook-schedule-recurring-events>
+13. <https://learn.microsoft.com/exchange/client-developer/web-service-reference/numberofoccurrences>, <https://learn.microsoft.com/graph/api/resources/recurrencerange>
+14. <https://learn.microsoft.com/exchange/client-developer/web-service-reference/responsecode>
+15. <https://learn.microsoft.com/exchange/client-developer/web-service-reference/subject>
+16. <https://learn.microsoft.com/graph/api/event-delete>
+17. <https://learn.microsoft.com/graph/outlook-immutable-id>, <https://learn.microsoft.com/graph/throttling>, <https://learn.microsoft.com/graph/throttling-limits> (10,000 requests in 10 minutes and four at a time, for each app and mailbox)

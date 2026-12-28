@@ -1,0 +1,360 @@
+"""What each kind of record may hold (docs/family.md, Records). No I/O here.
+
+check(coll, key)              raises Bad when there is no such kind of record, or it cannot have this key
+clean(coll, set)              the values of an edit, each checked and in one form; None takes a field away
+whole(coll, old, new, named)  the record an edit makes, with what follows from it (an end after the start, ...)
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from collections.abc import Callable
+from datetime import date, datetime, timedelta
+from typing import Any
+
+from . import recur
+
+KEY = re.compile(r"^[A-Za-z0-9_@.:-]{1,120}$")
+_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_.:-]{0,63}$")
+_COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
+_DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+_TIME = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(:[0-9]{2})?$")
+_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+MAX_RECORD = 256 * 1024
+MAX_LENGTH = timedelta(days=3700)
+
+
+class Bad(ValueError):
+    """This edit cannot be done; the text says why."""
+
+
+# ---- values ----
+
+
+def text(limit: int, needed: bool = False) -> Callable[[Any], str]:
+    def f(v: Any) -> str:
+        if not isinstance(v, str):
+            raise Bad("is not a text")
+        v = _CONTROL.sub("", v.replace("\r\n", "\n").replace("\r", "\n"))
+        if len(v) > limit:
+            raise Bad("is too long")
+        if needed and not v.strip():
+            raise Bad("is empty")
+        return v
+
+    return f
+
+
+def flag(v: Any) -> bool:
+    if not isinstance(v, bool):
+        raise Bad("is not true or false")
+    return v
+
+
+def number(v: Any) -> float:
+    if isinstance(v, bool) or not isinstance(v, int | float) or not math.isfinite(v) or abs(v) > 1e15:
+        raise Bad("is not a number")
+    return v
+
+
+def whole_number(low: int, high: int) -> Callable[[Any], int]:
+    def f(v: Any) -> int:
+        if number(v) != int(v) or not low <= v <= high:
+            raise Bad(f"is not a whole number from {low} to {high}")
+        return int(v)
+
+    return f
+
+
+def ref(v: Any) -> str:
+    if v != "" and not (isinstance(v, str) and KEY.fullmatch(v)):
+        raise Bad("is not a key")
+    return v
+
+
+def many(of: Callable[[Any], Any], limit: int) -> Callable[[Any], list]:
+    def f(v: Any) -> list:
+        if not isinstance(v, list) or len(v) > limit:
+            raise Bad(f"is not a list of at most {limit}")
+        return list(dict.fromkeys(of(x) for x in v))
+
+    return f
+
+
+def day(v: Any) -> str:
+    try:
+        if not isinstance(v, str) or not _DATE.fullmatch(v):
+            raise ValueError
+        if not recur.FIRST_DAY <= date.fromisoformat(v) < recur.LAST_DAY:
+            raise ValueError
+    except ValueError:
+        raise Bad("is not a date") from None
+    return v
+
+
+def moment(v: Any) -> str:
+    """A date, or a time to the minute."""
+    if isinstance(v, str) and _TIME.fullmatch(v):
+        try:
+            datetime.fromisoformat(v)
+        except ValueError:
+            raise Bad("is not a time") from None
+        day(v[:10])
+        return v[:16]
+    return day(v)
+
+
+def _day_or_none(v: Any) -> str:
+    return "" if v == "" else day(v)
+
+
+def _color(v: Any) -> str:
+    if not isinstance(v, str) or not _COLOR.fullmatch(v):
+        raise Bad("is not a colour (#rrggbb)")
+    return v
+
+
+def _tz(v: Any) -> str:
+    if v == "":
+        return v
+    try:
+        recur.zone(v)
+    except ValueError as e:
+        raise Bad(str(e)) from None
+    return v
+
+
+def _rrule(v: Any) -> str:
+    v = text(500)(v).strip()
+    v = v[6:] if v.upper().startswith("RRULE:") else v
+    if v:
+        try:
+            recur.parse(v)
+        except recur.BadRule as e:
+            raise Bad(str(e).removeprefix("rrule: ")) from None
+    return v
+
+
+def _one_of(*allowed: Any) -> Callable[[Any], Any]:
+    def f(v: Any) -> Any:
+        if isinstance(v, bool) or v not in allowed:
+            raise Bad("is not one of " + ", ".join(str(a) for a in allowed))
+        return v
+
+    return f
+
+
+def _anything(v: Any) -> Any:
+    return v
+
+
+_EVENT = {
+    "title": text(2000),
+    "start": moment,
+    "end": moment,
+    "all_day": flag,
+    "location": text(2000),
+    "notes": text(100_000),
+    "people": many(ref, 50),
+}
+FIELDS: dict[str, dict[str, Callable[[Any], Any]]] = {
+    "people": {"name": text(100, True), "color": _color, "order": number, "child": flag},
+    "events": _EVENT | {"tz": _tz, "rrule": _rrule},
+    "overrides": _EVENT | {"cancelled": flag},
+    "chores": {
+        "title": text(300, True),
+        "person": ref,
+        "days": many(whole_number(0, 6), 7),
+        "stars": whole_number(0, 1000),
+        "order": number,
+        "from": _day_or_none,
+        "until": _day_or_none,
+    },
+    "done": {"person": ref, "stars": whole_number(0, 1000), "at": number},
+    "rewards": {"title": text(300, True), "cost": whole_number(0, 1_000_000), "person": ref, "order": number},
+    "spent": {
+        "reward": ref,
+        "title": text(300),
+        "cost": whole_number(0, 1_000_000),
+        "person": ref,
+        "at": number,
+    },
+    "meals": {"title": text(500), "notes": text(20_000), "shopping": many(text(300), 200)},
+    "lists": {"title": text(300, True), "order": number},
+    "items": {"list": ref, "text": text(500, True), "done": flag, "order": number},
+    "settings": {
+        "name": text(100),
+        "tz": lambda v: _tz(v) or _missing(),
+        "lang": _one_of("en", "nb"),
+        "week_start": whole_number(0, 6),
+    },
+}
+# Without these there is no record.
+NEEDED = {
+    "people": ("name",),
+    "events": ("start",),
+    "chores": ("title",),
+    "rewards": ("title",),
+    "lists": ("title",),
+    "items": ("list", "text"),
+}
+
+
+def _missing() -> str:
+    raise Bad("is empty")
+
+
+def check(coll: Any, key: Any) -> None:
+    if not isinstance(coll, str) or coll not in FIELDS:
+        raise Bad("coll: no such kind of record")
+    if not isinstance(key, str) or not KEY.fullmatch(key):
+        raise Bad("key: not a key")
+    if coll in ("events", "chores") and len(key) > 109:  # with a date behind it, it is a key too
+        raise Bad("key: too long")
+    if coll in ("overrides", "done"):
+        parent, _, on = key.rpartition("@")
+        if not parent:
+            raise Bad("key: not <key>@<date>")
+        _named("key", day, on)
+    elif coll == "meals":
+        _named("key", day, key)
+    elif coll == "settings" and key != "family":
+        raise Bad("key: settings are for the family")
+
+
+def _named(name: str, f: Callable[[Any], Any], v: Any) -> Any:
+    try:
+        return f(v)
+    except Bad as e:
+        raise Bad(f"{name}: {e}") from None
+
+
+def clean(coll: str, values: Any) -> dict[str, Any]:
+    if not isinstance(values, dict) or len(values) > 100:
+        raise Bad("set: not an object with at most 100 fields")
+    known, out = FIELDS[coll], {}
+    for name, v in values.items():
+        if not isinstance(name, str) or not _NAME.fullmatch(name):
+            raise Bad("set: a field has a name we cannot take")
+        if coll == "overrides" and name in ("rrule", "tz"):
+            raise Bad(f"{name}: is for the whole series")
+        out[name] = None if v is None else _named(name, known.get(name, _anything), v)
+    return out
+
+
+def dump(fields: dict[str, Any]) -> str:
+    """As JSON; raises Bad for what JSON or a text file cannot hold."""
+    try:
+        out = json.dumps(fields, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        size = len(out.encode())
+    except (ValueError, TypeError, RecursionError):  # NaN, half a surrogate pair, too deep
+        raise Bad("set: holds something that cannot be kept") from None
+    if size > MAX_RECORD:
+        raise Bad("set: the record would be too big")
+    return out
+
+
+def same(a: Any, b: Any) -> bool:
+    if a is b:
+        return True
+    return type(a) is type(b) and (a == b if not isinstance(a, list | dict) else json.dumps(a) == json.dumps(b))
+
+
+# ---- the whole record ----
+
+
+def merged(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+    out = old | new
+    return {k: v for k, v in out.items() if v is not None}
+
+
+def whole(coll: str, old: dict[str, Any], new: dict[str, Any], tz: str) -> dict[str, Any]:
+    """`old` with the cleaned values `new` on it. `tz`: the household's, for an event that says none."""
+    out = merged(old, new)
+    for name in NEEDED.get(coll, ()):
+        if out.get(name) in (None, ""):
+            raise Bad(f"{name}: is missing")
+    if coll == "events":
+        _event(old, out, {k for k, v in new.items() if v is not None}, tz)
+    elif coll == "overrides":
+        _override(out, {k for k, v in new.items() if v is not None})
+    elif coll == "chores" and out.get("from") and out.get("until") and out["until"] < out["from"]:
+        out["until" if "from" in new and "until" not in new else "from"] = ""
+    return out
+
+
+def as_kind(v: str, all_day: bool, end: bool = False) -> str:
+    """A date as a time, or the other way round. An end is the first moment after."""
+    if all_day and len(v) > 10:
+        d = date.fromisoformat(v[:10])
+        return (d + recur.DAY if end and v[11:] != "00:00" else d).isoformat()
+    return v if all_day or len(v) > 10 else v + "T00:00"
+
+
+def _event(old: dict[str, Any], out: dict[str, Any], named: set[str], tz: str) -> None:
+    """Edits to different fields can meet in ways nobody asked for: an end before a start that was moved, a time in an
+    event that has become all day. The one who came last gets what they named; the rest is made to fit."""
+    if "all_day" in named:
+        all_day = out["all_day"]
+    elif "start" in named or not old:
+        all_day = len(out["start"]) == 10
+    else:
+        all_day = bool(old.get("all_day"))
+    start = as_kind(out["start"], all_day)
+    default = recur.DAY if all_day else timedelta(hours=1)
+    length = default
+    if old.get("start") and old.get("end") and bool(old.get("all_day")) == all_day:
+        length = datetime.fromisoformat(old["end"]) - datetime.fromisoformat(old["start"])
+    begin = datetime.fromisoformat(start)
+    if out.get("end") is None:
+        end = begin + length
+    else:
+        end = datetime.fromisoformat(as_kind(out["end"], all_day, end=True))
+        if all_day and end == begin:
+            end = begin + recur.DAY
+        if end < begin:
+            if "start" in named and "end" in named:
+                raise Bad("end: is before the start")
+            if "end" in named:  # said of another day: the time of day is what was meant
+                end = datetime.combine(begin, end.time())
+            if end < begin or "end" not in named or (all_day and end == begin):
+                end = begin + max(length, default if all_day else timedelta())
+    if end - begin > MAX_LENGTH:
+        raise Bad("end: is too long after the start")
+    out |= {"start": start, "end": _named("end", moment, recur.show(end, all_day)), "all_day": all_day}
+    out["tz"] = "" if all_day else out.get("tz") or tz
+    if not (rrule := out.get("rrule")):
+        return
+    new_day = begin.date()
+    if old.get("rrule") and "rrule" not in named:
+        old_day = date.fromisoformat(old["start"][:10])
+        if new_day != old_day and not recur.fits(rrule, new_day):
+            rrule = recur.moved(rrule, old_day, old_day, new_day).rrule
+        rrule = recur.refit(rrule, old["start"], old.get("tz") or "", start, out["tz"])
+    else:
+        rrule = recur.refit(rrule, start, out["tz"], start, out["tz"])
+    out["rrule"] = rrule
+
+
+def _override(out: dict[str, Any], named: set[str]) -> None:
+    """The series is not known here; what is not said comes from it later (recur.Expanded)."""
+    start, end = out.get("start"), out.get("end")
+    if "all_day" not in named and named & {"start", "end"}:
+        out.pop("all_day", None)
+        if start and end and (len(start) == 10) != (len(end) == 10):  # what was not said now comes from the series
+            out.pop("end" if "start" in named else "start")
+            start, end = out.get("start"), out.get("end")
+    if out.get("all_day") is not None:
+        start = out["start"] = as_kind(start, out["all_day"]) if start else None
+        end = out["end"] = as_kind(end, out["all_day"], end=True) if end else None
+    if start and end and end < start:
+        if "start" in named and "end" in named:
+            raise Bad("end: is before the start")
+        out["end" if "start" in named else "start"] = None
+    if start and end and datetime.fromisoformat(end) - datetime.fromisoformat(start) > MAX_LENGTH:
+        raise Bad("end: is too long after the start")
+    for name in ("start", "end"):
+        if out.get(name) is None:
+            out.pop(name, None)

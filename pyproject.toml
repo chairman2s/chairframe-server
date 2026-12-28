@@ -13,6 +13,8 @@ dependencies = [
     "numpy>=2.5.5",
     "astronomy-engine>=2.1.19",
     "segno>=1.6.6",
+    "httpx>=0.29.0",
+    "tzdata>=2026.6",
 ]
 
 [dependency-groups]
@@ -20,6 +22,8 @@ dev = [
     "pytest>=8",
     "httpx>=0.27",
     "ruff>=0.8",
+    "radicale>=3.9.4",
+    "python-dateutil>=4.0.0",
 ]
 
 [project.scripts]

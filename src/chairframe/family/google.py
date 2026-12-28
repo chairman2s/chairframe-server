@@ -1,0 +1,1083 @@
+"""Google Calendar (API v3). What it rests on, with links: docs/family-google.md.
+
+**One Series is several resources in Google**: a master, and an exception for each changed or cancelled date, each
+with its own etag. They are read together (`events.list?iCalUID=`) into one `Remote` whose etag covers all of them, so
+somebody changing one date makes `update` raise `Changed`.
+
+**A half-written change is never read as a person's.** Google has no write over several events, and changing the master
+wipes what single dates had of their own (all of it when the time changes, else the fields that were changed). So when
+one update takes more than one request, the first one, which changes the master, also carries a *journal* in the
+master's private properties (`cfj…`): the single-date changes that were meant, and fingerprints of the single dates as
+they were. Google takes or refuses the two together. Whoever reads a master with a journal, `get` and `changes` too,
+first finishes the write, and the last request takes the journal away. A date that looks neither as it was, as Google
+leaves it, nor as it was meant, has been changed by a person since: it is left alone and `update` raises `Changed`.
+If finishing fails the read fails with `ServiceDown`; a half-written state is never returned.
+
+**Our own writes are not newer than the hub.** Each event we write carries a fingerprint of what we wrote (`cfw`, and
+`cfd` for all single dates together). While it still fits, nobody has touched the event since, and it does not count
+in `Remote.updated` (0.0: only ours). So a write whose answer was lost cannot beat a later edit in the hub.
+
+**Never doubled.** The event id is made from the key. A deleted id cannot be used again: the next one has a higher
+generation, kept in `cfgen`. `Remote.key` is only given when id, key and generation agree, because Google
+copies the private properties when a person duplicates or splits an event.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import html
+import json
+import logging
+import os
+import re
+import secrets
+import threading
+import time
+import zlib
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta
+from ipaddress import IPv4Address, IPv4Network, ip_address
+from typing import Any, Protocol
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit
+from zoneinfo import ZoneInfo
+
+import httpx
+
+from . import series as canonical
+from .model import Changed, Changes, Denied, Remote, Series, ServiceDown
+
+log = logging.getLogger(__name__)
+
+API = "https://www.googleapis.com/calendar/v3"
+AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+TOKEN_URL = "https://oauth2.googleapis.com/token"
+REVOKE_URL = "https://oauth2.googleapis.com/revoke"
+EVENTS_SCOPE = "https://www.googleapis.com/auth/calendar.events"
+LIST_SCOPE = "https://www.googleapis.com/auth/calendar.calendarlist.readonly"
+
+# Working locations, focus time and out-of-office are a job's, not a family's: they are not read at all.
+EVENT_TYPES = ("default", "birthday", "fromGmail")
+_KEY, _GENERATION, _WROTE, _DATES, _JOURNAL = "cfkey", "cfgen", "cfw", "cfd", "cfj"
+_CHUNK = 1000  # a property's value may have 1024 characters, longer ones are cut without a word
+_MAX_JOURNAL = 24_000  # all properties of an event: 32 kB
+_MAX_NOTES = 8192
+_TEXTS = {"title": "summary", "location": "location", "notes": "description"}
+_BUSY = ("rateLimitExceeded", "userRateLimitExceeded", "quotaExceeded", "dailyLimitExceeded")
+
+Raw = dict[str, Any]
+
+
+class Refused(Exception):
+    """Google says no to this write, and will say so again. The text is for people. (sync.py knows it by its name.)
+
+    `read_only`: the person may see this event but not change it. `bad_request`: a 400.
+    """
+
+    def __init__(self, message: str, read_only: bool = False, bad_request: bool = False) -> None:
+        super().__init__(message)
+        self.read_only, self.bad_request = read_only, bad_request
+
+
+class _Conflict(Exception):
+    """412."""
+
+
+class _Gone(Exception):
+    """404 or 410."""
+
+
+class Access(Protocol):
+    """Where the adapter gets its access token; `TokenSource` is one."""
+
+    def access(self, stale: str = "") -> str:
+        """A token that works now; not `stale`, which Google has just turned down. Raises Denied, ServiceDown."""
+        ...
+
+
+# -- text --------------------------------------------------------------------------------------------------------------
+
+_TAG = re.compile(
+    r"</?(?:a|abbr|b|big|blockquote|br|code|div|em|font|h[1-6]|hr|html-blob|i|img|li|ol|p|pre|s|small|span|strike|"
+    r"strong|sub|sup|table|tbody|td|th|thead|tr|tt|u|ul|wbr)(?:\s[^<>]*)?/?>",
+    re.I,
+)
+_LINK = re.compile(r"<a\s[^<>]*?href=[\"']?([^\"'\s>]+)[^<>]*>(.*?)</a\s*>", re.I | re.S)
+
+
+def notes_from_google(description: str) -> str:
+    """A description may be HTML or plain text, and nothing says which: known tags and entities are HTML."""
+
+    def link(m: re.Match[str]) -> str:
+        shown = _TAG.sub("", m[2]).strip()
+        return shown if m[1].removeprefix("mailto:") in (shown, shown + "/") else f"{shown} ({m[1]})"
+
+    out = _LINK.sub(link, description)
+    out = re.sub(r"<br\s*/?>|</(?:p|div|li|tr|h[1-6]|blockquote|pre)\s*>(?!\s*\Z)", "\n", out, flags=re.I)
+    out = re.sub(r"<li(?:\s[^<>]*)?>", "• ", out, flags=re.I)
+    return canonical.text(html.unescape(_TAG.sub("", out)).replace("\xa0", " "))
+
+
+def notes_for_google(notes: str) -> str:
+    """Plain text as it is, unless Google and we would read it as HTML."""
+    return notes if notes_from_google(notes) == canonical.text(notes) else html.escape(notes, quote=False)
+
+
+def event_id(key: str, generation: int = 0) -> str:
+    """The id of the event for a key: 0-9 and a-v, as Google wants it."""
+    digest = hashlib.sha256(f"chairframe\0{key}\0{generation}".encode()).digest()
+    return base64.b32hexencode(digest).decode().rstrip("=").lower()
+
+
+# -- one event with its single dates -----------------------------------------------------------------------------------
+
+
+def _private(raw: Raw) -> dict[str, str]:
+    return (raw.get("extendedProperties") or {}).get("private") or {}
+
+
+def _print(content: Any) -> str:
+    return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()[:12]
+
+
+def _stamp(raw: Raw) -> float:
+    try:
+        return datetime.fromisoformat(raw.get("updated") or "").timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _zone(name: Any) -> str:
+    try:
+        ZoneInfo(name)
+    except Exception:
+        return ""
+    return name
+
+
+def _instant(local: str, tz: str) -> datetime:
+    return datetime.fromisoformat(local).replace(tzinfo=ZoneInfo(tz or "UTC")).astimezone(UTC)
+
+
+def _local(when: Raw, tz: str) -> str:
+    """Google's start or end in a zone, as a Series has it."""
+    if when.get("date"):
+        return when["date"]
+    at = datetime.fromisoformat(when["dateTime"])
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=ZoneInfo(_zone(when.get("timeZone")) or tz))
+    return at.astimezone(ZoneInfo(tz)).strftime("%Y-%m-%dT%H:%M")
+
+
+def _when(at: str, tz: str) -> Raw:
+    """For a PATCH: null takes the other form away."""
+    if len(at) == 10:
+        return {"date": at, "dateTime": None, "timeZone": None}
+    return {"date": None, "dateTime": at + ":00", "timeZone": tz}
+
+
+def _without_nulls(when: Raw) -> Raw:
+    return {k: v for k, v in when.items() if v is not None}
+
+
+def _texts(raw: Raw) -> dict[str, str]:
+    return {
+        "title": canonical.text(raw.get("summary")),
+        "location": canonical.text(raw.get("location")),
+        "notes": notes_from_google(raw.get("description") or ""),
+    }
+
+
+CANCELLED = {"cancelled": True}
+
+
+@dataclass(slots=True)
+class _Group:
+    master: Raw
+    singles: dict[str, Raw]  # by id
+    home: str
+    # from here on: read out of the above
+    series: Series = field(default_factory=Series)  # without overrides
+    dates: dict[str, tuple[Raw, dict[str, Any]]] = field(default_factory=dict)  # what each exception is now
+    skipped: set[str] = field(default_factory=set)  # by EXDATE
+    strays: list[Raw] = field(default_factory=list)  # alive, but at a time the series no longer has
+
+    def __post_init__(self) -> None:
+        self.read()
+
+    def read(self) -> None:
+        m, self.dates, self.skipped, self.strays = self.master, {}, set(), []
+        tz = _zone(m["start"].get("timeZone")) or self.home
+        lines = [x.strip() for x in m.get("recurrence") or []]
+        rule = next((x for x in lines if x.upper().startswith("RRULE:")), "")
+        s = Series(
+            start=_local(m["start"], tz), end=_local(m["end"], tz), all_day="date" in m["start"], tz=tz, rrule=rule
+        )
+        for f, v in _texts(m).items():
+            setattr(s, f, v)
+        self.series = s = canonical.canon(s, self.home) or s
+        if not s.rrule:
+            return
+        for line in lines:
+            if line.upper().startswith("EXDATE"):
+                self.skipped |= {d for d in self._exdates(line) if canonical.has_date(s, d)}
+        for raw in self.singles.values():
+            original, dead = raw.get("originalStartTime") or {}, raw.get("status") == "cancelled"
+            day = self._day(original)
+            if day and canonical.has_date(s, day):
+                self.dates[day] = (raw, CANCELLED if dead else self._content(raw))
+            elif not dead:
+                self.strays.append(raw)
+
+    def _day(self, original: Raw) -> str | None:
+        """The date in the pattern an exception stands for. None when the series has since moved to another time: Google
+        leaves the old ones behind as cancelled, and they say nothing about the occurrence that is there now."""
+        if original.get("date"):
+            return original["date"] if self.series.all_day else None
+        if not original.get("dateTime") or self.series.all_day:
+            return None
+        at = datetime.fromisoformat(original["dateTime"])
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=ZoneInfo(_zone(original.get("timeZone")) or self.home))
+        local = at.astimezone(ZoneInfo(self.series.tz))
+        for day in {local.date(), local.date() - timedelta(days=1)}:  # the day before: a time the clock change skips
+            if _instant(day.isoformat() + self.series.start[10:], self.series.tz) == at:
+                return day.isoformat()
+        return None
+
+    def _exdates(self, line: str) -> list[str]:
+        head, _, values = line.partition(":")
+        zone = re.search(r"TZID=\"?([^\";:]+)", head, re.I)
+        out = []
+        for v in values.split(","):
+            m = re.fullmatch(r"(\d{4})(\d\d)(\d\d)(?:T(\d\d)(\d\d)(\d\d)(Z?))?", v.strip())
+            if not m:
+                continue
+            day = f"{m[1]}-{m[2]}-{m[3]}"
+            if m[4] is None:
+                out.append({"date": day})
+            else:
+                tz = "UTC" if m[7] else (_zone(zone[1]) if zone else "") or self.series.tz or self.home
+                out.append({"dateTime": f"{day}T{m[4]}:{m[5]}:{m[6]}", "timeZone": tz})
+        return [d for d in map(self._day, out) if d]
+
+    def _content(self, raw: Raw) -> dict[str, Any]:
+        tz = self.series.tz or self.home
+        return _texts(raw) | {"start": _local(raw["start"], tz), "end": _local(raw["end"], tz)}
+
+    def pattern(self, day: str) -> dict[str, Any]:
+        s = self.series
+        start, end = canonical.on_date(s.start, s.end, day)
+        return {"title": s.title, "location": s.location, "notes": s.notes, "start": start, "end": end}
+
+    def now(self, day: str) -> dict[str, Any]:
+        if day in self.dates:
+            return self.dates[day][1]
+        return CANCELLED if day in self.skipped else self.pattern(day)
+
+    def meant(self, day: str, overrides: Mapping[str, dict[str, Any]]) -> dict[str, Any]:
+        own = overrides.get(day) or {}
+        return CANCELLED if own.get("cancelled") else self.pattern(day) | own
+
+    def whole(self) -> Series:
+        s = replace(self.series, overrides={d: dict(CANCELLED) for d in self.skipped})
+        s.overrides |= {d: dict(content) for d, (_, content) in self.dates.items()}
+        return canonical.canon(s, self.home) or s
+
+    def print(self, content: dict[str, Any]) -> str:
+        """A fingerprint that stays the same when the series gets another time zone."""
+        if content == CANCELLED or len(content["start"]) == 10:
+            return _print(content)
+        tz = self.series.tz or self.home
+        return _print(content | {x: _instant(content[x], tz).isoformat() for x in ("start", "end")})
+
+    def journal(self) -> dict[str, Any] | None:
+        p = _private(self.master)
+        if _JOURNAL not in p:
+            return None
+        try:
+            packed = "".join(p[f"{_JOURNAL}{i}"] for i in range(int(p[_JOURNAL])))
+            return json.loads(zlib.decompress(base64.b64decode(packed)))
+        except (KeyError, ValueError, zlib.error):
+            log.warning("google: the journal of %s cannot be read", self.master.get("id"))
+            return {"dates": {}, "known": [], "lost": True}
+
+    def parts(self) -> list[Raw]:
+        """The exceptions; none for an event that does not repeat, whatever is left of a time when it did."""
+        return list(self.singles.values()) if self.master.get("recurrence") else []
+
+    def etag(self) -> str:
+        parts = sorted(f"{r['id']} {r.get('etag') or r.get('status')}" for r in self.parts())
+        return hashlib.sha256("\n".join([self.master.get("etag", ""), *parts]).encode()).hexdigest()[:32]
+
+    def all_dates(self) -> str:
+        """A fingerprint of what the single dates are now."""
+        return _print(sorted((day, self.print(content)) for day, (_, content) in self.dates.items()))
+
+    def updated(self) -> float:
+        own = _private(self.master)
+        at = 0.0 if own.get(_WROTE) == _print(_fields(self.series)) else _stamp(self.master)
+        if own.get(_DATES) == self.all_dates():
+            return at
+        for raw, content in self.dates.values():
+            if _private(raw).get(_WROTE) != self.print(content):
+                at = max(at, _stamp(raw))  # Google need not say it of a cancelled date: 0, an edit beats a delete
+        return at
+
+
+def _fields(s: Series) -> list[Any]:
+    return [s.title, s.start, s.end, s.all_day, s.tz, s.location, s.notes, s.rrule]
+
+
+def _pack(dates: Mapping[str, Any], known: list[str], old: Mapping[str, str]) -> dict[str, str | None]:
+    plain = json.dumps({"dates": dates, "known": known}, separators=(",", ":"), ensure_ascii=False)
+    packed = base64.b64encode(zlib.compress(plain.encode(), 9)).decode()
+    chunks = [packed[i : i + _CHUNK] for i in range(0, len(packed), _CHUNK)]
+    return _no_journal(old) | {_JOURNAL: str(len(chunks))} | {f"{_JOURNAL}{i}": c for i, c in enumerate(chunks)}
+
+
+def _no_journal(private: Mapping[str, str]) -> dict[str, str | None]:
+    return {k: None for k in private if k.startswith(_JOURNAL)}
+
+
+# -- the adapter -------------------------------------------------------------------------------------------------------
+
+
+class GoogleCalendar:
+    """One calendar of one Google account. Not for several threads at once."""
+
+    def __init__(
+        self,
+        tokens: Access,
+        calendar_id: str,
+        base_url: str = API,
+        client: httpx.Client | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.tokens, self.calendar_id, self._sleep = tokens, calendar_id, sleep
+        self._url = f"{base_url.rstrip('/')}/calendars/{quote(calendar_id, safe='')}/events"
+        self._client = client or httpx.Client(timeout=20)
+        self._tz = self._role = ""
+
+    # -- Service --
+
+    def changes(self, token: str | None) -> Changes:
+        items, new_token, full = self._everything(token)
+        masters = {r["id"]: r for r in items if not r.get("recurringEventId")}
+        singles: dict[str, dict[str, Raw]] = {}
+        for r in items:
+            if r.get("recurringEventId"):
+                singles.setdefault(r["recurringEventId"], {})[r["id"]] = r
+        out: list[Remote] = []
+        for mid, raw in masters.items():
+            if raw.get("status") == "cancelled":
+                if not full:
+                    out.append(self._deleted(raw))
+            elif full:
+                out.append(self._settled(_Group(raw, singles.get(mid, {}), self._home())))
+            elif not raw.get("recurrence"):
+                out.append(self._settled(_Group(raw, {}, self._home())))
+            else:  # the exceptions that did not change are not in the answer
+                group = self._read(mid)
+                out.append(self._settled(group) if group else self._deleted(raw))
+        for mid in singles.keys() - masters.keys():
+            group = None if full else self._read(mid)
+            if group:
+                out.append(self._settled(group))
+                continue
+            # Invited to single dates of somebody's series: each is an event of its own here
+            for raw in singles[mid].values():
+                if raw.get("status") != "cancelled":
+                    out.append(self._remote(_Group(raw, {}, self._home())))
+                elif not full:
+                    out.append(self._deleted(raw))
+        return Changes(out, new_token, full)
+
+    def get(self, remote_id: str) -> Remote | None:
+        group = self._read(remote_id)
+        return self._settled(group) if group else None
+
+    def create(self, key: str, series: Series) -> Remote:
+        want = self._want(series)
+        for generation in range(200):
+            private: dict[str, Any] = {
+                _KEY: key,
+                _GENERATION: str(generation),
+                _WROTE: _print(_fields(replace(want, overrides={}))),
+            }
+            if want.overrides:
+                private |= _pack(want.overrides, [], {})
+            body: Raw = {
+                "id": event_id(key, generation),
+                "summary": want.title,
+                "location": want.location,
+                "description": notes_for_google(want.notes),
+                "start": _without_nulls(_when(want.start, want.tz)),
+                "end": _without_nulls(_when(want.end, want.tz)),
+                "extendedProperties": {"private": private},
+            }
+            if want.rrule:
+                body["recurrence"] = ["RRULE:" + canonical.rule_for_ical(want.rrule, want.start, want.tz)]
+            made = self._call("POST", "", body=body, allow=(409,))
+            if made is not None:
+                return self._settled(_Group(made, {}, self._home()))
+            group = self._read(body["id"])
+            if group:
+                return self._settled(group)
+            # Made once and deleted since: its id is used up
+        raise Refused("Google has deleted this event too many times to make it again.")
+
+    def update(self, remote: Remote, series: Series) -> Remote:
+        want = self._want(series)
+        group = self._current(remote)
+        self._may_edit(group.master)
+        try:
+            return self._write(group, want)
+        except _Conflict as e:
+            raise Changed(str(e)) from None
+        except _Gone as e:
+            raise Changed(str(e), gone=True) from None
+
+    def delete(self, remote: Remote) -> None:
+        try:
+            group = self._current(remote)
+        except Changed as e:
+            if e.gone:
+                return
+            raise
+        self._may_edit(group.master)
+        try:
+            self._call("DELETE", group.master["id"], etag=group.master.get("etag"))
+        except _Conflict as e:
+            raise Changed(str(e)) from None
+        except _Gone:
+            pass
+
+    def fits(self, series: Series) -> str | None:
+        want = canonical.canon(series, "UTC")
+        if want is None:
+            return "It has no date."
+        texts = [want.notes, *(o.get("notes", "") for o in want.overrides.values())]
+        if max(len(notes_for_google(t)) for t in texts) > _MAX_NOTES:
+            return f"The notes are longer than Google allows ({_MAX_NOTES} characters)."
+        if sum(len(v or "") for v in _pack(want.overrides, ["0" * 12] * 2 * len(want.overrides), {}).values()) > (
+            _MAX_JOURNAL
+        ):
+            return "It has more changed dates than can be written to Google safely."
+        return None
+
+    def read_only(self, remote: Remote) -> str | None:
+        """Why the person cannot change this event in Google, in words; None: they can."""
+        raw = (remote.raw or {}).get("event")
+        return self._why_not(raw) if raw else None
+
+    # -- reading --
+
+    def _everything(self, token: str | None) -> tuple[list[Raw], str, bool]:
+        while True:
+            params: dict[str, Any] = {"maxResults": 2500, "eventTypes": EVENT_TYPES}
+            if token:
+                params["syncToken"] = token
+            items: dict[str, Raw] = {}
+            try:
+                while True:
+                    page = self._list(params)
+                    items |= {r["id"]: r for r in page["items"]}
+                    if page.get("nextPageToken"):
+                        params["pageToken"] = page["nextPageToken"]
+                    elif page.get("nextSyncToken"):
+                        return list(items.values()), page["nextSyncToken"], not token
+                    else:  # not the end of the list: what is missing must not be taken for deleted
+                        raise ServiceDown("Google's answer was cut off")
+            except (_Gone, Refused) as e:
+                if not token:
+                    raise Denied(f"This calendar is no longer open to the Google account ({e}).") from None
+                log.info("google: reading %s from the start (%s)", self.calendar_id, e)
+                token = None
+
+    def _list(self, params: dict[str, Any], path: str = "") -> Raw:
+        page = self._call("GET", path, params=params) or {}
+        if page.get("kind") != "calendar#events" or not isinstance(page.get("items"), list):
+            raise ServiceDown("That was not an answer from Google Calendar")
+        self._tz = _zone(page.get("timeZone")) or self._tz or "UTC"
+        self._role = page.get("accessRole") or self._role
+        return page
+
+    def _home(self) -> str:
+        if not self._tz:
+            self._list({"maxResults": 1})
+        return self._tz
+
+    def _read(self, event: str) -> _Group | None:
+        """The event as it is now, with its single dates. None: deleted, or it is a date of a series we can read."""
+        try:
+            raw = self._call("GET", event)
+        except _Gone:
+            return None
+        if raw is None or raw.get("status") == "cancelled":
+            return None
+        if raw.get("recurringEventId"):
+            return None if self._read(raw["recurringEventId"]) else _Group(raw, {}, self._home())
+        return self._regroup(raw, {}) if raw.get("recurrence") else _Group(raw, {}, self._home())
+
+    def _regroup(self, master: Raw, fresh: dict[str, Raw]) -> _Group:
+        """All of a series in one list, not older than `master`. `fresh`: what our own writes were answered with, should
+        the list lag behind for single dates."""
+        mid = master["id"]
+        for attempt in range(6):
+            params: dict[str, Any] = {"iCalUID": master["iCalUID"], "showDeleted": "true", "maxResults": 2500}
+            found: dict[str, Raw] = {}
+            while True:
+                page = self._list(params)
+                found |= {r["id"]: r for r in page["items"]}
+                if not page.get("nextPageToken"):
+                    break
+                params["pageToken"] = page["nextPageToken"]
+            there = found.get(mid)
+            if there and (there.get("status") == "cancelled" or _stamp(there) >= _stamp(master)):
+                break
+            self._sleep(0.2 * 2**attempt)
+        else:
+            raise ServiceDown("Google's lists lag behind its events")
+        for i, raw in fresh.items():
+            if i not in found or 0 < _stamp(found[i]) < _stamp(raw):
+                found[i] = raw
+        if found[mid].get("status") == "cancelled":
+            raise _Gone("deleted meanwhile")
+        singles = {i: r for i, r in found.items() if r.get("recurringEventId") == mid}
+        return _Group(found[mid], singles, self._home())
+
+    def _current(self, remote: Remote) -> _Group:
+        """What the remote stands for. Reads only when it has several parts: one part is guarded by If-Match."""
+        raw = remote.raw or {}
+        if raw.get("event"):
+            group = _Group(raw["event"], {r["id"]: r for r in raw.get("exceptions") or []}, self._home())
+            if group.etag() == remote.etag and not group.master.get("recurrence"):
+                return group
+        now = self._read(remote.remote_id)
+        if now is None:
+            raise Changed("deleted", gone=True)
+        if now.etag() != remote.etag or now.journal() is not None:
+            raise Changed("changed since it was read")
+        return now
+
+    def _why_not(self, raw: Raw) -> str | None:
+        if self._role in ("reader", "freeBusyReader"):
+            return "This calendar is shared with you to look at, not to change."
+        kind = raw.get("eventType", "default")
+        if kind != "default":
+            what = {"birthday": "Birthdays come", "fromGmail": "This comes"}.get(kind, "This comes")
+            return f"{what} from {'Google Contacts' if kind == 'birthday' else 'a mail in Gmail'} and is changed there."
+        organizer = raw.get("organizer")
+        if organizer is not None and not organizer.get("self") and not raw.get("guestsCanModify"):
+            return "Only the person who made this invitation can change it."
+        if raw.get("locked") or raw.get("recurringEventId"):
+            return "Google does not let this event be changed here."
+        return None
+
+    def _may_edit(self, raw: Raw) -> None:
+        if why := self._why_not(raw):
+            raise Refused(why, read_only=True)
+
+    def _settled(self, group: _Group) -> Remote:
+        """The Remote, after finishing what an update left half done."""
+        journal = group.journal()
+        if journal is None:
+            return self._remote(group)
+        try:
+            group, _ = self._finish(group)
+        except _Gone:
+            return self._deleted(group.master)
+        except Refused as e:  # no longer ours to write: say what was meant, not what was left behind
+            log.warning("google: %s stays half written: %s", group.master["id"], e)
+            meant = {d: group.meant(d, journal["dates"]) for d in journal["dates"]}
+            remote = self._remote(group)
+            remote.series = canonical.canon(replace(group.series, overrides=meant), group.home)
+            return remote
+        return self._remote(group)
+
+    def _remote(self, group: _Group) -> Remote:
+        m = group.master
+        uid = m.get("iCalUID") or ""
+        if m.get("recurringEventId"):  # a date of a series we cannot see; there may be more of them, all with one UID
+            uid += "#" + _local(m["originalStartTime"], "UTC")
+        return Remote(
+            remote_id=m["id"],
+            etag=group.etag(),
+            key=self._key(m),
+            uid=uid,
+            updated=group.updated(),
+            series=group.whole(),
+            raw={"event": m, "exceptions": group.parts(), "read_only": self._why_not(m) or ""},
+        )
+
+    def _deleted(self, raw: Raw) -> Remote:
+        return Remote(
+            raw["id"],
+            raw.get("etag", ""),
+            self._key(raw),
+            raw.get("iCalUID") or "",
+            _stamp(raw),
+            deleted=True,
+            raw=None,
+        )
+
+    @staticmethod
+    def _key(raw: Raw) -> str | None:
+        p = _private(raw)
+        key, generation = p.get(_KEY), p.get(_GENERATION, "")
+        return key if key and generation.isdigit() and raw["id"] == event_id(key, int(generation)) else None
+
+    # -- writing --
+
+    def _want(self, series: Series) -> Series:
+        if why := self.fits(series):
+            raise Refused(why)
+        want = canonical.canon(series, self._home())
+        assert want is not None  # fits() has looked
+        return want
+
+    def _write(self, group: _Group, want: Series) -> Remote:
+        if want.rrule and not group.master.get("recurrence"):
+            # Single dates from a time when it repeated may still be there, and count again
+            again = self._regroup(group.master, {})
+            if again.master["etag"] != group.master["etag"]:
+                raise _Conflict("changed since it was read")
+            group = again
+        body = self._difference(group, want)
+        have = group.series
+        days = {d for d in {*want.overrides, *group.dates, *group.skipped} if canonical.has_date(have, d)}
+        todo = [d for d in sorted(days) if group.now(d) != group.meant(d, want.overrides)]
+        if not body and not todo:
+            return self._remote(group)
+        if not body and len(todo) == 1:
+            self._put_date(group, todo[0], group.meant(todo[0], want.overrides))
+            return self._remote(group)
+        private: dict[str, Any] = {_WROTE: _print(_fields(replace(want, overrides={})))}
+        if group.singles or group.skipped or want.overrides:
+            private |= self._journal_for(group, body, want)
+        body["extendedProperties"] = {"private": private}
+        mid = group.master["id"]
+        made = self._call("PATCH", mid, body=body, etag=group.master.get("etag"))
+        assert made is not None
+        after = _Group(made, {}, group.home)
+        if after.series.rrule != want.rrule:
+            # Seen when a person has split the series with "this and following": the old half may not grow again
+            log.warning("google: %s kept its rule %s, not %s", mid, after.series.rrule, want.rrule)
+            refused = "Google did not take the new repetition. Delete the event there and it is made again."
+        else:
+            refused = ""
+        if after.journal() is None:
+            if refused:
+                raise Refused(refused)
+            return self._remote(after)
+        if after.series.rrule:
+            after = self._regroup(made, {})
+        done, foreign = self._finish(after)
+        if refused:
+            raise Refused(refused)
+        if foreign:
+            raise Changed("a person changed one of the dates meanwhile")
+        return self._remote(done)
+
+    def _difference(self, group: _Group, want: Series) -> Raw:
+        """The fields of the master to change; those that mean the same already stay as they are written there."""
+        have, body = group.series, {}
+        for f, name in _TEXTS.items():
+            if getattr(have, f) != getattr(want, f):
+                v = getattr(want, f)
+                body[name] = notes_for_google(v) if f == "notes" else v
+        lines = group.master.get("recurrence") or []
+        rules = [x for x in lines if x.upper().startswith("RRULE:")]
+        moved = (have.start, have.end, have.tz) != (want.start, want.end, want.tz)
+        if moved or (
+            want.rrule and not lines and not want.all_day
+        ):  # a series must name its zone, a single event need not
+            body["start"], body["end"] = _when(want.start, want.tz), _when(want.end, want.tz)
+        # UNTIL is a moment there: with a new time of day it can mean another last date
+        rule = canonical.rule(rules[0], want.start, want.tz) if rules else ""
+        if have.all_day != want.all_day and "UNTIL" in rule:
+            rule = "to be written in its other form"
+        back = any(not want.overrides.get(d, {}).get("cancelled") for d in group.skipped)
+        if rule != want.rrule or (group.skipped and (moved or back)):
+            if want.rrule:
+                keep = [x for x in lines if not x.upper().startswith(("RRULE", "EXRULE", "EXDATE"))]
+                if rule != want.rrule:
+                    rules = ["RRULE:" + canonical.rule_for_ical(want.rrule, want.start, want.tz)]
+                body["recurrence"] = rules[:1] + keep  # what EXDATE said is cancelled date by date instead
+            else:
+                body["recurrence"] = []
+        return body
+
+    def _journal_for(self, group: _Group, body: Raw, want: Series) -> dict[str, str | None]:
+        """What was meant, and how the dates may look that nobody but Google has touched: as before, or with the
+        changed fields of the series written over their own."""
+        over = {f: getattr(want, f) for f, name in _TEXTS.items() if name in body}
+        known = set()
+        contents = [content for _, content in group.dates.values()]
+        for raw in group.singles.values():  # those of an earlier time of the series may fit again
+            if all(raw is not x for x, _ in group.dates.values()):
+                contents.append(CANCELLED if raw.get("status") == "cancelled" else group._content(raw))
+        if "start" in body or "recurrence" in body:  # a series that moves leaves its old exceptions behind as cancelled
+            contents.append(CANCELLED)
+        for content in contents:
+            known |= {group.print(content), group.print(content if content == CANCELLED else content | over)}
+        return _pack(want.overrides, sorted(known), _private(group.master))
+
+    def _finish(self, group: _Group) -> tuple[_Group, bool]:
+        """Bring the single dates to what the journal says, then take it away. Also: whether a person had been there."""
+        fresh: dict[str, Raw] = {}
+        for attempt in range(8):
+            journal = group.journal()
+            if journal is None:
+                return group, False
+            foreign, at = bool(journal.get("lost")), ""
+            try:
+                for day in sorted({*journal["dates"], *group.dates, *group.skipped}):
+                    if journal.get("lost") or not canonical.has_date(group.series, day):
+                        continue
+                    now, meant = group.now(day), group.meant(day, journal["dates"])
+                    if now == meant:
+                        continue
+                    if day in group.dates and now != group.pattern(day) and group.print(now) not in journal["known"]:
+                        foreign = True
+                        continue
+                    at = group.dates[day][0]["id"] if day in group.dates else ""
+                    if raw := self._put_date(group, day, meant):
+                        fresh[raw["id"]] = raw
+                for stray in list(group.strays):  # one that stayed at the old time would show twice
+                    at = stray["id"]
+                    raw = self._call("PATCH", stray["id"], body={"status": "cancelled"}, etag=stray.get("etag"))
+                    fresh[stray["id"]] = group.singles[stray["id"]] = raw or stray
+                private = _no_journal(_private(group.master)) | {_DATES: None if foreign else group.all_dates()}
+                body = {"extendedProperties": {"private": private}}
+                master = self._call("PATCH", group.master["id"], body=body, etag=group.master.get("etag"))
+                assert master is not None
+                return _Group(master, group.singles, group.home), foreign
+            except (_Conflict, _Gone):  # somebody else, or a list that lagged behind: look again
+                fresh.pop(at, None)
+                self._sleep(0.1 * 2**attempt)
+                again = self._call("GET", group.master["id"])
+                if again is None or again.get("status") == "cancelled":
+                    raise _Gone("deleted meanwhile") from None
+                group = self._regroup(again, fresh)
+        raise ServiceDown("The event keeps changing in Google")
+
+    def _put_date(self, group: _Group, day: str, meant: dict[str, Any]) -> Raw | None:
+        now = group.now(day)
+        raw = group.dates[day][0] if day in group.dates else self._instance(group, day)
+        if raw is None:
+            log.warning("google: %s has no %s", group.master["id"], day)
+            return None
+        body: Raw
+        if meant.get("cancelled"):
+            body = {"status": "cancelled"}
+        else:
+            back = now == CANCELLED or raw.get("status") == "cancelled"
+            body = {"status": "confirmed"} if back else {}
+            for f, name in _TEXTS.items():
+                if back or now[f] != meant[f]:
+                    body[name] = notes_for_google(meant[f]) if f == "notes" else meant[f]
+            if back or (now["start"], now["end"]) != (meant["start"], meant["end"]):
+                tz = group.series.tz or group.home
+                body["start"], body["end"] = _when(meant["start"], tz), _when(meant["end"], tz)
+        body["extendedProperties"] = {"private": {_WROTE: group.print(meant)}}
+        made = self._call("PATCH", raw["id"], body=body, etag=raw.get("etag")) or raw
+        group.singles[made["id"]] = made
+        group.read()
+        return made
+
+    def _instance(self, group: _Group, day: str) -> Raw | None:
+        """The occurrence of a date that is not an exception yet."""
+        s, path = group.series, group.master["id"] + "/instances"
+        start = s.start[10:]
+        zone = ZoneInfo(s.tz or group.home)
+        at = day if s.all_day else datetime.fromisoformat(day + start).replace(tzinfo=zone).isoformat()
+        begin = datetime.fromisoformat(day).replace(tzinfo=UTC)
+        around = {
+            "timeMin": (begin - timedelta(days=1)).isoformat(),
+            "timeMax": (begin + timedelta(days=2)).isoformat(),
+        }
+        for params in ({"originalStart": at}, around):
+            try:
+                page = self._list({**params, "showDeleted": "true"}, path)
+            except Refused as e:
+                if not e.bad_request:
+                    raise
+                continue
+            for raw in page["items"]:
+                if group._day(raw.get("originalStartTime") or {}) == day:
+                    return raw
+        return None
+
+    # -- HTTP --
+
+    def _call(
+        self,
+        method: str,
+        path: str,
+        params: dict[str, Any] | None = None,
+        body: Raw | None = None,
+        etag: str | None = None,
+        allow: tuple[int, ...] = (),
+    ) -> Raw | None:
+        """The answer; None for an empty one or a status in `allow`."""
+        params = dict(params or {})
+        if method != "GET":
+            params["sendUpdates"] = "none"
+        url = self._url + (f"/{quote(path, safe='/')}" if path else "")
+        headers = {"If-Match": etag} if etag else {}
+        token = self.tokens.access()
+        for again in (True, False):
+            r = _send(self._client, method, url, params=params, json=body, headers=headers | _bearer(token))
+            if r.status_code != 401 or not again:
+                break
+            token = self.tokens.access(stale=token)
+        if r.status_code in allow:
+            return None
+        return _answer(r)
+
+
+def _bearer(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _send(client: httpx.Client, method: str, url: str, **kw: Any) -> httpx.Response:
+    try:
+        return client.request(method, url, **kw)
+    except httpx.HTTPError as e:
+        raise ServiceDown(f"Google did not answer ({type(e).__name__})") from e
+
+
+def _answer(r: httpx.Response) -> Raw | None:
+    """The JSON of a good answer; the right exception for any other."""
+    status = r.status_code
+    if status == 204:
+        return None
+    try:
+        data = r.json()
+    except ValueError:
+        data = None
+    if 200 <= status < 300:
+        if not isinstance(data, dict):  # a hotel's or a router's login page, most likely
+            raise ServiceDown("That was not an answer from Google")
+        return data
+    error = data.get("error") if isinstance(data, dict) else None
+    error = error if isinstance(error, dict) else {}
+    reasons = [str(e.get("reason")) for e in error.get("errors") or [] if isinstance(e, dict)]
+    message = f"{status} {' '.join(reasons)}: {error.get('message') or ''}"
+    try:
+        wait = float(r.headers["Retry-After"])
+    except (KeyError, ValueError):
+        wait = None
+    if status == 429 or (status == 403 and any(x in _BUSY for x in reasons)):
+        raise ServiceDown(f"Google asks us to wait ({message})", wait or 60.0)
+    if status >= 500 or status in (408, 407) or data is None:
+        raise ServiceDown(f"Google is not well ({message})", wait)
+    if status == 401 or any("insufficientPermissions" in x or "insufficient" in x.lower() for x in reasons):
+        raise Denied(f"Google wants you to log in again ({message})")
+    if status == 403 and "accessNotConfigured" in reasons:
+        raise ServiceDown(f"The Google Calendar API is not switched on for this app ({message})")
+    if status == 403:
+        raise Refused("Google does not let you change this event.", read_only=True)
+    if status in (404, 410):
+        raise _Gone(message)
+    if status == 412:
+        raise _Conflict(message)
+    if status == 409:  # "conflict": two writes at once
+        raise ServiceDown(message)
+    raise Refused(f"Google did not take it ({message})", bad_request=True)
+
+
+def calendars(tokens: Access, client: httpx.Client | None = None, base_url: str = API) -> list[dict[str, Any]]:
+    """The calendars a person can link: `id`, `name`, `color`, `tz`, `primary`, `writable`; their own first."""
+    client = client or httpx.Client(timeout=20)
+    out, params = [], {"maxResults": 250}
+    while True:
+        token = tokens.access()
+        url = f"{base_url}/users/me/calendarList"
+        r = _send(client, "GET", url, params=params, headers=_bearer(token))
+        if r.status_code == 401:
+            r = _send(client, "GET", url, params=params, headers=_bearer(tokens.access(stale=token)))
+        try:
+            page = _answer(r) or {}
+        except (_Gone, Refused) as e:
+            raise Denied(f"Google does not show the calendars of this account ({e})") from None
+        for c in page.get("items") or []:
+            if c.get("accessRole") in ("owner", "writer", "reader"):
+                out.append(
+                    {
+                        "id": c["id"],
+                        "name": c.get("summaryOverride") or c.get("summary") or c["id"],
+                        "color": c.get("backgroundColor") or "",
+                        "tz": c.get("timeZone") or "",
+                        "primary": bool(c.get("primary")),
+                        "writable": c["accessRole"] != "reader",
+                    }
+                )
+        if not page.get("nextPageToken"):
+            return sorted(out, key=lambda c: (not c["primary"], not c["writable"], c["name"].lower()))
+        params["pageToken"] = page["nextPageToken"]
+
+
+# -- logging in --------------------------------------------------------------------------------------------------------
+
+RETURN_PATH = "/family/oauth/google"  # where the relay page sends the phone back to; also in docs/relay/index.html
+PASTE_URI = "http://127.0.0.1:8976/"  # without a relay: nothing answers there, and the person copies the address
+_LOGIN_TIME = 900
+_PRIVATE = [IPv4Network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8")]
+_HOME_NAME = re.compile(r"(?:[a-z0-9-]+|(?:[a-z0-9-]+\.)+(?:local|lan|home|internal|home\.arpa))", re.I)
+
+
+def home_address(address: str) -> str:
+    """`http://host[:port]` when that is an address in a home; ValueError when it could be anywhere else."""
+    p = urlsplit(address.strip())
+    host = p.hostname or ""
+    if p.scheme not in ("http", "https") or p.username is not None or p.path not in ("", "/") or p.query or p.fragment:
+        raise ValueError(f"{address!r} is not the address of a server")
+    try:
+        ip = ip_address(host)
+    except ValueError:
+        ok = bool(_HOME_NAME.fullmatch(host)) and not host.replace(".", "").isdigit() and not host.startswith("0x")
+    else:
+        ok = isinstance(ip, IPv4Address) and any(ip in n for n in _PRIVATE)
+    if not ok:
+        raise ValueError(f"{host!r} is not an address in a home network")
+    return f"{p.scheme}://{host}" + (f":{p.port}" if p.port else "")
+
+
+class GoogleLogin:
+    """OAuth for a server at home, authorization code with PKCE (docs/family-google.md, Logging in).
+
+    `client_secret` is in every copy of the app and so is no secret; what protects a login is the PKCE verifier, which
+    never leaves this server, and `state`, which works once.
+    """
+
+    def __init__(
+        self,
+        client_id: str = "",
+        client_secret: str = "",
+        relay: str = "",
+        client: httpx.Client | None = None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.client_id = client_id or os.environ.get("GOOGLE_CLIENT_ID", "")
+        self.client_secret = client_secret or os.environ.get("GOOGLE_CLIENT_SECRET", "")
+        self.relay = relay or os.environ.get("GOOGLE_RELAY_URL", "")
+        self._client = client or httpx.Client(timeout=20)
+        self._clock = clock
+        self._waiting: dict[str, tuple[str, float]] = {}
+        self._lock = threading.Lock()
+
+    @property
+    def ready(self) -> bool:
+        return bool(self.client_id)
+
+    @property
+    def paste(self) -> bool:
+        """No relay page: the person has to copy the address they end at into a field (`login_finish({"url": …})`)."""
+        return not self.relay
+
+    def login_start(self, server_address: str) -> dict[str, str]:
+        """`url` is where the phone goes, in its own browser: Google does not allow logins inside an app's web view."""
+        nonce, verifier = secrets.token_urlsafe(24), secrets.token_urlsafe(48)
+        plain = json.dumps({"a": home_address(server_address), "s": "google", "n": nonce}, separators=(",", ":"))
+        state = base64.urlsafe_b64encode(plain.encode()).decode().rstrip("=")
+        now = self._clock()
+        with self._lock:
+            self._waiting = {n: w for n, w in self._waiting.items() if w[1] > now}
+            self._waiting[nonce] = (verifier, now + _LOGIN_TIME)
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+        query = {
+            "client_id": self.client_id,
+            "redirect_uri": self.relay or PASTE_URI,
+            "response_type": "code",
+            "scope": f"{EVENTS_SCOPE} {LIST_SCOPE}",
+            "access_type": "offline",  # with a refresh token
+            "prompt": "consent select_account",  # and again when the same account is linked a second time
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "state": state,
+        }
+        return {"url": f"{AUTH_URL}?{urlencode(query)}", "state": state}
+
+    def login_finish(self, params: Mapping[str, str]) -> dict[str, Any]:
+        """The query Google came back with, or `{"url": …}`, the address a person pasted. Returns the tokens to keep."""
+        if params.get("url"):
+            params = dict(parse_qsl(urlsplit(params["url"].strip()).query))
+        try:
+            state = params["state"]
+            nonce = json.loads(base64.urlsafe_b64decode(state + "=" * (-len(state) % 4)))["n"]
+        except (KeyError, ValueError, TypeError):
+            raise Denied("That is not an answer from Google. Start again.") from None
+        with self._lock:
+            verifier, until = self._waiting.pop(nonce, ("", 0.0)) if isinstance(nonce, str) else ("", 0.0)
+        if not verifier or until < self._clock():
+            raise Denied("That took too long, or it was used already. Start again.")
+        if params.get("iss", "https://accounts.google.com") != "https://accounts.google.com":
+            raise Denied("That answer did not come from Google. Start again.")
+        if params.get("error") or not params.get("code"):
+            raise Denied("Google was not allowed to share the calendar. Start again and choose Allow.")
+        tokens = self._token(
+            {
+                "grant_type": "authorization_code",
+                "code": params["code"],
+                "code_verifier": verifier,
+                "redirect_uri": self.relay or PASTE_URI,
+            }
+        )
+        if EVENTS_SCOPE not in tokens["scope"].split() or LIST_SCOPE not in tokens["scope"].split():
+            raise Denied("Both boxes on Google's page must be ticked for the calendar to work. Start again.")
+        if not tokens["refresh_token"]:
+            raise Denied("Google did not give lasting access. Start again.")
+        return tokens
+
+    def refresh(self, tokens: Mapping[str, Any]) -> dict[str, Any]:
+        new = self._token({"grant_type": "refresh_token", "refresh_token": tokens["refresh_token"]})
+        return {**tokens, **{k: v for k, v in new.items() if v}}
+
+    def revoke(self, tokens: Mapping[str, Any]) -> None:
+        """Google forgets us; also fine when it already has. Ends every link this account has made with the app."""
+        r = _send(self._client, "POST", REVOKE_URL, data={"token": tokens["refresh_token"]})
+        if r.status_code not in (200, 400):
+            raise ServiceDown(f"Google did not answer ({r.status_code})")
+
+    def _token(self, form: dict[str, str]) -> dict[str, Any]:
+        form |= {"client_id": self.client_id}
+        if self.client_secret:
+            form["client_secret"] = self.client_secret
+        r = _send(self._client, "POST", TOKEN_URL, data=form)
+        try:
+            data = r.json()
+        except ValueError:
+            data = None
+        if not isinstance(data, dict) or r.status_code >= 500 or r.status_code == 429:
+            raise ServiceDown(f"Google did not answer ({r.status_code})")
+        if r.status_code != 200 or not data.get("access_token"):
+            log.warning("google: %s %s", data.get("error"), data.get("error_description"))
+            if data.get("error") in ("invalid_client", "unauthorized_client", "redirect_uri_mismatch"):
+                raise Denied("This copy of ChairFrame is not known to Google. It may need an update.")
+            raise Denied("Google wants you to log in again.")
+        return {
+            "access_token": data["access_token"],
+            "refresh_token": data.get("refresh_token", ""),
+            "expires_at": self._clock() + float(data.get("expires_in", 3600)),
+            "scope": data.get("scope", ""),
+        }
+
+
+class TokenSource:
+    """The tokens of one account, for all of its calendars. `save` gets the new dict each time it changes."""
+
+    def __init__(self, login: GoogleLogin, tokens: dict[str, Any], save: Callable[[dict[str, Any]], None]) -> None:
+        self._login, self._tokens, self._save = login, tokens, save
+        self._lock = threading.Lock()
+
+    def access(self, stale: str = "") -> str:
+        with self._lock:
+            t = self._tokens
+            if t["access_token"] == stale or t["expires_at"] < self._login._clock() + 60:
+                self._tokens = t = self._login.refresh(t)
+                self._save(t)
+            return t["access_token"]

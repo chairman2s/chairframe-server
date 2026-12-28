@@ -1,0 +1,1558 @@
+"""Outlook and Microsoft 365 calendars through Microsoft Graph v1.0. What it rests on: docs/family-outlook.md.
+
+**One Series is several things in Graph**: a series master, its exceptions (each with its own id and etag) and a list of
+cancelled dates. `get` and `changes` fold them into one `Remote`, whose etag covers all of them.
+
+**A half-written change is never read as a person's.** Changing the times or the rule of a series makes Outlook forget
+its single-date changes, so `update` has to write them back one by one, and may be cut off in the middle. The same
+request that changes the master therefore also writes a marker into an extended property of the event
+(`ChairFrameState`, `todo`): the times and rule that were meant, every single-date change that was meant, and what the
+exceptions looked like before. While it is there, a date that is missing, or still looks as it did before, is reported
+as it was meant; a date that looks like neither was changed by a person, and is reported as it is. If the master has
+other times or another rule than the marker says, a person changed the series afterwards and the marker is void.
+`changes` finishes what was cut off, and the last request takes the marker away. Changes that do not make Outlook
+forget anything need no marker: cut off in the middle, each part is either as before or as the hub has it.
+
+**Never doubled.** The event's key is in a second extended property (`ChairFrameKey`), which `create` looks for first.
+`transactionId` only covers a repeat of the very same request within one call.
+
+**What Outlook rewrites** (text into HTML, zones into Windows names, rules into its own form) is compared in one normal
+form. The property also holds what we wrote, and as long as Outlook's version still means the same, ours is reported.
+"""
+
+from __future__ import annotations
+
+import base64
+import calendar as _calendar
+import hashlib
+import html
+import json
+import re
+import threading
+import time
+import uuid
+import zlib
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field, replace
+from datetime import UTC, date, datetime, timedelta
+from html.parser import HTMLParser
+from itertools import pairwise
+from typing import Any
+from urllib.parse import quote, urlsplit
+from zoneinfo import ZoneInfo
+
+import httpx
+
+from .model import Changed, Changes, Denied, Remote, Series, ServiceDown
+from .winzones import TO_IANA, TO_WINDOWS
+
+GRAPH = "https://graph.microsoft.com/v1.0"
+LOGIN = "https://login.microsoftonline.com/common/oauth2/v2.0"
+SCOPES = "Calendars.ReadWrite offline_access User.Read"
+
+_SET = "{7c3f0f3e-6d0b-4c58-9a57-2f1d8f6f4b1e}"  # ours alone: made for this
+KEY_PROP = f"String {_SET} Name ChairFrameKey"
+STATE_PROP = f"String {_SET} Name ChairFrameState"
+_PROPS = f"singleValueExtendedProperties($filter=id eq '{KEY_PROP}' or id eq '{STATE_PROP}')"
+_FIELDS = (
+    "id,subject,body,start,end,isAllDay,location,recurrence,originalStartTimeZone,originalStart,type,seriesMasterId,"
+    "iCalUId,createdDateTime,lastModifiedDateTime,changeKey,isOrganizer,isOnlineMeeting,attendees"
+)
+_FULL = _FIELDS + ",occurrenceId,cancelledOccurrences,exceptionOccurrences"
+
+FULL_EVERY = 86400.0  # read everything once a day, whatever the change lists say
+WINDOW_BACK, WINDOW_AHEAD = 30, 335  # days of the change list; Exchange allows views of at most two years
+_LONG = 2000  # longer notes are not repeated in the property
+
+
+class _Gone(Exception):
+    """404: no such event."""
+
+
+class _Conflict(Changed):
+    """409 or 412."""
+
+
+class _Expired(Exception):
+    """The change list has to start again."""
+
+
+class Refused(ServiceDown):
+    """Outlook says no to what we asked, and will say so again. The text is for people."""
+
+    def __init__(self, words: str, code: str = "") -> None:
+        super().__init__(words)
+        self.code = code
+
+
+class NoFit(ValueError):
+    """Outlook has no form for this; the text is for people."""
+
+
+# -- logging in --------------------------------------------------------------------------------------------------------
+
+
+def login_start(client_id: str, client: httpx.Client | None = None, login_url: str = LOGIN) -> dict[str, Any]:
+    """→ {url, code, device_code, interval, expires_at}. Show `url` and `code`; give all of it to `login_poll`."""
+    if not client_id:
+        raise Denied("Outlook is not set up on this server: MS_CLIENT_ID is missing")
+    status, a = _login_post(client, f"{login_url}/devicecode", {"client_id": client_id, "scope": SCOPES})
+    if status != 200:
+        raise Denied(_login_words(a))
+    return {
+        "url": a["verification_uri"],
+        "code": a["user_code"],
+        "device_code": a["device_code"],
+        "interval": float(a.get("interval") or 5),
+        "expires_at": time.time() + float(a.get("expires_in") or 900),
+    }
+
+
+def login_poll(
+    client_id: str, started: dict[str, Any], client: httpx.Client | None = None, login_url: str = LOGIN
+) -> dict[str, Any] | None:
+    """One question, at least `started["interval"]` seconds after the last. The tokens to keep, or None: not yet.
+    Denied when the person said no or the code is too old."""
+    status, a = _login_post(
+        client,
+        f"{login_url}/token",
+        {
+            "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+            "client_id": client_id,
+            "device_code": started["device_code"],
+        },
+    )
+    if status == 200:
+        return _tokens(a, {})
+    if a.get("error") == "slow_down":
+        started["interval"] = float(started.get("interval") or 5) + 5  # RFC 8628, 3.5
+        return None
+    if a.get("error") == "authorization_pending":
+        return None
+    if a.get("error") in ("expired_token", "code_expired"):
+        raise Denied("The code is too old. Start again to get a new one")
+    if a.get("error") in ("authorization_declined", "access_denied"):
+        raise Denied("The login was turned down")
+    raise Denied(_login_words(a))
+
+
+def _login_words(a: dict[str, Any]) -> str:
+    text = str(a.get("error_description") or a.get("error") or "no answer").splitlines()[0]
+    return f"Microsoft did not let us in: {text}"
+
+
+def _login_post(client: httpx.Client | None, url: str, data: dict[str, str]) -> tuple[int, dict[str, Any]]:
+    try:
+        r = client.post(url, data=data) if client else httpx.post(url, data=data, timeout=30)
+    except httpx.TransportError as e:
+        raise ServiceDown(f"No contact with Microsoft: {type(e).__name__}") from e
+    if r.status_code == 429 or r.status_code >= 500:
+        raise ServiceDown("Microsoft's login is busy", _retry_after(r))
+    try:
+        a = r.json()
+    except ValueError as e:
+        raise ServiceDown("Microsoft's login gave an answer we cannot read") from e
+    return r.status_code, a if isinstance(a, dict) else {}
+
+
+def _tokens(a: dict[str, Any], old: dict[str, Any]) -> dict[str, Any]:
+    new = a.get("refresh_token") or old.get("refresh_token", "")
+    kept = old.get("refresh_token") if new != old.get("refresh_token") else old.get("previous")
+    return {
+        "access_token": a["access_token"],
+        "expires_at": time.time() + float(a.get("expires_in") or 3600),
+        "refresh_token": new,
+        "previous": kept or "",
+    }
+
+
+class Tokens:
+    """The tokens of one account. Every refresh gives a new refresh token: it is saved before the access token is used,
+    and the one before is kept, since Microsoft does not revoke it: a crash at any point leaves one that works."""
+
+    def __init__(
+        self,
+        client_id: str,
+        data: dict[str, Any],
+        save: Callable[[dict[str, Any]], None],
+        client: httpx.Client | None = None,
+        login_url: str = LOGIN,
+    ) -> None:
+        self._client_id, self._data, self._save = client_id, dict(data), save
+        self._client, self._url = client, login_url
+        self._lock = threading.Lock()
+
+    def access(self, refused: str | None = None) -> str:
+        """A token to use now. `refused`: the one Graph just turned down."""
+        with self._lock:
+            token = self._data.get("access_token") or ""
+            if token and token != refused and self._data.get("expires_at", 0) - 120 > time.time():
+                return token
+            words = "Log in to Outlook again"
+            for refresh in dict.fromkeys((self._data.get("refresh_token"), self._data.get("previous"))):
+                if not refresh:
+                    continue
+                form = {
+                    "grant_type": "refresh_token",
+                    "client_id": self._client_id,
+                    "refresh_token": refresh,
+                    "scope": SCOPES,
+                }
+                status, a = _login_post(self._client, f"{self._url}/token", form)
+                if status == 200:
+                    new = _tokens(a, {**self._data, "refresh_token": refresh})
+                    self._save(dict(new))
+                    self._data = new
+                    return new["access_token"]
+                words = f"Log in to Outlook again. {_login_words(a)}"
+            raise Denied(words)
+
+
+# -- rules -------------------------------------------------------------------------------------------------------------
+
+_DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+_BY = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
+_INDEX = {"first": 1, "second": 2, "third": 3, "fourth": 4, "last": -1}
+_NTH = {v: k for k, v in _INDEX.items()}
+_DAY_SETS = (frozenset(range(7)), frozenset(range(5)), frozenset((5, 6)))
+
+
+@dataclass(frozen=True, slots=True)
+class Rule:
+    """A Graph recurrence without the parts that say nothing. `day` past the end of a month is its last day."""
+
+    kind: str  # Graph's type
+    interval: int = 1
+    days: frozenset[int] = frozenset()  # Monday is 0
+    nth: int = 0
+    day: int = 0
+    month: int = 0
+    wkst: int = 0  # 0 when it makes no difference
+    count: int = 0
+    until: date | None = None
+
+    def dates(self, start: date) -> Iterator[date]:
+        n = 0
+        for d in self._all(start):
+            if d < start:
+                continue
+            if self.until and d > self.until:
+                return
+            yield d
+            n += 1
+            if n == self.count:
+                return
+
+    def _all(self, start: date) -> Iterator[date]:
+        try:
+            if self.kind == "daily":
+                while True:
+                    yield start
+                    start += timedelta(days=self.interval)
+            if self.kind == "weekly":
+                week = start - timedelta(days=(start.weekday() - self.wkst) % 7)
+                offsets = sorted((d - self.wkst) % 7 for d in self.days)
+                while True:
+                    for o in offsets:
+                        yield week + timedelta(days=o)
+                    week += timedelta(weeks=self.interval)
+            step = self.interval * (12 if self.kind.endswith("Yearly") else 1)
+            at = start.year * 12 + ((self.month or start.month) - 1)
+            while True:
+                yield self._in_month(at // 12, at % 12 + 1)
+                at += step
+        except (OverflowError, ValueError):  # the year 10000
+            return
+
+    def _in_month(self, year: int, month: int) -> date:
+        last = _calendar.monthrange(year, month)[1]
+        if self.kind.startswith("absolute"):
+            return date(year, month, min(self.day, last))
+        fits = [d for d in range(1, last + 1) if date(year, month, d).weekday() in self.days]
+        return date(year, month, fits[self.nth - 1 if self.nth > 0 else self.nth])
+
+
+def _lengths(interval: int, month: int) -> tuple[int, int]:
+    """The shortest and the longest of the months a rule comes to."""
+    months = {(month - 1 + k * interval) % 12 + 1 for k in range(12)}
+    return min(_calendar.monthrange(2027, m)[1] for m in months), max(_calendar.monthrange(2028, m)[1] for m in months)
+
+
+def _week_counts(interval: int, days: frozenset[int], start: date) -> bool:
+    """Whether the first day of the week makes a difference."""
+    return interval > 1 and days != {start.weekday()}
+
+
+def rule_from_rrule(rrule: str, start: date, tz: str = "", clock: str = "00:00") -> Rule:
+    """Exactly the same dates, or NoFit."""
+    parts = dict(p.split("=", 1) for p in rrule.upper().removeprefix("RRULE:").split(";") if "=" in p)
+    freq = parts.pop("FREQ", "")
+    known = {"INTERVAL", "COUNT", "UNTIL", "WKST", "BYDAY", "BYMONTHDAY", "BYMONTH", "BYSETPOS"}
+    if freq not in ("DAILY", "WEEKLY", "MONTHLY", "YEARLY") or set(parts) - known:
+        raise NoFit("Outlook has no such way of repeating")
+    try:
+        interval, count = int(parts.get("INTERVAL", 1)), int(parts.get("COUNT", 0))
+        setpos = [int(x) for x in parts["BYSETPOS"].split(",")] if "BYSETPOS" in parts else []
+        mdays = sorted({int(x) for x in parts["BYMONTHDAY"].split(",")}) if "BYMONTHDAY" in parts else []
+        months = {int(x) for x in parts["BYMONTH"].split(",")} if "BYMONTH" in parts else set()
+        wkst = _BY.index(parts.get("WKST", "MO"))
+        byday = []
+        for x in filter(None, parts.get("BYDAY", "").split(",")):
+            byday.append((int(x[:-2]) if x[:-2] else 0, _BY.index(x[-2:])))
+        until = _until(parts["UNTIL"], tz, clock) if "UNTIL" in parts else None
+    except ValueError as e:
+        raise NoFit("Outlook cannot read this way of repeating") from e
+    if interval > 99:
+        raise NoFit("Outlook repeats at most every 99 days, weeks, months or years")
+    if count > 999:
+        raise NoFit("Outlook repeats at most 999 times")
+    if interval < 1 or count < 0 or ("COUNT" in parts and not count) or (count and until):
+        raise NoFit("Outlook cannot read this way of repeating")
+    if until and until.year > 4499:
+        until = None  # ErrorRecurrenceEndDateTooBig, and nobody will miss it
+    ends: dict[str, Any] = {"count": count, "until": until}
+    days = frozenset(d for _, d in byday)
+    nths = {n for n, _ in byday}
+    no = NoFit("Outlook cannot repeat on this mix of days")
+
+    if freq == "DAILY":
+        if mdays or months or setpos or nths - {0}:
+            raise no
+        if not days:
+            return Rule("daily", interval, **ends)
+        if interval != 1:
+            raise no
+        freq = "WEEKLY"
+    if freq == "WEEKLY":
+        if mdays or months or setpos or nths - {0}:
+            raise no
+        days = days or frozenset((start.weekday(),))
+        return Rule("weekly", interval, days, wkst=wkst if _week_counts(interval, days, start) else 0, **ends)
+
+    yearly = freq == "YEARLY"
+    if yearly and not months:
+        if byday or (mdays and mdays != [start.day]):
+            raise NoFit("Outlook repeats in one month of the year only")
+        if mdays:  # RFC 5545: that day of every month
+            if interval != 1:
+                raise no
+            yearly = False
+        else:
+            months = {start.month}
+    if len(months) > 1 or (months and not yearly):
+        raise NoFit("Outlook repeats either every so many months, or in one month of the year")
+    month = months.pop() if months else start.month
+    kind, at = ("Yearly", {"month": month}) if yearly else ("Monthly", {})
+    shortest, longest = _lengths(12 if yearly else interval, month)
+
+    if byday:
+        if mdays:
+            raise no
+        if len(byday) == 1 and byday[0][0] and not setpos:
+            nth = byday[0][0]
+        elif nths == {0} and len(setpos) == 1:
+            nth = setpos[0]
+            if len(days) > 1 and days not in _DAY_SETS:
+                raise no
+        else:
+            raise NoFit("Outlook repeats on one day of the month")
+        if nth not in _NTH:
+            raise NoFit("Outlook only knows the first, second, third, fourth and last such day of a month")
+        return Rule("relative" + kind, interval, days, nth, **at, **ends)
+    if mdays == [-1] and not setpos:
+        day = 31
+    elif setpos == [-1] and len(mdays) > 1 and mdays == list(range(28, mdays[-1] + 1)):
+        day = mdays[-1]  # the 30th, or the last day of a shorter month
+    elif len(mdays) > 1 or setpos or (mdays and mdays[0] < 1):
+        raise NoFit("Outlook repeats on one day of the month")
+    else:
+        day = mdays[0] if mdays else start.day
+        if day > shortest:
+            raise NoFit(
+                f"Outlook moves day {day} to the last day of shorter months instead of leaving those months out"
+            )
+    return Rule("absolute" + kind, interval, day=31 if day >= longest else day, **at, **ends)
+
+
+def _until(value: str, tz: str, clock: str) -> date:
+    """The last date that can have an occurrence, in the event's zone."""
+    value = value.replace("-", "").replace(":", "")
+    if len(value) == 8:
+        return datetime.strptime(value, "%Y%m%d").date()
+    at = datetime.strptime(value.removesuffix("Z")[:13], "%Y%m%dT%H%M")
+    if value.endswith("Z") and tz:
+        at = at.replace(tzinfo=UTC).astimezone(ZoneInfo(tz)).replace(tzinfo=None)
+    return at.date() - timedelta(days=at.strftime("%H:%M") < clock)
+
+
+def rule_to_rrule(rule: Rule, start: date) -> str:
+    """The shortest text with the same dates. UNTIL is the last date, in the event's zone."""
+    yearly = rule.kind.endswith("Yearly")
+    out = ["FREQ=" + {"daily": "DAILY", "weekly": "WEEKLY"}.get(rule.kind, "YEARLY" if yearly else "MONTHLY")]
+    if rule.interval > 1:
+        out.append(f"INTERVAL={rule.interval}")
+    byday = ",".join(_BY[d] for d in sorted(rule.days))
+    if rule.kind == "weekly" and rule.days != {start.weekday()}:
+        out.append(f"BYDAY={byday}")
+        if rule.wkst:
+            out.append(f"WKST={_BY[rule.wkst]}")
+    elif rule.kind.startswith("relative"):
+        if yearly:
+            out.append(f"BYMONTH={rule.month}")
+        out.append(f"BYDAY={rule.nth}{byday}" if len(rule.days) == 1 else f"BYDAY={byday};BYSETPOS={rule.nth}")
+    elif rule.kind.startswith("absolute"):
+        shortest, longest = _lengths(12 if yearly else rule.interval, rule.month or start.month)
+        if rule.day <= shortest or shortest == longest:
+            day = f"BYMONTHDAY={min(rule.day, longest)}"
+        elif rule.day >= longest:
+            day = "BYMONTHDAY=-1"
+        else:
+            day = f"BYMONTHDAY={','.join(map(str, range(28, rule.day + 1)))};BYSETPOS=-1"
+        plain = day == f"BYMONTHDAY={start.day}"
+        if yearly and not (plain and rule.month == start.month):
+            out += [f"BYMONTH={rule.month}", day]
+        elif not yearly and not plain:
+            out.append(day)
+    if rule.count:
+        out.append(f"COUNT={rule.count}")
+    if rule.until:
+        out.append(f"UNTIL={rule.until:%Y%m%d}")
+    return ";".join(out)
+
+
+def rule_to_graph(rule: Rule, start: date) -> dict[str, Any]:
+    pattern: dict[str, Any] = {"type": rule.kind, "interval": rule.interval}
+    if rule.days:
+        pattern["daysOfWeek"] = [_DAYS[d] for d in sorted(rule.days)]
+    if rule.kind == "weekly":
+        pattern["firstDayOfWeek"] = _DAYS[rule.wkst]
+    if rule.nth:
+        pattern["index"] = _NTH[rule.nth]
+    if rule.month:
+        pattern["month"] = rule.month
+    if rule.day:
+        yearly = rule.kind.endswith("Yearly")
+        pattern["dayOfMonth"] = min(rule.day, _lengths(12 if yearly else rule.interval, rule.month or start.month)[1])
+    span: dict[str, Any] = {"type": "noEnd", "startDate": start.isoformat()}
+    if rule.count:
+        span |= {"type": "numbered", "numberOfOccurrences": rule.count}
+    elif rule.until:
+        span |= {"type": "endDate", "endDate": rule.until.isoformat()}
+    return {"pattern": pattern, "range": span}
+
+
+def rule_from_graph(recurrence: dict[str, Any], start: date) -> Rule:
+    p, span = recurrence["pattern"], recurrence.get("range") or {}
+    kind, interval = p["type"], int(p.get("interval") or 1)
+    days = frozenset(_DAYS.index(d.lower()) for d in p.get("daysOfWeek") or ())
+    r = Rule(kind, interval)
+    if kind == "weekly":
+        first = _DAYS.index((p.get("firstDayOfWeek") or "sunday").lower())
+        days = days or frozenset((start.weekday(),))
+        r = replace(r, days=days, wkst=first if _week_counts(interval, days, start) else 0)
+    elif kind.startswith("relative"):
+        r = replace(r, days=days, nth=_INDEX[(p.get("index") or "first").lower()])
+    elif kind.startswith("absolute"):
+        month = int(p.get("month") or 0) or start.month
+        longest = _lengths(12 if kind.endswith("Yearly") else interval, month)[1]
+        r = replace(r, day=31 if int(p["dayOfMonth"]) >= longest else int(p["dayOfMonth"]))
+    if kind.endswith("Yearly"):
+        r = replace(r, month=int(p.get("month") or start.month))
+    if span.get("type") == "numbered":
+        r = replace(r, count=int(span["numberOfOccurrences"]))
+    elif span.get("type") == "endDate":
+        r = replace(r, until=date.fromisoformat(span["endDate"][:10]))
+    return r
+
+
+# -- times -------------------------------------------------------------------------------------------------------------
+
+
+def _zone(name: str | None) -> str | None:
+    """The IANA name for what Graph calls a zone; None: a custom one (tzone://Microsoft/Custom) or unknown."""
+    name = (name or "").strip()
+    if name.lower().endswith("/utc") and name.startswith("tzone:"):
+        return "UTC"
+    return TO_IANA.get(name) or (name if name in TO_WINDOWS else None)
+
+
+def _naive(value: str) -> datetime:
+    return datetime.fromisoformat(value[:19])
+
+
+def _in(value: dict[str, Any], tz: str) -> datetime:
+    """A dateTimeTimeZone as a clock time in tz."""
+    there = _zone(value.get("timeZone")) or "UTC"
+    at = _naive(value["dateTime"])
+    return at if there == tz else at.replace(tzinfo=ZoneInfo(there)).astimezone(ZoneInfo(tz)).replace(tzinfo=None)
+
+
+def _day(value: dict[str, Any], zone: str) -> str:
+    """The date of an all-day time: midnight as it is written, or midnight in the event's own zone."""
+    at = _naive(value["dateTime"])
+    if at.time() != datetime.min.time():
+        at = _in(value, zone) + timedelta(hours=12)
+    return at.date().isoformat()
+
+
+def _text_of(at: datetime) -> str:
+    return at.strftime("%Y-%m-%dT%H:%M")
+
+
+def _shift(start: str, end: str, day: str) -> tuple[str, str]:
+    """When the pattern has the occurrence of a date: the same clock times, as many days on."""
+    move = date.fromisoformat(day) - date.fromisoformat(start[:10])
+    return day + start[10:], (date.fromisoformat(end[:10]) + move).isoformat() + end[10:]
+
+
+def _span(o: dict[str, Any], pattern: tuple[str, str]) -> tuple[str, str]:
+    """The times of a date with its changes. A start that moved alone takes the end along."""
+    start, end = o.get("start") or pattern[0], o.get("end") or ""
+    if not end:
+        if start == pattern[0]:
+            return pattern
+        if len(start) == len(pattern[0]):
+            length = datetime.fromisoformat(pattern[1]) - datetime.fromisoformat(pattern[0])
+            end = (datetime.fromisoformat(start) + length).isoformat()[: len(start)]
+    if len(end) != len(start):
+        end = start
+    if len(start) == 10 and end <= start:
+        end = (date.fromisoformat(start) + timedelta(days=1)).isoformat()
+    return start, max(start, end)
+
+
+# -- texts -------------------------------------------------------------------------------------------------------------
+
+
+class _Plain(HTMLParser):
+    """HTML to the text a person sees. Links keep their address when the text does not show it."""
+
+    BLOCKS = frozenset(re.findall(r"\w+", "p div ul ol table tr h1 h2 h3 h4 h5 h6 blockquote pre hr section article"))
+    SILENT = frozenset(("head", "style", "script", "title"))
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.out: list[str] = []
+        self.silent = 0
+        self.links: list[tuple[str, int]] = []
+
+    def _line(self) -> None:
+        if self.out and not self.out[-1].endswith("\n"):
+            self.out.append("\n")
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in self.SILENT:
+            self.silent += 1
+        elif tag == "br":
+            self.out.append("\n")
+        elif tag == "li":
+            self._line()
+            self.out.append("- ")
+        elif tag in self.BLOCKS:
+            self._line()
+        elif tag == "a":
+            self.links.append((dict(attrs).get("href") or "", len(self.out)))
+        elif tag == "td" and self.out and not self.out[-1].endswith(("\n", " ")):
+            self.out.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self.SILENT:
+            self.silent = max(0, self.silent - 1)
+        elif tag in self.BLOCKS or tag == "li":
+            self._line()
+        elif tag == "a" and self.links:
+            href, at = self.links.pop()
+            shown = "".join(self.out[at:])
+            if href.startswith("http") and href.rstrip("/") not in shown.replace(" ", ""):
+                self.out.append(f" ({href})")
+
+    def handle_data(self, data: str) -> None:
+        if self.silent:
+            return
+        data = re.sub(r"[ \t\r\n\f]+", " ", data)
+        if not self.out or self.out[-1].endswith("\n"):
+            data = data.lstrip(" ")
+        if data:
+            self.out.append(data)
+
+
+def text_of(body: dict[str, Any] | None) -> str:
+    content = (body or {}).get("content") or ""
+    if (body or {}).get("contentType", "").lower() == "text":
+        return _norm(content)
+    p = _Plain()
+    p.feed(content)
+    p.close()
+    return _norm("".join(p.out))
+
+
+def _norm(text: str) -> str:
+    """What Outlook keeps of a text: not the spaces at the ends of lines, nor empty lines at the ends."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\xa0", " ").replace("\t", " ")
+    text = "\n".join(re.sub(" +", " ", x).strip() for x in text.split("\n"))
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def _html(text: str) -> str:
+    return html.escape(text.replace("\r\n", "\n"), quote=False).replace("  ", " &nbsp;").replace("\n", "<br>\n")
+
+
+def _keep_meeting(old: str, notes: str) -> str:
+    """New notes in the body of an online meeting. Without the block with the link the meeting stops being online
+    (event: update), so everything from its line of underscores on stays as it is; without such a line, everything."""
+    body = re.search(r"<body[^>]*>", old)
+    top = body.end() if body else 0
+    at = old.find("____", top)
+    if at < 0:
+        return f"{old[:top]}<div>{_html(notes)}</div>\n{old[top:]}"
+    at = max(old.rfind(tag, top, at) for tag in ("<div", "<p", "<span")) if "<" in old[top:at] else at
+    return f"{old[:top]}<div>{_html(re.split('_{4,}', notes)[0].rstrip())}</div>\n{old[max(at, top) :]}"
+
+
+def _short(text: str) -> str:
+    """A subject or a place as Exchange keeps it: one line, a subject of at most 255 characters."""
+    return re.sub(r"\s+", " ", text).strip()[:255].strip()
+
+
+# -- one event as Graph has it -----------------------------------------------------------------------------------------
+
+_TEXTS = ("title", "location", "notes")
+_PLAIN = {"title": _short, "location": _short, "notes": _norm}
+
+
+@dataclass(slots=True)
+class _Seen:
+    """A date that has an exception, or is cancelled."""
+
+    raw: dict[str, Any]  # empty when cancelled
+    own: dict[str, Any]  # what differs from the series; {"cancelled": True}
+    start: str = ""
+    end: str = ""
+
+
+@dataclass(slots=True)
+class _View:
+    series: Series  # as it is to be reported
+    rule: Rule | None
+    seen: dict[str, _Seen]  # what is really there
+    state: dict[str, Any] = field(default_factory=dict)  # our extended property
+    real: tuple[Any, ...] = ()  # the times and the rule that are really there (_when_key)
+    unfinished: bool = False  # the marker is there and counts
+
+
+def _first(s: Series, rule: Rule | None) -> tuple[str, str]:
+    """The first occurrence: a start outside the pattern gives no occurrence of its own in Outlook."""
+    if rule is None:
+        return s.start, s.end
+    first = next(rule.dates(date.fromisoformat(s.start[:10])), None)
+    return _shift(s.start, s.end, first.isoformat()) if first else (s.start, s.end)
+
+
+def _when_key(s: Series, rule: Rule | None) -> tuple[Any, ...]:
+    return *_first(s, rule), s.all_day, "" if s.all_day else TO_WINDOWS.get(s.tz, s.tz), rule
+
+
+def _prop(raw: dict[str, Any], name: str) -> str | None:
+    for p in raw.get("singleValueExtendedProperties") or ():
+        if p.get("id", "").lower() == name.lower():
+            return p.get("value")
+    return None
+
+
+def _meeting(raw: dict[str, Any]) -> bool:
+    return bool(raw.get("attendees"))
+
+
+def _read_only(raw: dict[str, Any]) -> str:
+    if raw.get("isOrganizer") is False:
+        return "Someone else invited you to this: only they can change it. Answer or decline it in Outlook"
+    return ""
+
+
+def _content(e: dict[str, Any]) -> str:
+    """What an exception says. Its own version is no use: it may change with every write to the series."""
+    names = ("id", "subject", "start", "end", "isAllDay", "originalStartTimeZone")
+    place = (e.get("location") or {}).get("displayName")
+    return json.dumps([*(e.get(n) for n in names), place, text_of(e.get("body"))], sort_keys=True)
+
+
+def _etag(raw: dict[str, Any]) -> str:
+    """Of the master, the exceptions and the cancelled dates together."""
+    parts = [raw.get("changeKey") or raw.get("@odata.etag") or ""]
+    parts += sorted(_content(e) for e in raw.get("exceptionOccurrences") or ())
+    parts += sorted(raw.get("cancelledOccurrences") or ())
+    return hashlib.sha256("\n".join(parts).encode()).hexdigest()[:32]
+
+
+def _stamp(raw: dict[str, Any]) -> float:
+    out = 0.0
+    for e in (raw, *(raw.get("exceptionOccurrences") or ())):
+        if when := e.get("lastModifiedDateTime"):
+            out = max(out, datetime.fromisoformat(when[:19]).replace(tzinfo=UTC).timestamp())
+    return out
+
+
+def _uid(raw: dict[str, Any]) -> str:
+    """The iCalendar UID. Exchange wraps those of other calendars in its own (MS-OXOCAL, PidLidGlobalObjectId)."""
+    uid = raw.get("iCalUId") or ""
+    try:
+        data = bytes.fromhex(uid)
+    except ValueError:
+        return uid
+    at = data.find(b"vCal-Uid\x01\x00\x00\x00")
+    return data[at + 12 :].rstrip(b"\x00").decode("utf-8", "replace") if at >= 0 else uid
+
+
+class OutlookCalendar:
+    """`calendar_id`: from `calendars`, or empty for the account's own calendar. `tz`: the household's zone, used for
+    all-day events and for events in a zone Outlook does not name.
+
+    Meetings: one that someone else organises is never written: `update` gives it back as it is and `delete` leaves it
+    (`raw["read_only"]` says why, in words). One the person organises is written, and Outlook then mails the guests;
+    nothing in Graph switches that off. Fields that did not change are never sent."""
+
+    def __init__(
+        self,
+        tokens: Tokens,
+        calendar_id: str = "",
+        *,
+        tz: str = "UTC",
+        base_url: str = GRAPH,
+        client: httpx.Client | None = None,
+        now: Callable[[], float] = time.time,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._tokens, self._id, self._tz = tokens, calendar_id, tz
+        self._base = base_url.rstrip("/")
+        self._calendar = f"/me/calendars/{quote(calendar_id, safe='')}" if calendar_id else "/me/calendar"
+        self._client = client or httpx.Client(timeout=30)
+        self._now, self._sleep = now, sleep
+        self._copies: set[str] = set()  # events a person copied in Outlook, our key and all
+
+    # -- HTTP
+
+    def _call(
+        self,
+        method: str,
+        path: str,
+        params: dict[str, str] | None = None,
+        body: dict[str, Any] | None = None,
+        etag: str = "",
+        prefer: str = "",
+    ) -> dict[str, Any]:
+        url = path if path.startswith("http") else self._base + path
+        if urlsplit(url)[:2] != urlsplit(self._base)[:2]:
+            raise ServiceDown("Outlook pointed us to another server")  # it would get the token
+        if params:
+            url += ("&" if "?" in url else "?") + "&".join(f"{k}={quote(v, safe='')}" for k, v in params.items())
+        headers = {"Prefer": ", ".join(filter(None, ('IdType="ImmutableId"', 'outlook.timezone="UTC"', prefer)))}
+        if etag:
+            headers["If-Match"] = etag
+        refused, waits = None, 0
+        while True:
+            token = self._tokens.access(refused)
+            headers["Authorization"] = f"Bearer {token}"
+            try:
+                r = self._client.request(method, url, json=body, headers=headers)
+            except httpx.TransportError as e:
+                raise ServiceDown(f"No contact with Outlook: {type(e).__name__}") from e
+            if r.status_code == 401 and refused is None:
+                refused = token
+                continue
+            wait = _retry_after(r)
+            if method == "GET" and r.status_code in (429, 503) and waits < 2 and (wait or 0) <= 10:
+                waits += 1
+                self._sleep(wait or 1)
+                continue
+            break
+        return self._answer(r)
+
+    def _answer(self, r: httpx.Response) -> dict[str, Any]:
+        try:
+            a = r.json() if r.content else {}
+        except ValueError:
+            a = {}
+        if r.is_success:
+            return a if isinstance(a, dict) else {}
+        error = a.get("error") if isinstance(a, dict) else None
+        error = error if isinstance(error, dict) else {}
+        code, message = str(error.get("code") or r.status_code), str(error.get("message") or "")
+        if r.status_code == 401:
+            raise Denied("Log in to Outlook again")
+        if r.status_code == 410 or "syncstate" in code.lower():
+            raise _Expired
+        if r.status_code == 404:
+            if code == "MailboxNotEnabledForRESTAPI":
+                raise Denied("This Microsoft account has no Outlook calendar")
+            raise _Gone(message)
+        if r.status_code == 403:
+            raise Denied(f"Outlook does not let us use this calendar: {message or code}")
+        if r.status_code in (409, 412) or code == "ErrorIrresolvableConflict":
+            raise _Conflict(message or code)
+        if r.status_code in (423, 429) or r.status_code >= 500:
+            raise ServiceDown(f"Outlook is busy ({r.status_code})", _retry_after(r))
+        raise Refused(f"Outlook did not accept a change: {message or code}", code)
+
+    def _pages(self, path: str, params: dict[str, str], prefer: str = "") -> Iterator[dict[str, Any]]:
+        a = self._call("GET", path, params, prefer=prefer)
+        for _ in range(10000):
+            yield from a.get("value") or ()
+            if not (url := a.get("@odata.nextLink")):
+                return
+            a = self._call("GET", url, prefer=prefer)
+
+    # -- reading
+
+    def _read(self, event: str) -> dict[str, Any] | None:
+        """The master with its exceptions and cancelled dates, and our properties."""
+        path = f"/me/events/{quote(event, safe='')}"
+        try:
+            try:
+                return self._call("GET", path, {"$select": _FULL, "$expand": f"exceptionOccurrences,{_PROPS}"})
+            except Refused:  # both at once is not promised anywhere
+                for _ in range(3):
+                    raw = self._call("GET", path, {"$select": _FULL, "$expand": "exceptionOccurrences"})
+                    own = self._call("GET", path, {"$select": "id,changeKey", "$expand": _PROPS})
+                    if raw.get("changeKey") == own.get("changeKey"):
+                        raw["singleValueExtendedProperties"] = own.get("singleValueExtendedProperties") or []
+                        return raw
+                raise ServiceDown("The event keeps changing") from None
+        except _Gone:
+            return None
+
+    def _here(self, raw: dict[str, Any]) -> bool | None:
+        """Still in this calendar; None: Outlook does not say. An event keeps its id when it is deleted, that is moved
+        to Deleted Items, or moved to another calendar, so being able to read it proves nothing."""
+        uid = str(raw.get("iCalUId") or "").replace("'", "''")
+        try:
+            rows = self._pages(f"{self._calendar}/events", {"$filter": f"iCalUId eq '{uid}'", "$select": "id"})
+            return any(r["id"] == raw["id"] for r in rows)
+        except Refused:
+            return None
+        except _Gone:
+            raise ServiceDown("The calendar is no longer in Outlook. Choose another") from None
+
+    def _view(self, raw: dict[str, Any]) -> _View:
+        try:
+            state = json.loads(_prop(raw, STATE_PROP) or "{}")
+        except ValueError:
+            state = {}
+        state = state if isinstance(state, dict) else {}
+        ours = state.get("ours") or {}
+        recurrence = raw.get("recurrence")
+        span = (recurrence or {}).get("range") or {}
+        named = raw.get("originalStartTimeZone") or raw["start"].get("timeZone")
+        zone = _zone(span.get("recurrenceTimeZone")) or _zone(named) or self._tz
+        for own in (ours.get("tz"), self._tz):  # Outlook's "W. Europe" is Oslo as well as Berlin
+            if own and TO_WINDOWS.get(own) == TO_WINDOWS.get(zone):
+                zone = own
+                break
+        s = Series(all_day=bool(raw.get("isAllDay")), tz="" if raw.get("isAllDay") else zone)
+        s.start, s.end = self._times(raw, zone)
+        s.title, s.location, s.notes = self._texts(raw)
+        first = date.fromisoformat(s.start[:10])
+        rule = rule_from_graph(recurrence, first) if recurrence else None
+        if rule:
+            # For the hub the first date always counts; in Outlook only when the rule has it
+            s.start, s.end = _first(s, rule)
+            s.rrule = rule_to_rrule(rule, date.fromisoformat(s.start[:10]))
+        seen = self._seen(raw, s, rule, zone) if rule else {}
+
+        view = _View(s, rule, seen, state)
+        for f in _TEXTS:  # ours, as long as Outlook's means the same
+            if isinstance(ours.get(f), str) and _PLAIN[f](ours[f]) == getattr(s, f):
+                setattr(s, f, ours[f])
+        if rule and ours.get("rrule") and bool(ours.get("all_day")) == s.all_day:
+            mine = replace(s, start=ours["start"], end=ours["end"], rrule=ours["rrule"])
+            if self._rule(mine) == rule and _first(mine, rule) == _first(s, rule):
+                s.start, s.end, s.rrule = mine.start, mine.end, mine.rrule
+        s.overrides = {d: dict(x.own) for d, x in seen.items() if x.own}
+        view.real = _when_key(s, rule)
+        self._unfinished(view)
+        return view
+
+    def _times(self, raw: dict[str, Any], zone: str) -> tuple[str, str]:
+        if raw.get("isAllDay"):
+            return _day(raw["start"], zone), _day(raw["end"], zone)
+        return _text_of(_in(raw["start"], zone)), _text_of(_in(raw["end"], zone))
+
+    @staticmethod
+    def _texts(raw: dict[str, Any]) -> tuple[str, str, str]:
+        place = (raw.get("location") or {}).get("displayName") or ""
+        return _short(raw.get("subject") or ""), _short(place), text_of(raw.get("body"))
+
+    def _seen(self, raw: dict[str, Any], s: Series, rule: Rule, zone: str) -> dict[str, _Seen]:
+        exceptions = raw.get("exceptionOccurrences") or []
+        named = [(e, _oid(e.get("occurrenceId")), e.get("originalStart")) for e in exceptions]
+        named += [({}, _oid(o), None) for o in raw.get("cancelledOccurrences") or ()]
+        if not named:
+            return {}
+        last = max(date.fromisoformat(d or o[:10]) for _, d, o in named if d or o) + timedelta(days=3)
+        pattern = set()
+        for d in rule.dates(date.fromisoformat(s.start[:10])):
+            if d > last:
+                break
+            pattern.add(d.isoformat())
+        by_utc = {}
+        if not s.all_day:  # the date of an id is in the zone of the rule; should it be UTC's, it still finds its own
+            for d in pattern:
+                at = datetime.fromisoformat(d + s.start[10:]).replace(tzinfo=ZoneInfo(zone))
+                by_utc[at.astimezone(UTC).date().isoformat()] = d
+        out: dict[str, _Seen] = {}
+        for e, day, original in named:
+            if original:
+                at = {"dateTime": original, "timeZone": "UTC"}
+                d = _day(at, zone) if s.all_day else _text_of(_in(at, zone))[:10]
+                day = d if d in pattern or not day else day
+            if not day:
+                continue
+            day = day if day in pattern else by_utc.get(day, day)
+            if not e:
+                out[day] = _Seen({}, {"cancelled": True})
+                continue
+            out[day] = self._exception(e, s, day, zone)
+        return out
+
+    def _exception(self, e: dict[str, Any], s: Series, day: str, zone: str) -> _Seen:
+        own: dict[str, Any] = {}
+        for f, v in zip(_TEXTS, self._texts(e), strict=True):
+            if v != _PLAIN[f](getattr(s, f)):
+                own[f] = v
+        when = self._when_of(e, s, day, zone)
+        if when != _shift(s.start, s.end, day):
+            own["start"], own["end"] = when
+        return _Seen(e, own, *when)
+
+    def _when_of(self, e: dict[str, Any], s: Series, day: str, zone: str) -> tuple[str, str]:
+        """The times of one date. When the clocks change the same event may end at another time of day, or start at
+        one that does not exist: that is still the pattern."""
+        when, pattern = self._times(e, zone), _shift(s.start, s.end, day)
+        if when == pattern or e.get("isAllDay") or s.all_day:
+            return when
+        at = datetime.fromisoformat(pattern[0]).replace(tzinfo=ZoneInfo(zone)).astimezone(UTC).replace(tzinfo=None)
+        length = datetime.fromisoformat(s.end) - datetime.fromisoformat(s.start)
+        start, end = _in(e["start"], "UTC"), _in(e["end"], "UTC")
+        return pattern if start == at and (end - start == length or when[1] == pattern[1]) else when
+
+    def _unfinished(self, view: _View) -> None:
+        """Reports what was meant where a change was cut off."""
+        todo = view.state.get("todo")
+        if not todo:
+            return
+        s = view.series
+        meant = Series(**todo["series"])
+        rule = self._rule(meant)
+        if view.real != _when_key(meant, rule):
+            if not todo.get("via") or view.real != _when_key(meant, None):
+                return  # a person changed the series afterwards
+            s.start, s.end, s.rrule = meant.start, meant.end, meant.rrule
+        view.unfinished = True
+        old, out = todo["old"], {d: dict(o) for d, o in meant.overrides.items()}
+        for d, x in view.seen.items():
+            before = old.get(d)
+            pattern = _shift(s.start, s.end, d)
+            same = before is not None and (
+                bool(before["own"].get("cancelled")) == (not x.raw)
+                and all(before["own"].get(f) == x.own.get(f) for f in _TEXTS)
+                and (not x.raw or (x.start, x.end) in (tuple(before["when"]), pattern))
+            )
+            if not same:
+                if x.own:
+                    out[d] = dict(x.own)
+                else:
+                    out.pop(d, None)
+        s.overrides = out
+
+    def _remote(self, raw: dict[str, Any]) -> Remote:
+        view = self._view(raw)
+        copy = raw["id"] in self._copies
+        return Remote(
+            remote_id=raw["id"],
+            etag=_etag(raw),
+            key=None if copy else (_prop(raw, KEY_PROP) or None),
+            uid=_uid(raw),
+            updated=_stamp(raw),
+            series=view.series,
+            raw={"read_only": _read_only(raw), "meeting": _meeting(raw)},
+        )
+
+    def get(self, remote_id: str) -> Remote | None:
+        raw = self._read(remote_id)
+        return self._remote(raw) if raw and self._here(raw) is not False else None
+
+    # -- what is new
+
+    def changes(self, token: str | None) -> Changes:
+        """What to read again comes from two places: a list of every event with its version, which also shows what is
+        gone, and Graph's change list, which also names series when only one of their dates changed. Neither is trusted
+        for ever: once a day everything is read."""
+        t = _unpack(token)
+        now = self._now()
+        full = t is None or t.get("calendar") != self._id or not 0 <= now - t["full_at"] < FULL_EVERY
+        t = t if t and t.get("calendar") == self._id else {"seen": {}, "miss": {}, "half": [], "delta": ""}
+        link = t["delta"]
+        if link and link != "-" and now - t.get("window", 0) > 20 * 86400:
+            link = ""  # its days are running out
+        delta, touched, unknown = self._delta(link, full, now)
+        window = now if touched is None else t.get("window", now)
+
+        fields = _FIELDS if full else "id,type,changeKey,createdDateTime"
+        try:
+            rows = self._list({"$select": fields, "$expand": _PROPS, "$top": "100" if full else "500"})
+        except _Gone:
+            raise ServiceDown("The calendar is no longer in Outlook. Choose another") from None
+        # Once a copy, always a copy: also when the first one is gone
+        self._copies = _find_copies(rows) | (set(t.get("copies") or ()) & rows.keys())
+        seen = {i: _version(r) for i, r in rows.items()}
+
+        gone, miss = [], {}
+        for i in t["seen"].keys() - seen.keys():
+            raw = self._read(i)
+            here = self._here(raw) if raw else False
+            times = t["miss"].get(i, 0) + 1
+            if here or (here is None and times < 3):  # list and event disagree: no reason to believe it deleted
+                seen[i], miss[i] = t["seen"][i], times
+            else:
+                gone.append(i)
+
+        masters = {i for i, r in rows.items() if r.get("type") == "seriesMaster"}
+        if full:
+            again = set(rows) | set(miss)
+        else:
+            again = {i for i, r in rows.items() if t["seen"].get(i) != seen[i]} | set(t["half"])
+            again |= (touched or set()) & set(rows)
+            if touched is None or unknown - set(t["seen"]) - set(gone):
+                again |= masters  # somewhere a date was deleted, or we do not know
+        items, half = [], []
+        for i in sorted(again):
+            row = rows.get(i)
+            raw = row if full and row and i not in masters else self._read(i)
+            if raw is None:
+                if not full:
+                    gone.append(i)
+                seen.pop(i, None)
+                continue
+            if (_view := self._view(raw)).state.get("todo"):
+                raw = self._finish(raw, _view)
+                if self._view(raw).state.get("todo"):
+                    half.append(i)
+            items.append(self._remote(raw))
+        if not full:
+            items += [Remote(i, deleted=True, updated=now) for i in dict.fromkeys(gone)]
+        new = {
+            "calendar": self._id,
+            "seen": seen,
+            "miss": miss,
+            "half": half,
+            "copies": sorted(self._copies),
+            "delta": delta,
+            "window": window,
+            "full_at": now if full else t["full_at"],
+        }
+        return Changes(items, _pack(new), full)
+
+    def _list(self, params: dict[str, str]) -> dict[str, dict[str, Any]]:
+        """Every single event and series master of the calendar (event: List)."""
+        return {r["id"]: r for r in self._pages(f"{self._calendar}/events", params)}
+
+    def _delta(self, link: str, full: bool, now: float) -> tuple[str, set[str] | None, set[str]]:
+        """→ the next link, the events and series it names (None: cannot say), and removed ids of unknown kind.
+        A link of "-": this calendar has no change list; asked again with every full reading."""
+        if link == "-" and not full:
+            return link, set(), set()
+        for url in dict.fromkeys((link.strip("-"), "")):
+            touched: set[str] = set()
+            removed: set[str] = set()
+            params = {}
+            if not url:
+                at = datetime.fromtimestamp(now, UTC)
+                params = {
+                    "startDateTime": f"{at - timedelta(days=WINDOW_BACK):%Y-%m-%dT00:00:00Z}",
+                    "endDateTime": f"{at + timedelta(days=WINDOW_AHEAD):%Y-%m-%dT00:00:00Z}",
+                }
+            try:
+                path = url or f"{self._calendar}/calendarView/delta"
+                a = self._call("GET", path, params, prefer="odata.maxpagesize=200")
+                while True:
+                    for e in a.get("value") or ():
+                        if "@removed" in e:
+                            removed.add(e["id"])
+                        touched |= {x for x in (e.get("id"), e.get("seriesMasterId")) if x}
+                    if not a.get("@odata.nextLink"):
+                        break
+                    a = self._call("GET", a["@odata.nextLink"], prefer="odata.maxpagesize=200")
+                return a.get("@odata.deltaLink") or "", touched if url else None, removed
+            except (_Expired, _Gone, Refused):
+                continue  # start again; if that fails too, this calendar has no change list, and the other one does
+        return "-", None, set()
+
+    def _finish(self, raw: dict[str, Any], view: _View) -> dict[str, Any]:
+        """Does the rest of a change that was cut off."""
+        try:
+            return self._write(raw, view.series)
+        except (Changed, ServiceDown):
+            return self._read(raw["id"]) or raw
+
+    # -- writing
+
+    def create(self, key: str, series: Series) -> Remote:
+        if raw := self._find(key):
+            view = self._view(raw)
+            return self._remote(self._finish(raw, view) if view.state.get("todo") else raw)
+        want, rule = self._normal(series)
+        todo = {"series": _as_json(want), "old": {}} if want.overrides else None
+        body = {
+            "subject": _short(want.title),
+            "body": {"contentType": "text", "content": want.notes},
+            "location": {"displayName": _short(want.location)},
+            **self._when(want, rule),
+            "transactionId": str(uuid.uuid4()),
+            "singleValueExtendedProperties": [{"id": KEY_PROP, "value": key}, self._state(want, todo)],
+        }
+        if rule is None:
+            del body["recurrence"]
+        try:
+            try:
+                got = self._call("POST", f"{self._calendar}/events", body=body)
+            except Refused:
+                raise
+            except ServiceDown as e:
+                if e.retry_after:
+                    raise
+                # The answer was lost, perhaps: the same transactionId does not make another one
+                got = self._call("POST", f"{self._calendar}/events", body=body)
+        except _Conflict:
+            if raw := self._find(key):
+                return self._remote(raw)
+            raise ServiceDown("Outlook says the event is there already, but not where") from None
+        except _Gone:
+            raise ServiceDown("The calendar is no longer in Outlook. Choose another") from None
+        raw = {**got, "singleValueExtendedProperties": body["singleValueExtendedProperties"]}
+        if todo:
+            raw = self._write(raw, want)
+        return self._remote(raw)
+
+    def _find(self, key: str) -> dict[str, Any] | None:
+        """The event that carries the key: the first one, should a person have copied it."""
+        query = f"singleValueExtendedProperties/Any(ep: ep/id eq '{KEY_PROP}' and ep/value eq '{key}')"
+        rows = self._list({"$filter": query, "$select": "id,createdDateTime"})
+        for r in sorted(rows.values(), key=lambda r: (r.get("createdDateTime") or "", r["id"])):
+            if r["id"] not in self._copies and (raw := self._read(r["id"])):
+                return raw
+        return None
+
+    def update(self, remote: Remote, series: Series) -> Remote:
+        raw = self._read(remote.remote_id)
+        if raw is None or self._here(raw) is False:
+            raise Changed("It is no longer in Outlook", gone=True)
+        if _etag(raw) != remote.etag:
+            raise Changed("It was changed in Outlook")
+        return self._remote(self._write(raw, series))
+
+    def delete(self, remote: Remote) -> None:
+        raw = self._read(remote.remote_id)
+        if raw is None:
+            return
+        if _etag(raw) != remote.etag:
+            if self._here(raw) is False:
+                return
+            raise Changed("It was changed in Outlook")
+        if _read_only(raw):
+            return
+        try:
+            self._call("DELETE", f"/me/events/{quote(raw['id'], safe='')}", etag=raw.get("@odata.etag") or "")
+        except _Gone:
+            return
+
+    def _write(self, raw: dict[str, Any], series: Series) -> dict[str, Any]:
+        """Makes the event like `series`, whatever it is like now, with as few requests as it takes. The new raw."""
+        if _read_only(raw):
+            return raw
+        want, rule = self._normal(series)
+        view = self._view(raw)
+        patch, moved = self._differences(raw, view, want, rule)
+        marked = bool(view.state.get("todo"))
+        meant = view.state["todo"]["series"] if marked and view.unfinished else None
+        cancelled = {d for d, x in view.seen.items() if not x.raw}
+        back = {d for d in cancelled if not want.overrides.get(d, {}).get("cancelled")}
+        if rule and back:
+            back = {d for d in back if _has(rule, want.start, d)}
+        need = bool(rule) and (
+            (moved and bool(want.overrides or view.seen)) or bool(back) or meant not in (None, _as_json(want))
+        )
+        todo = None
+        if need:
+            old = {d: {"own": x.own, "when": (x.start, x.end)} for d, x in view.seen.items()}
+            todo = {"series": _as_json(want), "old": old}
+        elif meant and rule:
+            todo = view.state["todo"]  # stays until the rest is done
+        silent = _ours(want) != _ours(view.series)  # the same to Outlook, but not to us
+        if patch or need or (silent and not _meeting(raw)):
+            patch["singleValueExtendedProperties"] = [self._state(want, todo)]
+            raw = self._patch_master(raw, patch)
+            marked = todo is not None
+        if rule is None:
+            return {**raw, "exceptionOccurrences": [], "cancelledOccurrences": []}
+        if patch:
+            raw = self._again(raw)
+            view = self._view(raw)
+
+        back = {d for d, x in view.seen.items() if not x.raw and not want.overrides.get(d, {}).get("cancelled")}
+        if back := {d for d in back if _has(rule, want.start, d)}:
+            # Graph has no way to bring a cancelled date back but to make it a single event for a moment, which has no
+            # dates to remember, and then a series again
+            assert todo is not None
+            todo["via"] = True
+            body = {"recurrence": None, "singleValueExtendedProperties": [self._state(want, todo)]}
+            raw = self._patch_master(raw, body)
+            raw = self._patch_master(raw, {"recurrence": self._when(want, rule)["recurrence"]})
+            raw = self._again(raw)
+            view = self._view(raw)
+            if any(d in view.seen and not view.seen[d].raw for d in back):
+                raise Refused(f"Outlook does not bring back a cancelled date ({min(back)}) of “{want.title}”")
+
+        steps = {}
+        for d in sorted(want.overrides.keys() | view.seen.keys()):
+            own = want.overrides.get(d, {})
+            is_now = view.seen[d].own if d in view.seen else {}
+            if _plain(own) != _plain(is_now) and _has(rule, want.start, d):
+                steps[d] = own
+        if steps:
+            raw = self._single_dates(raw, view, want, rule, steps)
+        if marked:
+            raw = self._patch_master(raw, {"singleValueExtendedProperties": [self._state(want, None)]})
+        return raw
+
+    def _single_dates(
+        self, raw: dict[str, Any], view: _View, want: Series, rule: Rule, steps: dict[str, dict[str, Any]]
+    ) -> dict[str, Any]:
+        zone = want.tz or self._tz
+        wrote: dict[str, dict[str, Any]] = {}
+        nothing: set[str] = set()  # to Outlook it is so already
+        todo = sorted(steps, key=lambda d: (not steps[d].get("cancelled"), d))
+        while todo:
+            crossing: Refused | None = None
+            left = []
+            for d in todo:
+                now = view.seen[d].raw if d in view.seen else self._occurrence(raw, want, d, zone)
+                try:
+                    if steps[d].get("cancelled"):
+                        self._one_date("DELETE", now)
+                        wrote[d] = {}
+                    elif body := self._date_patch(now, want, d, steps[d], zone):
+                        wrote[d] = {**now, **self._one_date("PATCH", now, body)}
+                    else:
+                        nothing.add(d)
+                except _Gone:
+                    raise Changed("The date is gone in Outlook") from None
+                except Refused as e:
+                    if e.code not in ("ErrorOccurrenceCrossingBoundary", "ErrorOccurrenceTimeSpanTooBig"):
+                        raise
+                    crossing = e  # its neighbour may have to move first
+                    left.append(d)
+            if crossing and len(left) == len(todo):
+                raise Refused(
+                    f"Outlook does not let one date of “{want.title}” ({left[0]}) come to or past the next one"
+                ) from crossing
+            todo = left
+
+        # Whatever is not as we left it was changed by a person in the meantime: that has to be merged first
+        after = self._read(raw["id"])
+        if after is None:
+            raise Changed("It was deleted in Outlook", gone=True)
+        new = self._view(after)
+        for d in want.overrides.keys() | new.seen.keys():
+            x, ok = new.seen.get(d), True
+            if d in wrote:
+                if wrote[d]:
+                    mine = self._exception(wrote[d], new.series, d, zone)
+                    ok = x is not None and bool(x.raw) and (x.own, x.start, x.end) == (mine.own, mine.start, mine.end)
+                else:
+                    ok = x is not None and not x.raw
+            elif d not in nothing:
+                ok = _plain(want.overrides.get(d, {})) == _plain(x.own if x else {}) or not _has(rule, want.start, d)
+            if not ok:
+                raise Changed("It was changed in Outlook meanwhile")
+        if new.real != _when_key(want, rule) or any(
+            _PLAIN[f](getattr(new.series, f)) != _PLAIN[f](getattr(want, f)) for f in _TEXTS
+        ):
+            raise Changed("It was changed in Outlook meanwhile")
+        return after
+
+    def _one_date(self, method: str, now: dict[str, Any], body: dict[str, Any] | None = None) -> dict[str, Any]:
+        path = f"/me/events/{quote(now['id'], safe='')}"
+        try:
+            return self._call(method, path, body=body, etag=now.get("@odata.etag") or "")
+        except _Conflict:  # perhaps only because we wrote another date of the series
+            fresh = self._call("GET", path, {"$select": _FIELDS})
+            if _content(fresh) != _content(now):
+                raise
+            return self._call(method, path, body=body, etag=fresh.get("@odata.etag") or "")
+
+    def _occurrence(self, raw: dict[str, Any], s: Series, day: str, zone: str) -> dict[str, Any]:
+        """The occurrence of a date, which must still be as the pattern has it (event: List instances)."""
+        at = date.fromisoformat(day)
+        params = {
+            "startDateTime": f"{at - timedelta(days=1)}T00:00:00Z",
+            "endDateTime": f"{at + timedelta(days=3)}T00:00:00Z",
+        }
+        texts = _short(s.title), _short(s.location), _norm(s.notes)
+        for e in self._pages(f"/me/events/{quote(raw['id'], safe='')}/instances", params):
+            if self._when_of(e, s, day, zone) != _shift(s.start, s.end, day) or self._texts(e) != texts:
+                continue
+            if e.get("type") == "occurrence":
+                return e
+        raise Changed("The date was changed in Outlook")
+
+    def _date_patch(self, now: dict[str, Any], s: Series, day: str, own: dict[str, Any], zone: str) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        title, place, notes = self._texts(now)
+        if (v := own.get("title", s.title)) is not None and _short(v) != title:
+            body["subject"] = _short(v)
+        if _short(v := own.get("location", s.location)) != place:
+            body["location"] = {"displayName": _short(v)}
+        if _norm(v := own.get("notes", s.notes)) != notes:
+            body["body"] = self._body(now, v)
+        start, end = _span(own, _shift(s.start, s.end, day))
+        if self._when_of(now, s, day, zone) != (start, end) or bool(now.get("isAllDay")) != (len(start) == 10):
+            body |= self._span_json(start, end, zone)
+        return body
+
+    def _patch_master(self, raw: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            got = self._call(
+                "PATCH", f"/me/events/{quote(raw['id'], safe='')}", body=body, etag=raw.get("@odata.etag") or ""
+            )
+        except _Gone:
+            raise Changed("It was deleted in Outlook", gone=True) from None
+        new = {**raw, **got}
+        for name in ("exceptionOccurrences", "cancelledOccurrences"):
+            new[name] = raw.get(name)
+        props = {p["id"]: p for p in (raw.get("singleValueExtendedProperties") or ())}
+        props |= {p["id"]: p for p in body.get("singleValueExtendedProperties") or ()}
+        new["singleValueExtendedProperties"] = list(props.values())
+        return new
+
+    def _again(self, raw: dict[str, Any]) -> dict[str, Any]:
+        """The master as it is right after our own write, with the exceptions Outlook left."""
+        new = self._read(raw["id"])
+        if new is None:
+            raise Changed("It was deleted in Outlook", gone=True)
+        if new.get("changeKey") != raw.get("changeKey"):
+            raise Changed("It was changed in Outlook meanwhile")
+        return new
+
+    def _differences(
+        self, raw: dict[str, Any], view: _View, want: Series, rule: Rule | None
+    ) -> tuple[dict[str, Any], bool]:
+        patch: dict[str, Any] = {}
+        title, place, notes = self._texts(raw)
+        if _short(want.title) != title:
+            patch["subject"] = _short(want.title)
+        if _short(want.location) != place:
+            patch["location"] = {"displayName": _short(want.location)}
+        if _norm(want.notes) != notes:
+            patch["body"] = self._body(raw, want.notes)
+        moved = view.real != _when_key(want, rule)
+        if moved:
+            patch |= self._when(want, rule)
+            span = (raw.get("recurrence") or {}).get("range") or {}
+            from_same = span.get("startDate", "")[:10] == want.start[:10] and view.real[3] == _zone_key(want)
+            if view.real[4] == rule and (rule is None or from_same):
+                del patch["recurrence"]
+        return patch, moved
+
+    def _body(self, raw: dict[str, Any], notes: str) -> dict[str, str]:
+        if raw.get("isOnlineMeeting"):
+            return {
+                "contentType": "html",
+                "content": _keep_meeting((raw.get("body") or {}).get("content") or "", notes),
+            }
+        return {"contentType": "text", "content": notes}
+
+    def _when(self, s: Series, rule: Rule | None) -> dict[str, Any]:
+        start = date.fromisoformat(s.start[:10])
+        when = self._span_json(s.start, s.end, s.tz or self._tz)
+        return {**when, "recurrence": rule_to_graph(rule, start) if rule else None}
+
+    def _span_json(self, start: str, end: str, tz: str) -> dict[str, Any]:
+        zone = TO_WINDOWS.get(tz, "UTC")
+        all_day = len(start) == 10
+        clock = "T00:00:00" if all_day else ":00"
+        return {
+            "start": {"dateTime": start + clock, "timeZone": zone},
+            "end": {"dateTime": end + clock, "timeZone": zone},
+            "isAllDay": all_day,
+        }
+
+    @staticmethod
+    def _state(want: Series, todo: dict[str, Any] | None) -> dict[str, str]:
+        state: dict[str, Any] = {"ours": _ours(want)}
+        if todo:
+            state["todo"] = todo
+        return {"id": STATE_PROP, "value": json.dumps(state, ensure_ascii=False, separators=(",", ":"))}
+
+    # -- what fits
+
+    @staticmethod
+    def _rule(s: Series) -> Rule | None:
+        if not s.rrule:
+            return None
+        clock = s.start[11:16] or "00:00"
+        return rule_from_rrule(s.rrule, date.fromisoformat(s.start[:10]), s.tz, clock)
+
+    def _normal(self, series: Series) -> tuple[Series, Rule | None]:
+        """With only the changes that count: of dates the pattern has, and different from the series."""
+        if words := self.fits(series):
+            raise Refused(words)
+        s = replace(series, tz="" if series.all_day else series.tz or self._tz, overrides={})
+        rule = self._rule(s)
+        for d, o in sorted(series.overrides.items()) if rule else ():
+            if not _has(rule, s.start, d):
+                continue
+            if o.get("cancelled"):
+                s.overrides[d] = {"cancelled": True}
+                continue
+            own = {f: o[f] for f in _TEXTS if o.get(f) is not None and _PLAIN[f](o[f]) != _PLAIN[f](getattr(s, f))}
+            pattern = _shift(s.start, s.end, d)
+            if (span := _span(o, pattern)) != pattern:
+                own["start"], own["end"] = span
+            if own:
+                s.overrides[d] = own
+        return s, rule
+
+    def fits(self, series: Series) -> str | None:
+        s = series
+        try:
+            start, end = datetime.fromisoformat(s.start), datetime.fromisoformat(s.end)
+        except ValueError:
+            return "The event has no start and end"
+        if end < start or (s.all_day and end <= start):
+            return "The event ends before it starts"
+        if end - start > timedelta(days=5 * 365):
+            return "Outlook keeps events of at most five years"
+        tz = s.tz or self._tz
+        if not s.all_day and tz not in TO_WINDOWS:
+            return f"Outlook does not know the time zone {tz}"
+        if not s.rrule:
+            return None
+        try:
+            rule = self._rule(s)
+        except NoFit as e:
+            return str(e)
+        assert rule is not None
+        first = date.fromisoformat(s.start[:10])
+        # Far enough past the last change to have its neighbours, and enough to see the shortest step of the pattern
+        far = max([first, *(date.fromisoformat(d) for d in s.overrides)])
+        dates: list[date] = []
+        for d in rule.dates(first):
+            dates.append(d)
+            if d > far and len(dates) > 60 and sum(1 for x in reversed(dates[-40:]) if x > far) > 30:
+                break
+        if not dates:
+            return "The event repeats on no date at all"
+        if dates[0] != first:
+            return (
+                "Outlook starts a repeating event on the first date that fits its days, and this one starts before it"
+            )
+        gap = min((b - a for a, b in pairwise(dates)), default=None)
+        if gap and end - start > gap:
+            return "Outlook does not let a repeating event last until the next time"
+        return self._crossing(s, dates)
+
+    @staticmethod
+    def _crossing(s: Series, dates: list[date]) -> str | None:
+        """An occurrence may not come to or past the day of its neighbours (event: Update)."""
+        moved = {d for d, o in s.overrides.items() if o.get("start") or o.get("end")}
+        if not moved:
+            return None
+        there = []
+        for d in (x.isoformat() for x in dates):
+            o = s.overrides.get(d, {})
+            if not o.get("cancelled"):
+                there.append((d, *_span(o, _shift(s.start, s.end, d))))
+        for a, b in pairwise(there):
+            if a[0] not in moved and b[0] not in moved:
+                continue
+            # A day that ends at midnight does not reach into the next
+            if b[1][:10] <= a[1][:10] or (b[1] < a[2] and len(a[2]) == len(b[1])):
+                d = a[0] if a[0] in moved else b[0]
+                return f"Outlook does not let one date of a repeating event ({d}) come to or past the next one"
+        return None
+
+
+def _zone_key(s: Series) -> str:
+    return "" if s.all_day else TO_WINDOWS.get(s.tz, s.tz)
+
+
+def _has(rule: Rule, start: str, day: str) -> bool:
+    at = date.fromisoformat(day)
+    for d in rule.dates(date.fromisoformat(start[:10])):
+        if d >= at:
+            return d == at
+    return False
+
+
+def _plain(own: dict[str, Any]) -> dict[str, Any]:
+    return {f: _PLAIN[f](v) if f in _PLAIN else v for f, v in own.items()}
+
+
+def _ours(s: Series) -> dict[str, Any]:
+    out: dict[str, Any] = {"title": s.title, "location": s.location, "tz": s.tz, "all_day": s.all_day}
+    if len(s.notes) <= _LONG:
+        out["notes"] = s.notes
+    if s.rrule:
+        out |= {"rrule": s.rrule, "start": s.start, "end": s.end}
+    return out
+
+
+def _as_json(s: Series) -> dict[str, Any]:
+    names = ("start", "end", "all_day", "tz", "rrule", "overrides")
+    return {n: getattr(s, n) for n in names}
+
+
+def _oid(value: str | None) -> str | None:
+    """OID.{series}.{date} → the date."""
+    m = re.search(r"\.(\d{4}-\d\d-\d\d)$", value or "")
+    return m[1] if m else None
+
+
+def _version(row: dict[str, Any]) -> str:
+    return hashlib.sha256((row.get("changeKey") or row.get("@odata.etag") or "").encode()).hexdigest()[:12]
+
+
+def _find_copies(rows: dict[str, dict[str, Any]]) -> set[str]:
+    first: dict[str, str] = {}
+    copies = set()
+    for r in sorted(rows.values(), key=lambda r: (r.get("createdDateTime") or "", r["id"])):
+        if (key := _prop(r, KEY_PROP)) and first.setdefault(key, r["id"]) != r["id"]:
+            copies.add(r["id"])
+    return copies
+
+
+def _pack(token: dict[str, Any]) -> str:
+    return "1" + base64.urlsafe_b64encode(zlib.compress(json.dumps(token, separators=(",", ":")).encode(), 9)).decode()
+
+
+def _unpack(token: str | None) -> dict[str, Any] | None:
+    try:
+        return json.loads(zlib.decompress(base64.urlsafe_b64decode(token[1:]))) if token and token[0] == "1" else None
+    except (ValueError, zlib.error):
+        return None
+
+
+def _retry_after(r: httpx.Response) -> float | None:
+    try:
+        return max(0.0, float(r.headers["Retry-After"]))
+    except (KeyError, ValueError):
+        return None
+
+
+def calendars(tokens: Tokens, base_url: str = GRAPH, client: httpx.Client | None = None) -> list[dict[str, Any]]:
+    """The account's calendars, to choose from: [{id, name, main, writable}]."""
+    me = OutlookCalendar(tokens, base_url=base_url, client=client)
+    fields = {"$select": "id,name,isDefaultCalendar,canEdit"}
+    return [
+        {"id": c["id"], "name": c["name"], "main": bool(c.get("isDefaultCalendar")), "writable": bool(c.get("canEdit"))}
+        for c in me._pages("/me/calendars", fields)
+    ]

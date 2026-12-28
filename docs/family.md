@@ -9,7 +9,7 @@ This file is the contract between the parts. Where the code and this file disagr
 
 | Part | Where |
 |---|---|
-| Records, edits and their order | `family/store.py` |
+| Records, edits and their order | `family/store.py`; what each field may hold: `family/fields.py` |
 | Repeating events and time zones | `family/recur.py` |
 | What the pages read (`/view`) | `family/view.py` |
 | The merge with other calendars | `family/sync.py` |
@@ -17,10 +17,11 @@ This file is the contract between the parts. Where the code and this file disagr
 | Who may open it | `family/access.py` |
 | HTTP | `family/api.py`: `router(...)`, included by `app.py` |
 | Reading a school note | `family/ocr.py` (picture → text), `static/family/notes.js` (text → dates) |
-| The e-ink page | `family/eink.py` |
+| The e-ink page | `family/eink.py`; it and the other screens: [`family-screens.md`](family-screens.md) |
 | The pages | `static/family/` |
 
-The database is one SQLite file, `DATA_DIR/family.sqlite3`. Only the standard library's `sqlite3`.
+The database is one SQLite file, `DATA_DIR/family.sqlite3`. Only the standard library's `sqlite3`. Each day's first change also makes a copy in
+`DATA_DIR/family-backups/`; the last 7 are kept. To go back to one: stop the server, delete `family.sqlite3`, `-wal` and `-shm`, and copy it there.
 
 ## Records
 
@@ -42,7 +43,7 @@ edit twice never makes two records. Unknown fields are kept. Times are the house
 | `settings` | `family` | `name`, `tz`, `lang` (`en`, `nb`), `week_start` (0 Monday, 6 Sunday) |
 
 **An override is known by the date the occurrence had in the pattern, in the event's own time zone**, not by its time. Rules are daily or coarser,
-so a day holds at most one occurrence, and moving the whole series to another time of day leaves every single-date change
+so a day holds at most one occurrence (and `BYWEEKNO` is not supported), and moving the whole series to another time of day leaves every single-date change
 in place. An override whose date the pattern no longer has is dormant: kept, not shown, not synced.
 
 ## Edits
@@ -70,7 +71,17 @@ in place. An override whose date the pattern no longer has is dormant: kept, not
 - `"occurrence": "2027-01-14"` beside `set` on an event is "all dates", said from one of them: `start` and `end` in `set` are what that occurrence
   becomes, in the household's zone. The server moves the series' own first date just as far, and gives it the new time of day and length. A move to
   another weekday moves the days in `BYDAY` along, and `BYMONTHDAY` for a monthly one; overrides and `UNTIL` move with it.
-- Deleting an event deletes its overrides.
+- Deleting an event deletes its overrides, and deleting a list its items. Bringing one back, with any `set`, brings them back too.
+- `null` in `set` takes a field away; an override then has the series' value again.
+- `start` and `end` over HTTP are in the household's zone, as the view gives them, and are put into the event's own `tz` (unless `set` names `tz`).
+- A client knows its own edits: a delete right after one's own change needs no newer `base`. An edit of one date or one item keeps the whole event or list
+  from a delete that did not know of it, and `cancelled` counts as a delete of that date. A delete that gave way has `"kept": true` in its result.
+- After a delete the client knew of, a new `set` on an override, a meal or a `done` begins with nothing: these are known by their date, not by who made them.
+- Edits that meet are made to fit: an end before a start that somebody else moved goes along with it. Only a client that names both gets an error.
+- An edit of a date that a `split` has given to another event since, goes to that event.
+- Moving only the first date (`set` with `start`, no `occurrence`) to a day the rule does not have moves the rule along. A `set` that names `rrule` is
+  taken as it is, but for `UNTIL`, which is kept as RFC 5545 wants it: a date for all day, else the end of that day in UTC.
+- At most 1,000 ops in a request. An answer 5xx, or none: send the same again. 4xx: it will never be taken.
 
 `GET /api/family/rev` → `{"rev": 415, "page": "<version of the page>"}`. Cheap; pages ask every 3 s. With `?after=415&wait=25` it
 answers as soon as there is something newer, or after 25 s.
@@ -97,6 +108,8 @@ answers as soon as there is something newer, or after 25 s.
 
 `events` are occurrences, sorted by start; `start` and `end` are in the household's time zone whatever the event's own is. For a
 single event `id` and `event` are the same and `date` is `null`. `stars` is what a person has earned and not spent.
+Events also have their own `tz`; people, chores, lists and items their `order`; chores `from` and `until`. `UNTIL` in `rrule` is given as the last
+date on the wall clock (`UNTIL=20270309T235959`), not in UTC. A person who is gone is left out of `people` of an event, and a chore of theirs is anyone's.
 
 ## Sync
 
@@ -136,11 +149,32 @@ class Service(Protocol):
 A calendar says when a house is empty, so the family pages are not open to everyone on the network. The photos are, as before.
 
 - The first screen or phone to open `/family` sets the family up and is let in.
-- Others come in with a link, `/family/join/<code>`, which every wall shows as a QR code (**Phone**). A code works for 10 minutes. The phone then has a cookie of
-  its own (`HttpOnly`, `SameSite=Lax`), which any phone can take away in the settings.
-- Everything under `/api/family/` answers 401 without it, except `GET /api/family/hello` → `{"set_up": true, "known": false}`.
-- Frames (`?device=<id>`) are let in from the web UI or by scanning the code they show.
-- `FAMILY_OPEN=1` switches this off.
+- Others come in with a link, `/family/join/<code>`, which every wall shows as a QR code (**Phone**). A code works for 10 minutes, for as many phones as
+  scan it. The phone then has a cookie of its own (256 random bits, of which the server keeps only a hash; `HttpOnly`, `SameSite=Lax`), which any phone can take
+  away in the settings, except the last one.
+- A frame shows a code of six letters and digits, and any device that is in types it (**Let a screen in**). The code is in plain sight, so it is worth nothing without
+  the cookie the frame got when it asked.
+- Everything under `/api/family/` answers 401 without the cookie, except what is marked in the table. Twenty wrong codes from an address: 429 for ten minutes.
+- `FAMILY_OPEN=1` switches this off. It is also the way back in when every cookie is lost: set it, open `/family` once, take it away.
+
+Any web site can make a browser at home send requests to an address at home. So the server also refuses (403) a change whose `Origin` is not its own, one that is
+not `application/json` or a picture (415), and any request for a name that a stranger could have pointed at it. Good names are IP addresses,
+`localhost`, names without a dot, and those ending in `.local`, `.lan`, `.home`, `.internal`, `.localdomain`, `.intranet` or `.home.arpa`. Others, such as a proxy's, go in
+`FAMILY_HOSTS`.
+
+| Under `/api/family` | | Without the cookie |
+|---|---|---|
+| `GET /hello` | `{"set_up", "known", "page", "today", "week_start"}` (the last two when set up) | yes |
+| `POST /setup` | `{name, tz, lang, week_start, people: [{name, color, child}], device}`; makes a shopping list too. The same again within 10 minutes is let in; else 409 | yes |
+| `POST /ask` | `{name}` → `{"ask": "<code>"}` | yes |
+| `GET /ask/<code>` | `{"known": false}`; once let in `true`, with the cookie. 404: ask again | yes |
+| `POST /let-in` | `{code}` → `{"ok", "name"}` | |
+| `POST /join` | `{"url", "qr": "data:image/svg+xml…", "code", "seconds"}`; `GET /join.svg` is only the picture | |
+| `GET /devices` | `{"devices": [{"id", "name", "added", "seen", "me"}]}`; `DELETE /devices/<id>` | |
+| `POST /notes?lang=nb` | the photo as the body, see below; 501 when the server cannot read photos | |
+
+Errors are `{"detail": "words for people"}`. The pages' own files are under `/family/static/`; `{{VERSION}}` in `index.html` becomes their version, and an address with
+`?v=<version>` is kept by the browser for good.
 
 ## The pages
 
@@ -160,7 +194,9 @@ Edits go into an outbox in `localStorage` first, and leave it when the server ha
 
 ## A school note
 
-1. The phone sends the photo: `POST /api/family/notes` (the JPEG as the body) → `{"text": "…", "lines": [{"text", "x", "y", "w", "h", "conf"}]}`. Tesseract, on the
+1. The phone sends the photo: `POST /api/family/notes` (the JPEG as the body) → `{"text": "…", "lines": [{"text", "x", "y", "w", "h", "conf", "digits", "n"}]}`
+   (the box as parts, 0–1, of the photo's width and height; `conf` 0–100, `digits` the same for the least clear number, -1 without one; `n` the line's index in `text`). Tesseract, on the
    home server; the photo is not kept.
-2. `Notes.read(text, {today: "2026-12-28", lang: "nb"})` in `notes.js` → `[{title, start, end, all_day, line, sure, why}]`.
+2. `Notes.read(text, {today: "2026-12-28", lang: "nb", lines: lines})` in `notes.js` → `[{title, start, end, all_day, notes, location, line, lines, sure, why, flags}]`.
+   With `lines` from the server, a number the camera saw badly is never shown as sure.
 3. **The person sees each date beside the line it came from and confirms it. Nothing is saved before that**, however sure the reader is.

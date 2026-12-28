@@ -42,6 +42,8 @@ class Config:
     frame_token: str = ""  # the frame's access code: lets the server tell it to look for a notification at once
     frame_address: str = ""  # where that code may go; never to whoever polled last (anyone on the LAN can poll)
     depth_model: Path | None = None  # the depth model (ONNX) living photos need; none: they are off
+    family_open: bool = False  # the family calendar lets in everyone on the network (docs/family.md)
+    family_hosts: tuple[str, ...] = ()  # more names it is reached by, such as a proxy's
     limits: Limits = Limits()
 
     @property
@@ -70,6 +72,8 @@ class Config:
             frame_token=os.environ.get("FRAME_TOKEN", "").strip(),
             frame_address=os.environ.get("FRAME_ADDRESS", "").strip(),
             depth_model=Path(v) if (v := os.environ.get("DEPTH_MODEL", "").strip()) else None,
+            family_open=os.environ.get("FAMILY_OPEN", "").strip().lower() in ("1", "true", "yes"),
+            family_hosts=tuple(os.environ.get("FAMILY_HOSTS", "").replace(",", " ").split()),
             limits=Limits(
                 max_video_seconds=_float("MAX_VIDEO_SECONDS", 60.0),
                 max_upload_bytes=_int("MAX_UPLOAD_MB", 500) * 1024 * 1024,
