@@ -62,7 +62,7 @@ the person logs in again.
 
 | | |
 |---|---|
-| One series | the master, its `exceptionOccurrences` and `cancelledOccurrences`, read in one request [6][7]. The etag covers all of them |
+| One series | the master, its `exceptionOccurrences` and `cancelledOccurrences`, read in one request [6][7]. The etag covers all of them. Exchange keeps their dates [in the zone of the series](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxocal/cf7153b4-f8b5-4cb6-bf14-e78d21f94814), not in UTC, so a series that moves to another time of day leaves none on its neighbour's date |
 | What is new | a list of all events with their `changeKey`, compared with the last one, and `calendarView/delta` [8] for series where one date changed. The delta is only a hint: v1.0 has it for a window of dates only, it names deleted occurrences without their series, and people report that it misses deleted series. Everything is read once a day |
 | Deleted | not in the list, and not found when asked for. An empty list alone deletes nothing |
 | Same event twice | our key is in an extended property that `create` searches for first [9]; `transactionId` is made from the key, so a create that arrives late makes no second one. If the event with that id was deleted, the key's next id is used. Not documented: what `transactionId` gives after a delete. So each request has a mark of its own too, and one that arrives after all is known by it (family.md, "Never deleted on a guess") |

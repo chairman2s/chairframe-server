@@ -170,7 +170,8 @@ class FakeGoogle:
     "reported": as people have seen it. A changed field is written over the exceptions' own; new times undo all
       exceptions: a changed date is left behind as cancelled under its old time, a deleted one is back.
     "kept": exceptions keep all they had, also their old original time, so they show beside the series when it moves.
-    "moved": they keep all they had, and get the new original time.
+    "moved": they keep all they had, and get the new original time, on their date in UTC.
+    "local": the same, on their date in the zone of the series.
     """
 
     def __init__(
@@ -181,7 +182,7 @@ class FakeGoogle:
         rewrites: str = "reported",
         page: int = 250,
     ) -> None:
-        assert rewrites in ("reported", "kept", "moved")
+        assert rewrites in ("reported", "kept", "moved", "local")
         self.skew, self.clock, self.rewrites, self.page = skew, clock, rewrites, page
         self.calendars = {"primary": Calendar(tz)}
         self.person = Person(self)
@@ -528,6 +529,9 @@ class FakeGoogle:
                 if since is not None:
                     if cal.changed[e["id"]] <= since:
                         continue
+                elif "updatedMin" in params:  # "entries deleted since this time will always be included"
+                    if datetime.fromisoformat(e["updated"]) < datetime.fromisoformat(params["updatedMin"]):
+                        continue
                 elif e["status"] == "cancelled" and params.get("showDeleted") != "true":
                     # "Cancelled instances of recurring events (but not the underlying recurring event) will still be
                     # included if showDeleted and singleEvents are both False"
@@ -734,7 +738,12 @@ class FakeGoogle:
         if self.rewrites == "kept":
             return
         fields = set(sent) - {"start", "end", "recurrence", "status", "extendedProperties", "sequence", "id"}
-        there = {original.get("date") or _at(original).date().isoformat(): (s, original)
+
+        def day_of(original: dict[str, str], m: Event) -> str:
+            zone = ZoneInfo(m["start"].get("timeZone") or cal.tz) if self.rewrites == "local" else UTC
+            return original.get("date") or _at(original).astimezone(zone).date().isoformat()
+
+        there = {day_of(original, new): (s, original)
                  for s, original in self._pattern(cal, new)}  # fmt: skip
         for x in self._exceptions(cal, old):
             if moved and self.rewrites == "reported":
@@ -743,7 +752,7 @@ class FakeGoogle:
                 else:  # "the old ID becomes cancelled"
                     self._cancel(cal, x)
             elif moved:
-                day = x["originalStartTime"].get("date") or _at(x["originalStartTime"]).date().isoformat()
+                day = day_of(x["originalStartTime"], old)
                 self._drop(cal, x["id"])
                 if day in there:
                     suffix, original = there[day]

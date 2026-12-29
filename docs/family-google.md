@@ -67,7 +67,14 @@ screen ([device flow][device]) is not offered for calendars.
 - **Which date an exception is for** is its `originalStartTime`, and that must be the moment the series has on that date now. A cancelled exception with another time is a leftover from
   before the series moved, not a cancelled date.
 - **What happens to exceptions when the series changes** Google does not say. *Reported* from trying it ([1][r1], [2][r2]): a changed field is written over the exceptions' own;
-  a new time undoes all of them, and deleted dates come back. The adapter puts back what the hub has, whatever Google did; the tests run with this and two other behaviours.
+  a new time undoes all of them, and deleted dates come back. The adapter puts back what the hub has, whatever Google did. The tests run with four ways: as reported; the exceptions stay at
+  their old time; they go along to their date in UTC; or to their date in the zone of the series.
+  - **By the date in UTC** an exception can end up on the date before or after: 2 June 21:30 in New York is 3 June in UTC, and 3 June 06:15 is too. After a move the adapter looks where those that are gone
+    from their old time are now, the cancelled and the changed ones, and which of the two ways fits; then it puts each on its own date and gives the neighbour back.
+  - **What a person cancels in the moment between our read and our move** stays cancelled. Google gives no time for a cancelled date, but can be asked for what changed since the series did (`updatedMin`).
+    Two cases cannot be told, and only in that moment. (1) The exceptions stay behind, the date had a change of its own, and it is the only one: "cancelled" may be Google's own doing, so the date is
+    kept, with its change. (2) By UTC, the series has cancelled dates only, and a person cancels the neighbour of one of them: 1 and 2 June look like 2 and 3 June. Then it stays as Google shows it:
+    the person's date is one off.
 - **When a person moves a whole series in Google**, its changed dates can stay behind at their old time, beside the occurrences they stood for. The next read puts them right in Google: the change goes to the
   same date of the moved series, and the one left behind to Google's bin. One whose date the series no longer has goes there too, and can be restored from it for some time; the hub does not show those either.
   Where Google has undone the changes itself, they are gone there, and so in the family calendar.

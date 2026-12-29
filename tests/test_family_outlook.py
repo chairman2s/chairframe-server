@@ -3,6 +3,7 @@ Microsoft's service, beyond its documentation, is listed in docs/family-outlook.
 
 from __future__ import annotations
 
+import contextlib
 import itertools
 import json
 import random
@@ -16,6 +17,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+from family_fakes.moves import DATES, MOVES, OFF, daily
 from family_fakes.nights import moments, nights
 from family_fakes.outlook_fake import Fault, Oops, OutlookFake
 
@@ -41,6 +43,10 @@ def link(fake: OutlookFake, calendar: str = "", tz: str = OSLO) -> OutlookCalend
 @pytest.fixture
 def fake() -> OutlookFake:
     return OutlookFake()
+
+
+def eq(a: Series, b: Series) -> bool:
+    return canon(a, OSLO) == canon(b, OSLO)
 
 
 def dates_there(fake: OutlookFake, i: str) -> dict[str, tuple[str, str]]:
@@ -224,6 +230,46 @@ def test_a_new_time_brings_the_single_dates_along(fake):
         assert "2027-01-19" not in there
         assert there["2027-01-12"] == ("2027-01-12T19:00", "Match")
         assert not o._view(o._read(made.remote_id)).state.get("todo")
+
+
+@pytest.mark.parametrize("own", DATES)
+@pytest.mark.parametrize("move", MOVES)
+@pytest.mark.parametrize("mode", ["dropped", "kept"])
+def test_a_moved_series_keeps_its_dates_where_they_are(mode, move, own):
+    """And what a person cancels right before our change of the series, or right after. Exchange keeps the dates of a
+    series in its own zone (MS-OXOCAL, 2.2.1.44.1, DeletedInstanceDates), not in UTC."""
+    tz, at, to_tz, to = MOVES[move]
+    want = daily(to_tz, to, DATES[own])
+    cases = itertools.product(("2027-06-01", "2027-06-02", "2027-06-03", "2027-06-04"), (True, False))
+    for day, early in ((None, False), *cases):
+        if day and DATES[own].get(day) == OFF:
+            continue
+        fake = OutlookFake()
+        fake.drops_dates = mode == "dropped"
+        o = link(fake)
+        made = o.create("e1", daily(tz, at, DATES[own]))
+        real, done = o._call, []
+
+        def call(method, path, *args, **kwargs):
+            first = method == "PATCH" and not done  # noqa: B023
+            if first:
+                done.append(1)  # noqa: B023
+            if first and early and day:  # noqa: B023
+                fake.person_deletes(made.remote_id, day)  # noqa: B023
+            out = real(method, path, *args, **kwargs)  # noqa: B023
+            if first and not early and day:  # noqa: B023
+                fake.person_deletes(made.remote_id, day)  # noqa: B023
+            return out
+
+        o._call = call
+        if day:
+            with contextlib.suppress(Changed):
+                o.update(made, want)
+        else:
+            assert eq(o.update(made, want).series, want)
+        there = link(fake).get(made.remote_id).series
+        s = daily(tz, at, DATES[own]) if early else want  # the first: Outlook refuses ours, the etag is of all dates
+        assert eq(there, replace(s, overrides={**s.overrides, day: OFF}) if day else s), (day, early, there)
 
 
 def test_a_cancelled_date_can_come_back(fake):

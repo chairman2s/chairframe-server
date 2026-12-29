@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import importlib.util
+import itertools
+import re
 import socket
 import subprocess
 import sys
 import time
 from collections.abc import Iterator
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
 from family_fakes.caldav_fake import HOST, PARTITION, PASSWORD, USER, FakeDav, ics
+from family_fakes.moves import DATES, MOVES, OFF, daily
 
 from chairframe.family import caldav
 from chairframe.family.model import Changed, Denied, Series, ServiceDown
@@ -280,3 +285,65 @@ def test_a_delete_is_told_of_before_it_is_asked_for() -> None:
     cal.deletes = lambda: told.append("DELETE" in [r[0] for r in dav.requests])
     cal.delete(made)
     assert told == [False] and dav.requests[-1][0] == "DELETE"
+
+
+def moment(line: str) -> str:
+    """Of a DTSTART, EXDATE or RECURRENCE-ID, read without our own code: in UTC, or the date."""
+    head, value = line.split(":")
+    if len(value) == 8 or value.endswith("Z"):
+        return value
+    zone = ZoneInfo(re.search("TZID=([^;]+)", head)[1].strip('"'))
+    return f"{datetime.strptime(value, '%Y%m%dT%H%M%S').replace(tzinfo=zone).astimezone(UTC):%Y%m%dT%H%M%SZ}"
+
+
+def in_utc(text: str) -> str:
+    """The dates of a file as another app may write them."""
+    return re.sub(r"(?m)^(EXDATE|RECURRENCE-ID);TZID=.*$", lambda m: f"{m[1]}:{moment(m[0].strip())}\r", text)
+
+
+@pytest.mark.parametrize("utc", [False, True])
+@pytest.mark.parametrize("own", DATES)
+@pytest.mark.parametrize("move", MOVES)
+def test_a_moved_series_keeps_its_dates_where_they_are(move, own, utc) -> None:
+    """All of it is in one file, and that is ours to write: every date goes along by its date in the series' zone. What
+    a person cancels right before is refused by the etag, and right after they had the moved one in front of them."""
+    tz, at, to_tz, to = MOVES[move]
+    want = daily(to_tz, to, DATES[own])
+    dav = FakeDav()
+    made = dav.service().create("e1", daily(tz, at, DATES[own]))
+    if utc:
+        dav.put(in_utc(dav.events()[made.remote_id][1]), made.remote_id)
+        made = dav.service().get(made.remote_id)
+        assert made and canon(made.series, HOME) == canon(daily(tz, at, DATES[own]), HOME)
+    saved = dav.events()[made.remote_id]
+    assert canon(dav.service().update(made, want).series, HOME) == canon(want, HOME)
+    text = dav.events()[made.remote_id][1]
+    assert canon(dav.series()[made.remote_id], HOME) == canon(want, HOME)
+    days = [d + to for d in DATES[own]]
+    if to:
+        days = [
+            f"{datetime.fromisoformat(d).replace(tzinfo=ZoneInfo(to_tz)).astimezone(UTC):%Y%m%dT%H%M%SZ}" for d in days
+        ]
+    lines = re.findall(r"(?m)^(?:EXDATE|RECURRENCE-ID).*?(?=\r?$)", text)
+    assert sorted(map(moment, lines)) == sorted(d.replace("-", "") if len(d) == 10 else d for d in days)
+
+    for day, early in itertools.product(("2027-06-01", "2027-06-02", "2027-06-03", "2027-06-04"), (True, False)):
+        if DATES[own].get(day) == OFF:
+            continue
+        dav.put(saved[1], made.remote_id)
+        old = dav.service().get(made.remote_id)
+        assert old
+
+        def cancel(s: Series) -> None:
+            s.overrides[day] = dict(OFF)  # noqa: B023
+
+        if early:
+            dav.edit(made.remote_id, cancel)
+            with pytest.raises(Changed):
+                dav.service().update(old, want)
+        else:
+            dav.service().update(old, want)
+            dav.edit(made.remote_id, cancel)
+        s = daily(tz, at, DATES[own]) if early else want
+        there = dav.service().get(made.remote_id)
+        assert there and canon(there.series, HOME) == canon(replace(s, overrides={**s.overrides, day: OFF}), HOME)

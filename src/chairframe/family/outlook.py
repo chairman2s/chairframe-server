@@ -1431,6 +1431,11 @@ class OutlookCalendar:
         old |= view.kept
         if marked and view.unfinished:  # what it was before the change that was cut off
             old |= _kept(before := view.state["todo"]["old"], view, before.keys())
+        if moved and rule:  # should Outlook leave a date at its time: that time as it is read in the series to come
+            for d in old.keys() & view.seen.keys():
+                if view.seen[d].raw:
+                    then = self._when_of(view.seen[d].raw, want, d, want.tz or view.zone)
+                    old[d] = {**old[d], "then": then}
         todo = None
         if need:
             todo = {"series": _as_json(want), "old": old}
@@ -1819,7 +1824,7 @@ def _as_before(x: _Seen, before: dict[str, Any], pattern: tuple[str, str]) -> bo
     return (
         bool(was.get("cancelled")) == (not x.raw)
         and all(was.get(f) == x.own.get(f) for f in _TEXTS)
-        and (not x.raw or x.when in (tuple(before["when"]), pattern))
+        and (not x.raw or x.when in (tuple(before["when"]), tuple(before.get("then") or ()), pattern))
     )
 
 

@@ -43,7 +43,7 @@ import secrets
 import threading
 import time
 import zlib
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from ipaddress import IPv4Address, IPv4Network, ip_address
@@ -486,9 +486,11 @@ def _pack(
     old: Mapping[str, str],
     at: float | None = None,
     texts: Mapping[str, str] | None = None,
+    was: Sequence[Any] = (),
 ) -> dict[str, str | None]:
-    """The journal. `at`: when the person did what is only put right here. `texts`: of the series, as it was meant."""
-    entry = {"dates": dates, "known": known, "at": at, "texts": texts or {}}
+    """The journal. `at`: when the person did what is only put right here. `texts`: of the series, as it was meant.
+    `was`: its start and zone before a move, and which exceptions were cancelled; see `_went`."""
+    entry = {"dates": dates, "known": known, "at": at, "texts": texts or {}, "was": was}
     plain = json.dumps(entry, separators=(",", ":"), ensure_ascii=False)
     packed = base64.b64encode(zlib.compress(plain.encode(), 9)).decode()
     chunks = [packed[i : i + _CHUNK] for i in range(0, len(packed), _CHUNK)]
@@ -512,6 +514,15 @@ def _print_text(text: str) -> str:
 def _dead(exception: str) -> str:
     """In a journal: this exception is cancelled, or may be after a move. The end of its id is its original time."""
     return "x" + exception.rpartition("_")[2][-16:]
+
+
+def _around(day: str) -> list[str]:
+    return [(date.fromisoformat(day) + timedelta(days=n)).isoformat() for n in (-1, 0, 1)]
+
+
+def _day_in_utc(day: str, start: str, tz: str) -> str:
+    """Of the occurrence of a date, in a series with that start."""
+    return day if len(start) == 10 else _instant(day + start[10:], tz).date().isoformat()
 
 
 def _no_journal(private: Mapping[str, str]) -> dict[str, str | None]:
@@ -1023,7 +1034,9 @@ class GoogleCalendar:
             if content != CANCELLED:
                 known |= {group.print(content), group.print(content | over)}
         texts = {f: _print_text(getattr(want, f)) for f in _TEXTS}
-        return _pack(want.overrides, sorted(known), _private(group.master), at, texts)
+        off = [_dead(raw["id"]) for raw, content in group.dates.values() if content == CANCELLED]
+        was = (group.series.start, group.series.tz or group.home, off) if moves and group.singles else ()
+        return _pack(want.overrides, sorted(known), _private(group.master), at, texts, was)
 
     def _finish(self, group: _Group) -> tuple[_Group, bool]:
         """Bring the single dates to what the journal says, then take it away. Also: whether a person had been there."""
@@ -1036,17 +1049,29 @@ class GoogleCalendar:
             try:
                 # One left behind that a person has changed since: it is what they want for its date
                 since = {d: c for d, c in group.astray.items() if group.print(c) not in journal["known"]}
+                since |= dict.fromkeys(self._cancelled_before(group, journal), CANCELLED)
+                went = self._went(group, journal)
+                for day, before in went.items():
+                    now = group.now(day)
+                    # Its id is an old one: the old time of one date can be the new time of the next
+                    dead = {"x" + before, _dead(group.dates[day][0]["id"])} if now == CANCELLED else set()
+                    known = group.print(now) in journal["known"] or not dead.isdisjoint(journal["known"])
+                    if not known:  # a person's, from just before the series moved
+                        since[before] = now
                 foreign = foreign or bool(since)
-                for day in sorted({*journal["dates"], *group.dates, *group.skipped, *since}):
+                days = {*journal["dates"], *group.dates, *group.skipped, *since}
+                # What went to another date is put on its own before it goes from there, and all that before the rest:
+                # should this be cut off, the next look still sees which way they went
+                for day in sorted(days, key=lambda d: (d not in since or d not in went.values(), d not in went, d)):
                     if (journal.get("lost") and day not in since) or not canonical.has_date(group.series, day):
                         continue
                     now, meant = group.now(day), since.get(day) or group.meant(day, journal["dates"])
-                    if day in group.dates and CANCELLED not in (now, meant) and day not in since:
+                    if day in group.dates and CANCELLED not in (now, meant) and day not in since and day not in went:
                         kept = self._own_since(group, journal, day, now)
                         foreign, meant = foreign or bool(kept), meant | kept
                     if now == meant:
                         continue
-                    if day in group.dates and not self._as_known(group, journal, day, now):
+                    if day in group.dates and day not in went and not self._as_known(group, journal, day, now):
                         foreign = True
                         continue
                     at = group.dates[day][0]["id"] if day in group.dates else ""
@@ -1070,6 +1095,91 @@ class GoogleCalendar:
                     raise _Gone("deleted meanwhile") from None
                 group = self._regroup(again, fresh)
         raise ServiceDown("The event keeps changing in Google")
+
+    def _went(self, group: _Group, journal: Mapping[str, Any]) -> dict[str, str]:
+        """Date → the date that what is on it now belongs to, where Google has moved the exceptions with their series
+        and has put them on another date.
+
+        Google does not say what it does with them. They can go by the date in the zone of the series: then all are
+        where they belong. Or by the date in UTC, which can be the one before or after when the time of day changes.
+        Which of the two it was shows in where those that are gone from their old time are now, the cancelled ones and
+        the others. Where both fit as well, they are left where they are, as Google shows them: one cancelled date too
+        many is then a person's."""
+        if not (was := journal.get("was")):
+            return {}
+        start, tz, off = was
+        s, there = group.series, {_dead(i) for i in group.singles}
+        by_zone, by_utc, cancelled = set(), {}, {}  # `cancelled`: the date it was on → was it?
+        for old in journal["known"]:
+            m = re.fullmatch(r"x(\d{4})(\d\d)(\d\d)(?:T(\d\d)(\d\d)(\d\d)Z)?", old)
+            if not m or old in there:
+                continue
+            day = utc = f"{m[1]}-{m[2]}-{m[3]}"
+            if m[4]:
+                day = _local({"dateTime": f"{utc}T{m[4]}:{m[5]}:{m[6]}+00:00"}, tz)[:10]
+            cancelled[day] = old in off or cancelled.get(day, False)
+            if canonical.has_date(s, day):
+                by_zone.add(day)
+            for d in _around(utc):
+                if _day_in_utc(d, s.start, s.tz) == utc and canonical.has_date(s, d):
+                    by_utc[d] = day
+        if by_utc == {d: d for d in by_zone}:
+            return {}
+        changed = self._since_the_master(group)
+        later = {d for d, (raw, _) in group.dates.items() if raw["id"] in changed}
+
+        came = {d for d, (raw, _) in group.dates.items() if _dead(raw["id"]) not in journal["known"]} - later
+
+        def misfits(places: Mapping[str, str]) -> int:
+            """What is not where it should be, is of another kind, or is there and should not. What was written since,
+            by us before we were cut off or by a person, does not tell what Google did."""
+            here = {d: day for d, day in places.items() if d in group.dates}
+            wrong = [d for d, day in here.items() if d not in later and cancelled[day] != (group.now(d) == CANCELLED)]
+            return 2 * (len(places) - len(here)) + len(wrong) + len(came - places.keys())
+
+        if misfits(by_utc) >= misfits({d: d for d in by_zone}):
+            return {}
+        out = {}
+        for day in group.dates.keys() - later:
+            utc = _day_in_utc(day, s.start, s.tz)
+            before = by_utc.get(day) or next((d for d in _around(utc) if _day_in_utc(d, start, tz) == utc), day)
+            if before != day:
+                out[day] = before
+        return out
+
+    def _since_the_master(self, group: _Group) -> set[str]:
+        """The ids of what was changed after the series was. Google gives no time for a cancelled one, but it takes one
+        to ask by (events.list, `updatedMin`)."""
+        moment = _stamp(group.master)
+        after = datetime.fromtimestamp(moment + 0.001, UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        params = {"iCalUID": group.master["iCalUID"], "showDeleted": "true", "maxResults": 2500, "updatedMin": after}
+        found: set[str] = set()
+        while True:
+            page = self._list(params)
+            found |= {r["id"] for r in page["items"]}
+            if not page.get("nextPageToken"):
+                return found
+            params["pageToken"] = page["nextPageToken"]
+
+    def _cancelled_before(self, group: _Group, journal: Mapping[str, Any]) -> set[str]:
+        """Dates that a person cancelled between our last read and our move of the series, where Google leaves the
+        exceptions at their old time. It may also leave a changed one behind as cancelled: that is no cancelled date.
+        The others show whether it does; with no others it cannot be known, and the date is kept."""
+        if not (was := journal.get("was")):
+            return set()
+        start, tz, off = was
+        dead = {_dead(i): i for i, r in group.singles.items() if r.get("status") == "cancelled"}
+        alive = {_dead(r["id"]) for r in group.strays}
+        if dead.keys().isdisjoint(off) and alive.isdisjoint(journal["known"]):
+            return set()
+        there = {raw["id"] for raw, _ in group.dates.values()}
+        if not (ids := {i for x, i in dead.items() if x not in off and i not in there}):
+            return set()
+        old = _Group(group.master, {}, group.home)
+        old.series = replace(group.series, start=start, tz=tz, all_day=len(start) == 10, second=[])
+        # Those after the series were ours: `_finish` cancels what stayed at the old time, and may have been cut off
+        days = {old._day(group.singles[i].get("originalStartTime") or {}) for i in ids - self._since_the_master(group)}
+        return {d for d in days if d and canonical.has_date(group.series, d)}
 
     @staticmethod
     def _as_known(group: _Group, journal: Mapping[str, Any], day: str, now: Mapping[str, Any]) -> bool:

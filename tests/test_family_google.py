@@ -14,10 +14,12 @@ from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
 from family_fakes.google_fake import FakeGoogle
+from family_fakes.moves import DATES, MOVES, NEW_YORK, OFF, OSLO, TOKYO, daily
 
 from chairframe.family import google as g
 from chairframe.family import recur
@@ -25,7 +27,7 @@ from chairframe.family import series as canonical
 from chairframe.family.model import Changed, Denied, Series, ServiceDown
 from chairframe.family.series import canon, outward
 
-MODES = ("reported", "kept", "moved")
+MODES = ("reported", "kept", "moved", "local")
 ROUNDS = int(os.environ.get("ROUNDS", 4))
 
 
@@ -756,6 +758,148 @@ def test_cut_off_anywhere(kind, after):
                 break
         else:
             raise AssertionError("never got through")
+
+
+@pytest.mark.parametrize("own", DATES)
+@pytest.mark.parametrize("move", MOVES)
+@pytest.mark.parametrize("mode", MODES)
+def test_a_series_moved_here_keeps_its_dates_where_they_are(mode, move, own):
+    """Whatever Google does with the exceptions, also when it goes by the date in UTC and that is another one now; and
+    whichever of our requests goes wrong."""
+    tz, at, to_tz, to = MOVES[move]
+    want = daily(to_tz, to, DATES[own])
+    faults = itertools.product(range(12), ("timeout_before", "timeout_after")) if "side" in own or "both" in own else ()
+    for broken, kind in ((99, ""), *faults):
+        fake = FakeGoogle(rewrites=mode)
+        made = link(fake).create("e1", daily(tz, at, DATES[own]))
+        fake.fail("", broken)
+        fake.fail(kind or "timeout_before")
+        try:
+            link(fake).update(made, want)
+            finished = bool(fake._faults)
+        except ServiceDown:
+            finished = False
+        fake._faults.clear()
+        r = link(fake).get(made.remote_id)
+        if not eq(r.series, want):  # the first request did not arrive
+            assert same(r.series, made.series)
+            r = link(fake).update(r, want)
+        assert same(r.series, want) and see(fake) == shown(want), (broken, kind)
+        if finished and kind:
+            break
+
+
+DAYS_TOO = {  # moved to another weekday as well: start and end before, after, and both zones
+    "all day Monday to Tuesday night": ("2027-05-31", "2027-06-01", "", "2027-06-01T00:30", "2027-06-01T02:00", OSLO),
+    "Tuesday night to all day Monday": ("2027-06-01T00:30", "2027-06-01T02:00", OSLO, "2027-05-31", "2027-06-01", ""),
+    "Monday evening to Tuesday morning": (
+        *("2027-05-31T21:30", "2027-05-31T22:00", NEW_YORK),
+        *("2027-06-01T06:15", "2027-06-01T07:00", NEW_YORK),
+    ),
+    "Tuesday night to Monday noon": (
+        *("2027-06-01T00:30", "2027-06-01T02:00", OSLO),
+        *("2027-05-31T12:00", "2027-05-31T13:00", OSLO),
+    ),
+}
+
+
+@pytest.mark.parametrize("more", [{}, {"title": "Cup"}])
+@pytest.mark.parametrize("every", [1, 2])
+@pytest.mark.parametrize("move", DAYS_TOO)
+@pytest.mark.parametrize("mode", MODES)
+def test_a_series_moved_to_another_weekday_loses_its_dates(mode, move, every, more):
+    """None of its old dates is one of the new series. In UTC they can be the same day all the same."""
+    start, end, tz, *new = DAYS_TOO[move]
+    one = date.fromisoformat(start[:10])
+    dates = {(one + timedelta(days=14)).isoformat(): OFF, (one + timedelta(days=28)).isoformat(): OFF}
+    dates |= {(one + timedelta(days=42)).isoformat(): more} if more else {}
+    old = Series("Football", start, end, not tz, tz, rrule="FREQ=WEEKLY;COUNT=20", overrides=dates)
+    want = Series("Football", *new[:2], not new[2], new[2], rrule=f"FREQ=WEEKLY;INTERVAL={every};COUNT=10")
+    for broken, kind in ((99, ""), *itertools.product(range(12), ("timeout_before", "timeout_after"))):
+        fake = FakeGoogle(rewrites=mode)
+        made = link(fake).create("e1", old)
+        fake.fail("", broken)
+        fake.fail(kind or "timeout_before")
+        with contextlib.suppress(ServiceDown):
+            link(fake).update(made, want)
+        fake._faults.clear()
+        r = link(fake).get(made.remote_id)
+        if not eq(r.series, want):
+            assert same(r.series, made.series)
+            r = link(fake).update(r, want)
+        assert same(r.series, want) and see(fake) == shown(want), (broken, kind)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_the_old_time_of_a_date_is_the_new_time_of_the_next(mode):
+    """23:00 in Oslo is 06:00 the day after in Tokyo."""
+    dates = {"2027-07-01": OFF} | {f"2027-{d}": {"title": "Final"} for d in ("06-04", "06-28", "07-13")}
+    rule = "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,TU,TH"
+    old = event(start="2027-06-04T23:00", end="2027-06-04T23:30", rrule=rule, overrides=dates)
+    want = event(start="2027-06-04T06:00", end="2027-06-04T06:30", tz=TOKYO, rrule=rule, overrides=dates)
+    fake = FakeGoogle(rewrites=mode)
+    made = link(fake).create("e1", old)
+    assert eq(link(fake).update(made, want).series, want)
+
+
+def lands(day, move):
+    """Where Google puts the exception of a date when it goes by the date in UTC."""
+    tz, at, to_tz, to = MOVES[move]
+    utc = [
+        datetime.fromisoformat("2027-06-02" + t).replace(tzinfo=ZoneInfo(z)).astimezone(UTC).day if t else 2
+        for z, t in ((tz, at), (to_tz, to))
+    ]
+    return (date.fromisoformat(day) + timedelta(days=utc[0] - utc[1])).isoformat()
+
+
+def unclear(mode, move, own, day):
+    """What we end up with where nothing that Google says tells what happened, None: it does tell."""
+    if mode == "kept" and own.keys() == {day}:
+        return own  # cancelled by a person, or left behind by Google: a date is never deleted on a guess
+    off = {lands(d, move) for d in (*own, day)} - {"2027-05-28", "2027-05-29", "2027-06-19", "2027-06-20"}
+    if mode == "moved" and lands(day, move) != day and all(o == OFF for o in own.values()) and own.keys() <= off:
+        return dict.fromkeys(off, OFF)  # by the date in the zone, and one more cancelled: as Google shows it
+    return None
+
+
+@pytest.mark.parametrize("own", DATES)
+@pytest.mark.parametrize("move", MOVES)
+@pytest.mark.parametrize("mode", MODES)
+def test_a_date_that_a_person_cancels_while_we_move_the_series(mode, move, own):
+    """Right before our change of the series arrives, or right after. Google itself brings back what was cancelled
+    before in "reported", and tells nobody."""
+    tz, at, to_tz, to = MOVES[move]
+    want = daily(to_tz, to, DATES[own])
+    for day, early in itertools.product(("2027-06-01", "2027-06-02", "2027-06-03", "2027-06-04"), (True, False)):
+        if DATES[own].get(day) == OFF or (early and mode == "reported"):
+            continue
+        fake = FakeGoogle(rewrites=mode)
+        cal = link(fake)
+        made = cal.create("e1", daily(tz, at, DATES[own]))
+        real, done = cal._call, []
+
+        def call(method, path, *args, **kwargs):
+            first = method == "PATCH" and not done  # noqa: B023
+            if first:
+                done.append(1)  # noqa: B023
+            if first and early:  # noqa: B023
+                fake.person.delete_date(made.remote_id, day)  # noqa: B023
+            out = real(method, path, *args, **kwargs)  # noqa: B023
+            if first and not early:  # noqa: B023
+                try:
+                    fake.person.delete_date(made.remote_id, day)  # noqa: B023
+                except KeyError:  # not there to be cancelled: Google has put another one's there
+                    done.append(2)  # noqa: B023
+            return out
+
+        cal._call = call
+        with contextlib.suppress(Changed):
+            cal.update(made, want)
+        there = link(fake).get(made.remote_id).series
+        meant = replace(want, overrides={**want.overrides, day: OFF}) if len(done) == 1 else want
+        if early and (known := unclear(mode, move, DATES[own], day)) is not None:
+            meant = replace(want, overrides=known)
+        assert eq(there, meant), (day, early, there.overrides)
 
 
 @pytest.mark.parametrize("moves", [False, True])
