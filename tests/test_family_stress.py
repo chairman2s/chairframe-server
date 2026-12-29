@@ -8,9 +8,11 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from family_fakes.outlook_fake import OutlookFake
 
+from chairframe.family import google
 from chairframe.family.model import Series
 from chairframe.family.outlook import OutlookCalendar, Tokens
 
@@ -163,3 +165,233 @@ def test_an_invitation_to_a_series_has_the_date_it_starts_on(
     house.invite()
     (e,) = house.outlook.events.values()
     assert e.recurrence and e.recurrence["range"]["startDate"] == "2027-10-31" == e.start.date().isoformat()
+
+
+# An event that was deleted may be here again after a write of ours without an answer, and only then
+
+DINNER = {"start": "2027-05-04T17:00", "end": "2027-05-04T18:00", "tz": "Europe/Oslo", "all_day": False}
+
+
+def say(h: stress.House, i: str, key: str, note: bool = True, **op: Any) -> None:
+    """On the wall. Without `note` it is a fault of the program: nobody said so."""
+    whole = {"id": i, "coll": "events", "key": key, **op}
+    answer = h.said_here("wall", whole) if note else h.store.apply("x", [whole], tz="Europe/Oslo")[0]
+    assert "error" not in answer, answer
+
+
+def sync(h: stress.House, service: str, *faults: str) -> None:
+    """Steps until these have happened: "write crash after", "read before"."""
+    left = list(faults)
+
+    def plan(request: httpx.Request) -> str:
+        kind = "read" if request.method in ("GET", "REPORT", "PROPFIND") else "write"
+        kind = "login" if "oauth2" in str(request.url) else kind
+        return left.pop(0).partition(" ")[2] if left and left[0].startswith(kind) else ""
+
+    h.ways[service].plan = plan
+    for _ in range(9):
+        h.safely(h.step, service)
+        h.now += 70
+        if not left:
+            break
+    h.ways[service].plan = None
+    assert not left
+
+
+def later(h: stress.House, *marks: str) -> None:
+    """In another round: what is made and deleted in the same one is an edit, and wins."""
+    h.oracle.said.clear()
+    h.oracle.born.clear()
+    h.oracle.exists |= set(marks)
+
+
+def made_and_deleted(h: stress.House, service: str, *faults: str, n: int = 1) -> None:
+    """Made on the wall, asked of the service, and deleted on the wall."""
+    say(h, f"{n}a", f"wall.{n}", set={"title": f"#{n} Dinner", **DINNER})
+    sync(h, service, *(faults or ["write crash after"]))
+    say(h, f"{n}b", f"wall.{n}", delete=True)
+    later(h, f"#{n}")
+
+
+def back(h: stress.House, before: int = 0) -> str:
+    """What the check has to say of #1, which is here again and must not be."""
+    h.settle()
+    assert "#1" in h.here()
+    with pytest.raises(stress.Different) as e:
+        h.check()
+    assert len(h.reappeared) == before
+    return "; ".join(f"{kind}: {words}" for kind, mark, words in e.value.wrong if mark == "#1")
+
+
+@pytest.mark.parametrize("service", ["outlook", "apple"])
+def test_back_after_a_create_without_an_answer(house: stress.House, service: str) -> None:
+    made_and_deleted(house, service)
+    house.settle()
+    assert house.here() == {"#1"}
+    house.check()
+    assert [x[:2] for x in house.reappeared] == [["#1", f"{service}: a create"]]
+    assert (house.here(), [p.all() for p in house.people.values()]) == (set(), [{}, {}, {}])
+
+
+@pytest.mark.parametrize("service", ["google", "outlook", "apple"])
+def test_back_after_a_delete_without_an_answer(house: stress.House, service: str) -> None:
+    """The new title arrives late, after the delete was asked for: the event has another version since."""
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", **DINNER})
+    house.settle()
+    say(house, "2", "wall.1", set={"title": "#1 Supper"})
+    way = house.ways[service]
+    sync(house, service, "write late")
+    ((_, late),) = way.late
+    way.late.clear()
+    say(house, "3", "wall.1", delete=True)
+    sync(house, service, "write crash")
+    way.give(late)
+    later(house, "#1")
+    house.settle()
+    assert house.here() == {"#1"}
+    house.check()
+    assert [x[:2] for x in house.reappeared] == [["#1", f"{service}: a delete"]]
+    assert house.here() == set()
+
+
+def test_back_with_every_write_answered(house: stress.House) -> None:
+    made_and_deleted(house, "apple", "write ")
+    house.settle()
+    assert house.here() == set()
+    say(house, "9", "wall.9", note=False, set={"title": "#1 Dinner", **DINNER})
+    assert "no write of ours without an answer explains it" in back(house)
+
+
+def test_back_and_the_unanswered_write_was_of_another_event(house: stress.House) -> None:
+    made_and_deleted(house, "apple", "write ")
+    house.settle()
+    made_and_deleted(house, "outlook", n=2)
+    say(house, "9", "wall.9", note=False, set={"title": "#1 Dinner", **DINNER})
+    assert "no write of ours without an answer explains it" in back(house)
+
+
+def test_back_and_not_as_it_was(house: stress.House) -> None:
+    made_and_deleted(house, "outlook")
+    house.settle()
+    (key,) = house.store.all("events")
+    say(house, "9", key, note=False, set={"title": "#1 Sunday"})
+    assert "this is not what was deleted" in back(house)
+
+
+def test_back_twice(house: stress.House) -> None:
+    made_and_deleted(house, "outlook")
+    house.settle()
+    say(house, "9", "wall.9", note=False, set={"title": "#1 Dinner", **DINNER})
+    assert "double" in (words := back(house)) and "not once in each place" in words
+
+
+def test_lost_after_a_create_without_an_answer(house: stress.House) -> None:
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", **DINNER})
+    sync(house, "outlook", "write crash after")
+    house.settle()
+    say(house, "2", "wall.1", note=False, delete=True)
+    house.settle()
+    with pytest.raises(stress.Different) as e:
+        house.check()
+    assert ("lost", "#1", "nobody deleted it") in e.value.wrong
+
+
+def test_back_though_google_says_that_it_was_not_touched(house: stress.House, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(google, "_untouched", lambda m: False)
+    made_and_deleted(house, "google")
+    assert "no write of ours without an answer explains it" in back(house)
+
+
+def test_back_though_the_same_id_was_refused(house: stress.House, monkeypatch: pytest.MonkeyPatch) -> None:
+    """409: it is there, or was. Then the reading of it fails."""
+    monkeypatch.setattr(google, "_untouched", lambda m: False)
+    made_and_deleted(house, "google", "write after", "write ", "read before")
+    (i,) = house.google.calendars["primary"].events
+    assert i in house.ways["google"].known
+    house.google._store(house.google.calendars["primary"], house.google.calendars["primary"].events[i])  # a new version
+    assert "no write of ours without an answer explains it" in back(house)
+
+
+@pytest.mark.parametrize("service", ["google", "outlook", "apple"])
+def test_back_though_it_has_the_version_we_wanted_to_delete(house: stress.House, service: str) -> None:
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", **DINNER})
+    house.settle()
+    say(house, "2", "wall.1", delete=True)
+    sync(house, service, "write crash")
+    with house.store.transaction() as db:  # the program has forgotten which it was
+        db.execute("UPDATE sync_links SET etag='x'")
+    house.expire_lists(service)
+    later(house, "#1")
+    assert "no write of ours without an answer explains it" in back(house)
+
+
+def test_back_again_after_it_was_deleted_once_more(house: stress.House, monkeypatch: pytest.MonkeyPatch) -> None:
+    made_and_deleted(house, "outlook")
+    house.settle()
+
+    def settle(settle: Any = house.settle) -> None:
+        settle()
+        say(house, "9", "wall.9", note=False, set={"title": "#1 Dinner", **DINNER})
+        settle()
+
+    monkeypatch.setattr(house, "settle", settle)
+    with pytest.raises(stress.Different, match=r"deleted once more in .*, and still in"):
+        house.check()
+
+
+def test_back_in_a_later_round(house: stress.House) -> None:
+    made_and_deleted(house, "outlook")
+    house.settle()
+    house.check()
+    say(house, "9", "wall.9", note=False, set={"title": "#1 Dinner", **DINNER})
+    assert "deleted in an earlier round; it was deleted once more before" in back(house, 1)
+
+
+def test_a_program_that_ignores_a_delete_is_found(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(OutlookCalendar, "delete", lambda self, remote: None)
+    out = stress.family(3, 300, stress.Options(dict(KIND)), lambda line: None)
+    assert out["wrong"]
+
+
+def test_a_new_zone_in_google_leaves_the_dates_out_that_were(house: stress.House) -> None:
+    """A series from a time that is skipped begins earlier there, on dates that are left out."""
+    make(house, start="2027-03-28T02:30", end="2027-03-28T03:30", tz="Europe/Oslo", rrule="FREQ=WEEKLY")
+    house.settle()
+    google_ = house.people["google"]
+    (e,) = google_.all().values()
+    assert None in e.dates.values()
+    google_.change(e, {"start": e.start, "end": e.end, "tz": e.tz, "rule": e.rule})  # type: ignore[attr-defined]
+    (now,) = google_.all().values()
+    assert now.dates == e.dates
+
+
+def test_a_list_that_was_not_gone_through(house: stress.House) -> None:
+    """Killed after the list, before the event was read in it: it does not know. Gone through: it does."""
+    way = house.ways["apple"]
+    for well in (False, True):
+        way.rest()
+        way.made["x"] = stress.Sent("create", id="x")
+        way.telling.append(("listed", "x"))
+        way.written()
+        way.ended(well)
+        way.first["x"] = "v", 5
+        assert way.why_back("x", 4)[0] == ("" if well else "a create, killed while reading a list it was in")
+        assert way.why_back("x", 6)[0] == ""  # deleted again after it had come back
+
+
+def test_back_after_a_create_with_half_an_answer(house: stress.House) -> None:
+    """iCloud says that it has the file, and not its version. Reading that fails: not one of the excused."""
+    house.apple.icloud = True
+    made_and_deleted(house, "apple", "write ", "read before", "write ", "read before")
+    assert "our create was answered, but not with a version" in back(house)
+
+
+def test_an_end_before_the_start_in_outlook_is_no_edit(house: stress.House) -> None:
+    make(house, start="2027-03-21T01:15", end="2027-03-21T01:30", tz="Europe/Oslo", rrule="FREQ=WEEKLY")
+    house.settle()
+    there: Any = house.people["outlook"]
+    (e,) = there.all().values()
+    there.change_date(e, "2027-03-28", {"start": "2027-03-28T02:30", "end": "2027-03-28T03:00"})
+    assert next(iter(there.all().values())).dates == {}
+    there.change_date(e, "2027-03-28", {"start": "2027-03-28T02:30", "end": "2027-03-28T04:00"})
+    assert [*next(iter(there.all().values())).dates] == ["2027-03-28"]

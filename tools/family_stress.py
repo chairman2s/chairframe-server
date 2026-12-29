@@ -1037,7 +1037,11 @@ class InGoogle(There):
 
     def change(self, e: Ev, put: dict[str, Any]) -> None:
         tz = put.get("tz", e.tz)
+        same = put.get("rule") == e.rule != ""
         self.rule(put, tz, e.rule)
+        if same:  # it was not touched: the dates that are left out with it (EXDATE) stay so
+            was = self.g.calendars["primary"].events[e.id].get("recurrence", [])
+            put["recurrence"] += [x for x in was if not x.startswith("RRULE")]
         rule = {"recurrence": put["recurrence"]} if "recurrence" in put else {}
         self.g.person.edit(e.id, **self.body(put, tz), **rule)
 
@@ -1147,6 +1151,8 @@ class InOutlook(There):
     def change_date(self, e: Ev, d: str, x: dict[str, Any]) -> None:
         if len(x["start"]) > 10 and x["start"][:10] != d and self.r.random() < 0.5:
             return
+        if len(x["start"]) > 10 and absolute(x["end"], e.tz) < absolute(x["start"], e.tz):
+            return  # 02:30 to 03:00 when there is no 02:30: Outlook does not take an end before the start
         self.o.person_edits(e.id, d, **self.body(x, e.tz))
 
     def cancel(self, e: Ev, d: str) -> None:
@@ -1306,6 +1312,8 @@ class Oracle:
         self.ever: set[str] = set()
         self.dropped: set[str] = set()  # somebody deleted it, in any round
         self.exists: set[str] = set()  # when all were last the same
+        self.last: dict[str, Ev] = {}  # each that was deleted, as it was then
+        self.final: set[str] = set()  # came back, see `House.excuse`, and was deleted once more
         self.renamed: set[str] = set()  # one event's number on another
         self.shared: set[str] = set()  # not judged: invitations in two services, and what got another's number
         self.fields = self.contested = 0
@@ -1362,9 +1370,11 @@ class Oracle:
             if b is None:
                 self.deleted.setdefault(mark, []).append((self.n, side, x))
                 self.dropped.add(mark)
+                self.last[mark] = a  # type: ignore[assignment]
                 self.kinds["delete"] += 1
                 continue
             if a is None:
+                self.final.discard(mark)
                 self.born.setdefault(mark, []).append((self.n, side))
                 self.ever.add(mark)
                 self.kinds["create"] += 1
@@ -1534,14 +1544,34 @@ class Options:
     services: tuple[str, ...] = SERVICES  # which take part
 
 
+@dataclass
+class Sent:
+    """A create or a delete of ours, as the service got it. Not what the program says of it."""
+
+    kind: str  # "create" or "delete"
+    guard: str = ""  # of a delete: the version it asked for, else the one that was there
+    id: str = ""  # of the event it made, or was to delete
+    left: Ev | None = None  # of a create: what it made
+    version: str = ""
+    answered: bool = False
+    heard: bool = False  # and the program lived to write something down after that
+
+
 class Trouble(httpx.BaseTransport):
-    """The way to a service, where things go wrong. Before each request somebody may do something."""
+    """The way to a service, where things go wrong. Before each request somebody may do something.
+
+    It keeps its own record of what our creates and deletes did there and what the program was told, for `why_back`:
+    since all was last at rest."""
 
     def __init__(self, house: House, name: str, inner: httpx.BaseTransport) -> None:
         self.h, self.name, self.inner = house, name, inner
         self.late: list[tuple[int, httpx.Request]] = []
         self.n = 0
+        self.plan: Callable[[httpx.Request], str] | None = None  # a test says what goes wrong
         self.read: dict[str, int] = {}  # each event of Outlook: how many edits there had been when it was last read
+        self.rest()
+        self.telling: list[tuple[str, Any]] = []  # answers of which nothing is written down yet
+        self.listed: set[str] = set()  # in a list that the program is going through
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         h, r = self.h, self.h.r
@@ -1553,14 +1583,19 @@ class Trouble(httpx.BaseTransport):
         login = "login.microsoftonline" in str(request.url)
         write = request.method not in ("GET", "PROPFIND", "REPORT") and not login
         h.requests[self.name, "write" if write else "read"] += 1
-        if r.random() >= h.trouble:
-            answer = self.give(request)
+        sent = request.extensions["sent"] = self.sent(request) if write else None
+        what = self.plan(request) if self.plan else "" if r.random() >= h.trouble else "any"
+        if not what:
+            answer = self.told(request, self.give(request))
             if h.options.trace and write:
                 h.tell(
                     f"{self.name} {request.method} {request.url.path[-50:]} {request.content[:300]!r} {answer.status_code}"  # noqa: E501
                 )
             return answer
-        what = r.choice(("before", "after", "429", "503", "401", "crash", "crash after", *(["late"] if write else [])))
+        if what == "any":
+            what = r.choice(
+                ("before", "after", "429", "503", "401", "crash", "crash after", *(["late"] if write else []))
+            )
         if login and what == "401":
             what = "503"
         if what == "late" and not h.options.late:
@@ -1581,7 +1616,9 @@ class Trouble(httpx.BaseTransport):
             raise Crash
         if what == "401":
             h.expire_access(self.name)
-            return self.give(request)
+            return self.told(request, self.give(request))
+        if sent:  # an answer: it was not done
+            self.telling.append(("heard", sent))
         return httpx.Response(
             int(what), headers={"Retry-After": "3"} if what == "429" else {}, json={}, request=request
         )
@@ -1594,6 +1631,115 @@ class Trouble(httpx.BaseTransport):
         for q in now:
             self.give(q)
 
+    # our own record
+
+    def rest(self) -> None:
+        """Every request has arrived and all has been read: from here on the program knows each event there."""
+        self.made: dict[str, Sent] = {}  # the create that made each event
+        self.asked: dict[str, Sent] = {}  # the last delete of each
+        self.known: dict[str, str] = {}  # told of when it was here too, or that its id is taken: no news later on
+        self.perhaps: set[str] = set()  # in a list, and the program was stopped before it had gone through it
+        # Each that had been deleted here when the program next heard of it: its version, and how many edits there were
+        self.first: dict[str, tuple[str, int]] = {}
+
+    def version(self, i: str) -> str:
+        """Of an event that is there now, else empty."""
+        h = self.h
+        if self.name == "google":
+            e = h.google.calendars["primary"].events.get(i, {"status": "cancelled"})
+            return "" if e["status"] == "cancelled" else e["etag"]
+        if self.name == "outlook":
+            o = h.outlook.events.get(i)
+            return h.outlook._etag(o) if o and o.calendar == "cal-main" else ""
+        return h.apple.events().get(i, ("", ""))[0]
+
+    def sent(self, request: httpx.Request) -> Sent | None:
+        path = request.url.path
+        i = unquote(path if self.name == "apple" else path.rpartition("/")[2])
+        if request.method == "DELETE":
+            if (self.name == "outlook" and "." in i) or (self.name == "google" and "_" in i):
+                return None  # one date
+            sent = self.asked[i] = Sent("delete", request.headers.get("If-Match") or self.version(i), i)
+            self.first.pop(i, None)
+            return sent
+        if request.method == "POST" and path.endswith("/events"):
+            return Sent("create", id=json.loads(request.content)["id"] if self.name == "google" else "")
+        if request.method == "PUT" and request.headers.get("If-None-Match") == "*":
+            return Sent("create", id=i)
+        return None
+
+    def arrived(self, sent: Sent, answer: httpx.Response, had: set[str]) -> None:
+        """What a create left there. One that was asked for before is only given again."""
+        if sent.kind == "create" and answer.is_success:
+            i = sent.id = sent.id or answer.json()["id"]
+            if i not in had:
+                sent.left, sent.version = self.h.people[self.name].one(i), self.version(i)
+                self.made[i] = sent
+
+    def told(self, request: httpx.Request, answer: httpx.Response) -> httpx.Response:
+        """The program has this answer now. What it does not write down before it is killed, it does not know."""
+        if sent := request.extensions["sent"]:
+            sent.answered = True
+            self.telling.append(("heard", sent))
+            if sent.kind == "create" and (answer.is_success or answer.status_code in (409, 412)):
+                bare = self.name == "apple" and "etag" not in answer.headers
+                how = "our create was answered, but not with a version" if bare else "our create was answered"
+                self.telling.append(("known", (sent.id, how)))  # it is there, or was
+        some = self.made.keys() - self.known
+        some |= {i for i, x in self.asked.items() if not x.heard and i not in self.first}
+        if some and answer.is_success and answer.content:
+            text, here = unquote(answer.text), None
+            path, query = request.url.path, request.url.query.decode()
+            many = request.method in ("REPORT", "PROPFIND") or path.endswith(("/events", "/delta"))
+            many = many and not re.search(r"(^|&)(iCalUID|(\$|%24)filter)=", query)
+            for i in some:
+                if i in text and (version := self.version(i)):
+                    if here is None:
+                        here = self.h.here()
+                    e = self.h.people[self.name].one(i)
+                    known = e is not None and e.mark in here
+                    new = i, (version, self.h.oracle.n)
+                    what = ("listed", i) if many else ("known", (i, "it was told of the event before"))
+                    self.telling.append(what if known else ("first", new))
+        return answer
+
+    def written(self) -> None:
+        """The program has saved something since."""
+        for what, x in self.telling:
+            if what == "heard":
+                x.heard = True
+            elif what == "known" and x[0] not in self.first:
+                self.known[x[0]] = x[1]
+            elif what == "listed" and x not in self.first:
+                self.listed.add(x)
+            elif what == "first":
+                self.first.setdefault(*x)
+        self.telling.clear()
+
+    def ended(self, well: bool) -> None:
+        """The program has come to the end of a step, or it was stopped or killed."""
+        if well:
+            self.known |= dict.fromkeys(self.listed, "it was told of the event before")
+        else:
+            self.perhaps |= self.listed
+        self.listed.clear()
+        self.telling.clear()
+
+    def why_back(self, i: str, deleted: int) -> tuple[str, Ev | None]:
+        """Why an event that was deleted may be here again, for all that the program could know: which write of ours got
+        no answer. ("", None) if it could have known better, or if there was none. `deleted`: when, in edits."""
+        made, asked, (first, n) = self.made.get(i), self.asked.get(i), self.first.get(i, ("", -1))
+        if n < deleted:
+            return "", None  # not told of it after the delete
+        if made and i not in self.known and not asked:
+            if self.name == "google" and first == made.version:
+                return "", None  # Google says when it was made and last changed: nobody has put it back
+            why = "a create" + ", killed before it wrote down the answer" * made.answered
+            return why + ", killed while reading a list it was in" * (i in self.perhaps), made.left
+        if asked and not asked.heard and first != asked.guard:
+            return "a delete", None
+        return "", None
+
     def give(self, request: httpx.Request) -> httpx.Response:
         if self.name == "outlook":
             self.h.outlook.time = max(self.h.outlook.time, self.h.now)
@@ -1603,8 +1749,13 @@ class Trouble(httpx.BaseTransport):
             self.h.google.lists_lag = int(lag)
             self.h.counts["Google's search lagged"] += lag
         q = httpx.Request(request.method, request.url, headers=request.headers, content=request.content)
+        sent = request.extensions.get("sent")
+        had = set(self.h.outlook.events) if sent and self.name == "outlook" else set()
         if self.name != "outlook":
-            return self.inner.handle_request(q)
+            answer = self.inner.handle_request(q)
+            if sent:
+                self.arrived(sent, answer, had)
+            return answer
         i, o, oracle = unquote(request.url.path.rpartition("/")[2]), self.h.outlook, self.h.oracle
         old = o.events.get(i)
         passed = request.headers.get("If-Match") if request.method == "DELETE" and old and not o.if_match else None
@@ -1614,6 +1765,8 @@ class Trouble(httpx.BaseTransport):
             self.read[i] = oracle.n
         if passed and answer.status_code == 204:
             oracle.unguarded[passed] = self.read.get(i, oracle.n)
+        if sent:
+            self.arrived(sent, answer, had)
         return answer
 
 
@@ -1638,11 +1791,14 @@ class House:
         self.trouble = 0.0
         self.quiet = True  # nobody does anything during a request
         self.active: list[str] = []
+        self.by: list[str] = []  # who is at work: the sync with a service, or people ("") during its request
         self.requests: Counter[tuple[str, str]] = Counter()
         self.faults: Counter[str] = Counter()
         self.counts: Counter[str] = Counter()
         self.unfit: Counter[str] = Counter()
         self.differ: Counter[str] = Counter()  # not the same everywhere, for a known reason
+        self.reappeared: list[list[str]] = []  # deleted, and here again after a write of ours without an answer
+        self.kept = 0  # what the program says of that; only to be shown beside it
         self.skew = {"apple": r.choice((0.0, 0.0, -40.0, 90.0))}
         self.setting = {"rewrites": r.choice(("reported", "reported", "kept", "moved"))}
         self.google = FakeGoogle(
@@ -1701,6 +1857,8 @@ class House:
             with real() as db:
                 yield db
                 self.kill(outer)
+            if self.store._depth == 0 and self.by and self.by[-1]:
+                self.ways[self.by[-1]].written()
             self.kill(outer)
 
         self.store.transaction = transaction  # type: ignore[method-assign]
@@ -1714,6 +1872,9 @@ class House:
     def reopen(self) -> None:
         trouble, self.trouble = self.trouble, 0.0
         self.active.clear()
+        self.by.clear()
+        for way in self.ways.values():
+            way.ended(well=False)
         self.store.close()
         self.open()
         self.trouble = trouble
@@ -1809,6 +1970,7 @@ class House:
         if self.quiet:
             return
         x = self.r.random()
+        self.by.append("")
         if x < 0.05:
             self.counts["edits during a request"] += 1
             self.edit()
@@ -1816,6 +1978,11 @@ class House:
             other = self.r.choice([s for s in self.services if s not in self.active] or [name])
             if other not in self.active:
                 self.step(other)
+        if self.by:
+            self.by.pop()
+
+    def here(self) -> set[str]:
+        return {e.mark for k in self.store.all("events") if (e := read_hub(self.store, k))}
 
     def invite(self) -> None:
         """The same invitation, to two of the family who use two services."""
@@ -1829,6 +1996,9 @@ class House:
             end,
             HOME,
         )
+        if absolute(clean(end), HOME) < absolute(clean(start), HOME):  # 02:30 to the second 02:15, or 02:30 to 03:00
+            # in March: Google's app takes neither
+            e.start, e.end = start, end = clean(start), plus(clean(start), timedelta(hours=1))
         if self.r.random() < 0.3:
             e.rule = "FREQ=WEEKLY;COUNT=5"
             # A series has the times of its own zone. Graph wants its `startDate` to be the date of `start`, in the
@@ -1881,6 +2051,7 @@ class House:
 
     def step(self, name: str) -> Any:
         self.active.append(name)
+        self.by.append(name)
         self.counts["steps"] += 1
         self.tell(f"STEP {name}")
         try:
@@ -1890,6 +2061,9 @@ class House:
             raise
         self.tell(f"DONE {name} {report}")
         self.active.remove(name)
+        self.by.pop()
+        self.ways[name].ended(well=report.state == "ok")
+        self.kept += report.kept
         if report.state == "check":
             self.counts["asked about many deletions"] += 1
             self.sync.answer(self.accounts[name], "accept")
@@ -1992,6 +2166,8 @@ class House:
                         ("apple", lambda: read_apple(self.apple))):  # fmt: skip
             if s in self.services:
                 wrong += self.compare(s, hub, read())
+        for _, text in self.apple.events().values() if "apple" in self.services else ():
+            self.differ["apple: a time in a file without its zone, TZID is empty (files)"] += "TZID=:" in text
         wrong += self.look_at_wall(hub)
         by_mark = {e.mark: e for e in hub}
         with store.transaction() as db:
@@ -1999,6 +2175,14 @@ class House:
         unfit = {e.mark for (k,) in rows if (e := read_hub(store, k))}
         skip = self.oracle_skips | unfit
         wrong += self.oracle.verdict(by_mark, skip)
+        excused = {}
+        for i, (kind, mark, words) in enumerate(wrong):
+            if kind == "back" and mark not in skip:
+                why, more = self.excuse(mark, hub, words)
+                wrong[i] = (kind, mark, f"{words}; {more}")
+                if why:
+                    excused[mark] = why
+        wrong = [w for w in wrong if w[0] != "back" or w[1] not in excused]
         self.oracle_skips = unfit
         self.oracle.exists = set(by_mark)
         self.last_said, self.last_deleted = self.oracle.said, self.oracle.deleted
@@ -2007,6 +2191,64 @@ class House:
         self.counts["events compared"] += len(hub)
         if wrong:
             raise Different(wrong, self)
+        for mark, why in excused.items():
+            self.once_more(mark, why)
+        for way in self.ways.values():
+            way.rest()
+
+    def excuse(self, mark: str, hub: list[Ev], words: str) -> tuple[str, str]:
+        """(why, words): why a deleted event may be here again. The sync never deletes on a guess (docs/family.md), and
+        after a write without an answer nobody can know whether a person put it back. By our own record of what went to
+        the services, never by what the program says. Empty: it is broken."""
+        if mark in self.oracle.final:
+            return "", "it was deleted once more before"
+        if "earlier round" in words:
+            return "", "all was at rest since"
+        mine = [e for e in hub if e.mark == mark]
+        there = {s: [e for e in p.all().values() if e.mark == mark] for s, p in self.people.items()}
+        if len(mine) != 1 or any(len(x) != 1 for x in there.values()):
+            return "", "not once in each place"
+        was = [self.oracle.last[mark]]
+        for s, (e,) in there.items():
+            why, left = self.ways[s].why_back(e.id, self.oracle.deleted[mark][-1][0])
+            if why:
+                now = self.seen("outlook", mine)
+                if left and now == self.seen("outlook", [left], True) != self.seen("outlook", was):
+                    why = f"{why}, as it was when that was sent"  # older than what was deleted
+                    was.append(left)
+                if all(now not in (self.seen("outlook", [x]), self.seen("outlook", [x], True)) for x in was):
+                    return "", f"{why} got no answer in {s}, but this is not what was deleted: {brief(was[0])}"
+                return f"{s}: {why}", ""
+        known = [f"{s}: {how}" for s, (e,) in there.items() if (how := self.ways[s].known.get(e.id))]
+        return "", "; ".join(["no write of ours without an answer explains it", *known])
+
+    def once_more(self, mark: str, why: str) -> None:
+        """One more delete, by anyone, and it has to be gone for good."""
+        by = self.r.choice(("hub", *self.services))
+        self.reappeared.append([mark, why, f"deleted once more: {by}"])
+        self.oracle.exists.discard(mark)
+        self.oracle.final.add(mark)
+        for name in (by, "hub"):  # a meeting of someone else's cannot be deleted there
+            if name == "hub":
+                (key,) = [k for k in self.store.all("events") if (e := read_hub(self.store, k)) and e.mark == mark]
+                op = {"id": f"more-{mark[1:]}", "coll": "events", "key": key, "delete": True}
+                (answer,) = self.store.apply("wall", [op], tz=HOME)
+                assert "error" not in answer, answer
+                break
+            p = self.people[name]
+            (e,) = [e for e in p.all().values() if e.mark == mark]
+            if not p.locked(e.id):
+                p.remove(e)
+                p.trash.pop()  # nobody puts this one back
+                break
+        for _ in range(2):
+            self.settle()
+            left = ["hub"] * (mark in self.here())
+            left += [s for s, p in self.people.items() if any(e.mark == mark for e in p.all().values())]
+            if left:
+                raise Different([("back", mark, f"deleted once more in {by}, and still in {left}; {why}")], self)
+            for s in self.services:
+                self.expire_lists(s)
 
     oracle_skips: set[str] = set()  # noqa: RUF012
     marked: dict[str, str] = {}  # the mark of each event a round ago  # noqa: RUF012
@@ -2041,19 +2283,6 @@ class House:
             if k > 1 and mark not in self.oracle.renamed:
                 out.append(("double", mark, f"{k} times in {service}"))
 
-        def seen(events: list[Ev], shown: bool = False) -> Counter[tuple[Any, ...]]:
-            exact = service != "outlook"
-
-            def text(x: str, cut: int | None) -> str:
-                return lines(x) if exact else squeeze(x)[:cut].strip()
-
-            rows = Counter()
-            for a, b, title, place, notes in (x for e in events for x in e.occurrences(shown)):
-                # HTML has no say in how much white space there is
-                note = squeeze(notes) if service != "apple" else lines(notes)
-                rows[a, b, text(title, 255), text(place, 255), note] += 1
-            return rows
-
         here, others = defaultdict(list), defaultdict(list)
         for e in hub:
             if e.id not in missing:
@@ -2065,14 +2294,29 @@ class House:
             a, b = here.get(mark), others.get(mark)
             if a is None or b is None:
                 out.append(("only here" if a else "only there", mark, f"not in {service if a else 'the hub'}"))
-            elif (x := seen(a)) == (app := seen(b, True)):
+            elif (x := self.seen(service, a)) == (app := self.seen(service, b, True)):
                 pass
-            elif x == (y := seen(b)):  # the same series, of which the app may show a date longer or shorter
+            elif x == (y := self.seen(service, b)):  # the same series: the app may show a date longer or shorter
                 self.differ[f"{service}: {self.why(b)}"] += (app - x).total()
             else:
                 less, more = sorted((x - y).elements(), key=str)[:3], sorted((y - x).elements(), key=str)[:3]
                 out.append(("different", mark, f"{service}: the hub has {less}, {service} {more}"))
         return out
+
+    @staticmethod
+    def seen(service: str, events: list[Ev], shown: bool = False) -> Counter[tuple[Any, ...]]:
+        """All that a person sees of them, as far as this service can say it."""
+        exact = service != "outlook"
+
+        def text(x: str, cut: int | None) -> str:
+            return lines(x) if exact else squeeze(x)[:cut].strip()
+
+        rows: Counter[tuple[Any, ...]] = Counter()
+        for a, b, title, place, notes in (x for e in events for x in e.occurrences(shown)):
+            # HTML has no say in how much white space there is
+            note = squeeze(notes) if service != "apple" else lines(notes)
+            rows[a, b, text(title, 255), text(place, 255), note] += 1
+        return rows
 
     @staticmethod
     def why(events: list[Ev]) -> str:
@@ -2162,6 +2406,7 @@ def family(seed: int, edits: int, options: Options, log: Callable[[str], None], 
             out |= {"edits": dict(o.edits), "kinds": dict(o.kinds), "faults": dict(house.faults), "counts": dict(house.counts),  # noqa: E501
                     "unfit": dict(house.unfit), "fields": o.fields, "contested": o.contested, "setting": house.setting,
                     "limits": dict(o.limits), "differ": dict(house.differ),
+                    "reappeared": house.reappeared, "the program says it kept": house.kept,
                     "events": len(o.ever),
                     "requests": {f"{a} {b}": n for (a, b), n in house.requests.items()}}  # fmt: skip
             with contextlib.suppress(Exception):
@@ -2184,6 +2429,8 @@ def household(seed: int, edits: int, args: argparse.Namespace, options: Options)
         log(f"family {seed}: {made} of {edits} edits, {one['seconds']} s, {'BROKEN' if one['wrong'] else 'fine'}")
         for w in one["wrong"]:
             log(f"  {w}")
+        for w in one.get("reappeared", []):
+            log(f"  reappeared after an unanswered write: {w}")
         if one["wrong"]:
             log(one.get("detail", ""))
         with (Path(args.log) / f"{args.name}.jsonl").open("a") as j:
@@ -2230,6 +2477,14 @@ def summary(families: list[dict[str, Any]]) -> dict[str, Any]:
         "did not fit (event-rounds)": total("unfit"),
         "lost or left by what a service does (limits)": total("limits"),
         "differ: dates another length there, by the clocks (counted each round)": total("differ"),
+        "reappeared after an unanswered write, and gone for good when deleted once more": {
+            "events": sum(len(f.get("reappeared", [])) for f in families),
+            "by household": {f["seed"]: f["reappeared"] for f in families if f.get("reappeared")},
+            "why": dict(Counter(x[1] for f in families for x in f.get("reappeared", []))),
+            "for comparison, what the program says it kept (edits of others included)": sum(
+                f.get("the program says it kept", 0) for f in families
+            ),
+        },
         "identical everywhere": not any(f["wrong"] or f.get("limits") or f.get("differ") for f in families),
         "requests": total("requests"),
         "seconds": sum(f["seconds"] for f in families),
