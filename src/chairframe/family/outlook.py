@@ -15,7 +15,8 @@ forget anything need no marker: cut off in the middle, each part is either as be
 
 **Never doubled.** The event's key is in a second extended property (`ChairFrameKey`), which `create` looks for first.
 `transactionId` is made from the key, so a create that arrives after all, however late, makes no second event. When the
-event with that id has been deleted, the next one has the next id of the key.
+event with that id has been deleted, the next one has the next id of the key. Microsoft does not say whether that holds
+once the event is deleted, so each request also has a mark of its own (`ChairFrameBorn`), saved before it is sent.
 
 **What Outlook rewrites** (text into HTML, zones into Windows names, rules into its own form) is compared in one normal
 form. The property also holds what we wrote, and as long as Outlook's version still means the same, ours is reported.
@@ -785,6 +786,7 @@ class OutlookCalendar:
         self.made: Callable[[str, str], None] | None = None  # see Service
         self.used: Callable[[str], None] | None = None
         self.deletes: Callable[[], None] | None = None
+        self.creates: Callable[[str, str], None] | None = None
         self._given: set[str] = set()  # ids of the events we made
         self._server_time = 0.0  # as the last answer had it
         self._ahead = 0.0  # how far our clock is ahead of Outlook's
@@ -1111,6 +1113,7 @@ class OutlookCalendar:
             series=view.series,
             raw={"read_only": _read_only(raw), "meeting": _meeting(raw)},
             born="" if copy else _prop(raw, BORN_PROP) or "",
+            mark="" if copy else _prop(raw, BORN_PROP) or "",
         )
 
     def get(self, remote_id: str) -> Remote | None:
@@ -1253,7 +1256,6 @@ class OutlookCalendar:
             return self._remote(self._finish(raw, view) if view.state.get("todo") else raw)
         want, rule = self._normal(series)
         todo = {"series": _as_json(want), "old": {}} if want.overrides else None
-        born = uuid.uuid4().hex
         body = {
             "subject": _short(want.title),
             "body": {"contentType": "text", "content": want.notes},
@@ -1261,15 +1263,15 @@ class OutlookCalendar:
             **self._when(want, rule),
             "singleValueExtendedProperties": [
                 {"id": KEY_PROP, "value": key},
-                {"id": BORN_PROP, "value": born},
                 self._state(_ours(want), todo),
+                {"id": BORN_PROP, "value": ""},  # see _post
             ],
         }
         if rule is None:
             del body["recurrence"]
         asked = self._server_time  # when it was not there yet
         for _ in range(5):
-            got = self._post(key, body, series)
+            got, born = self._post(key, body, series)
             if got is None:  # it is there
                 if raw := self._find(key):
                     return self._remote(raw)
@@ -1288,6 +1290,8 @@ class OutlookCalendar:
         else:
             raise ServiceDown("Outlook gives us the deleted event instead of a new one")
         raw = {**got, "singleValueExtendedProperties": body["singleValueExtendedProperties"]}
+        if not born and (raw := self._read(got["id"])) is None:
+            raise Changed("deleted right after it was made", gone=True)
         if todo:
             try:
                 raw = self._write(raw, want)
@@ -1296,13 +1300,22 @@ class OutlookCalendar:
                 raise
         return self._remote(raw)
 
-    def _post(self, key: str, body: dict[str, Any], series: Series) -> dict[str, Any] | None:
-        """None: Outlook says it is there already."""
+    def _post(self, key: str, body: dict[str, Any], series: Series) -> tuple[dict[str, Any] | None, str]:
+        """What is there now, and the mark of the request that made it: "" when it can be the one before. None: Outlook
+        says it is there already."""
+
+        def post() -> dict[str, Any]:
+            body["singleValueExtendedProperties"][-1]["value"] = born = uuid.uuid4().hex
+            if self.creates:
+                self.creates(born, "")
+            return self._call("POST", f"{self._calendar}/events", body=body)
+
         n, in_the_way = self._made.get(key, (0, 0))
         body = {**body, "transactionId": str(uuid.uuid5(_OURS, f"{key} {n}"))}
         try:
             try:
-                return self._call("POST", f"{self._calendar}/events", body=body)
+                got = post()
+                return got, body["singleValueExtendedProperties"][-1]["value"]
             except Refused as e:
                 self._remember(series, e)
                 raise
@@ -1310,12 +1323,12 @@ class OutlookCalendar:
                 if e.retry_after:
                     raise
                 # The answer was lost, perhaps: the same transactionId does not make another one
-                return self._call("POST", f"{self._calendar}/events", body=body)
+                return post(), ""
         except _Conflict:
             self._made[key] = (n, in_the_way + 1)
             if in_the_way >= 2:  # not found time after time: it is a deleted one
                 self._next(key)
-            return None
+            return None, ""
         except _Gone:
             raise ServiceDown("The calendar is no longer in Outlook. Choose another") from None
 
@@ -1355,7 +1368,10 @@ class OutlookCalendar:
             raise Changed("It is no longer in Outlook", gone=True)
         if _etag(raw) != remote.etag:
             raise Changed("It was changed in Outlook")
-        return self._remote(self._write(raw, series))
+        new = self._write(raw, series)
+        if not self._here(new):  # it takes a change of one in Deleted Items, should it not look at If-Match
+            raise Changed("It was deleted in Outlook while we changed it", gone=True)
+        return self._remote(new)
 
     def delete(self, remote: Remote) -> None:
         raw = self._read(remote.remote_id)
@@ -1445,6 +1461,9 @@ class OutlookCalendar:
             raw = self._patch_master(raw, {"recurrence": self._when(want, rule)["recurrence"]})
             raw = self._again(raw)
             view = self._view(raw)
+            for d, x in view.seen.items():  # it has forgotten them all, so what a date has now is a person's
+                if x.raw and _plain(x.own) != _plain((old.get(d) or {}).get("own") or {}):
+                    raise Changed("A date was changed in Outlook meanwhile")
             for d in sorted(back):
                 if d in view.seen and not view.seen[d].raw:
                     refused[d] = f"Outlook does not bring back a cancelled date ({d}) of “{want.title}”"

@@ -19,6 +19,7 @@ from .winzones import TO_IANA, TO_WINDOWS
 
 PRODID = "-//ChairFrame//Family calendar//EN"
 ZONE = "X-CHAIRFRAME-TZ"  # the event's own zone, where we had to write its start in UTC
+MARK = "X-CHAIRFRAME-MADE"  # which of our creates made the file
 OUR_UID = "@chairframe"  # ends the UID of every event we made: before it is the event's key
 _MAX_TEXT = 20 * 1024 * 1024
 
@@ -318,6 +319,7 @@ class Resource:
     updated: float = 0.0
     cancelled: bool = False  # by the organiser: the whole event
     series: Series | None = None
+    mark: str = ""
 
     @property
     def key(self) -> str | None:
@@ -488,7 +490,7 @@ def read(text: str, home: str = "UTC") -> Resource:
         return res
     if (p := master.get(ZONE)) and start.tz == "UTC" and (z := zone_name(unescape(p.value), home)):
         start = start.to(z)  # one of ours, in UTC to say which of two times it is
-    res.uid = master.text("UID")
+    res.uid, res.mark = master.text("UID"), master.text(MARK)
     res.updated = max(_stamp(c) for c in (master, *singles))
     res.cancelled = _cancelled(master)
     if one := master.get("RECURRENCE-ID"):  # one date of someone's series: not the same event as the series
@@ -548,7 +550,9 @@ def _single(reader: _Reader, c: Component, s: Series, d: str, home: str) -> dict
     return own
 
 
-def write(series: Series, uid: str, raw: str | None = None, home: str = "UTC", now: float | None = None) -> str:
+def write(
+    series: Series, uid: str, raw: str | None = None, home: str = "UTC", now: float | None = None, mark: str = ""
+) -> str:
     """The resource with the series in it. What `raw` has that a Series does not know (alarms, guests, colours,
     attachments, the way a time is written) stays; what did not change is not touched."""
     series = replace(series, rrule=forms.rule(series.rrule, series.start, series.tz) if series.rrule else "")
@@ -556,6 +560,8 @@ def write(series: Series, uid: str, raw: str | None = None, home: str = "UTC", n
     if raw is None:
         calendar = Component("VCALENDAR", [Prop("VERSION", "2.0"), Prop("PRODID", PRODID)])
         master = Component("VEVENT", [Prop("UID", escape(uid)), Prop("DTSTAMP", at), Prop("CREATED", at)])
+        if mark:
+            master.put(MARK, mark)
         calendar.children.append(master)
         old, singles, dates = Series(), [], {}
         reader = _Reader(calendar, home)
@@ -615,7 +621,7 @@ def write(series: Series, uid: str, raw: str | None = None, home: str = "UTC", n
         if own.get("cancelled") or d in kept:
             continue
         c = master.copy()
-        c.drop("RRULE", "RDATE", "EXDATE", "RECURRENCE-ID", ZONE)
+        c.drop("RRULE", "RDATE", "EXDATE", "RECURRENCE-ID", ZONE, MARK)
         kept[d] = c
         calendar.children.append(c)
     for d, c in kept.items():

@@ -238,6 +238,12 @@ def test_times(lines: str, start: str, end: str, tz: str) -> None:
     assert all(line in flat(out) for line in lines.split("\n"))  # a new title leaves the times as written
 
 
+def test_an_all_day_event_that_ends_the_day_it_starts() -> None:
+    """RFC 5545 forbids it (3.8.2.2), and it is written all the same: it is that one day."""
+    s = read(ics("UID:1\nSUMMARY:x\nDTSTART;VALUE=DATE:20270105\nDTEND;VALUE=DATE:20270105"))
+    assert (s.start, s.end, s.tz, s.all_day) == ("2027-01-05", "2027-01-06", "", True)
+
+
 def test_all_day_and_back() -> None:
     s = Series("Trip", "2027-03-27T10:00", "2027-03-27T12:00", False, HOME, rrule="FREQ=DAILY;COUNT=4")
     s.overrides = {"2027-03-28": {"cancelled": True}, "2027-03-29": {"title": "Home"}}

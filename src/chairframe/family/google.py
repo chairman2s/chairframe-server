@@ -539,6 +539,7 @@ class GoogleCalendar:
         self.made: Callable[[str, str], None] | None = None  # see Service
         self.used: Callable[[str], None] | None = None
         self.deletes: Callable[[], None] | None = None
+        self.creates: Callable[[str, str], None] | None = None
         self._url = f"{base_url.rstrip('/')}/calendars/{quote(calendar_id, safe='')}/events"
         self._client = client or httpx.Client(timeout=20)
         self._tz = self._role = ""

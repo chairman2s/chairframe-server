@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -228,14 +229,29 @@ def test_a_create_is_told_before_its_version_is_asked_for() -> None:
     dav = FakeDav(icloud=True)
     cal, told = dav.service(), []
     cal.made = lambda i, born: told.append((i, born, dav.requests[-1][0]))
+    asked: list[tuple[str, int]] = []
+    cal.creates = lambda mark, path: asked.append((mark, sum(r[0] == "PUT" for r in dav.requests)))
     dav.fault = lambda m, p: "before" if m != "PUT" and dav.events() else None
     with pytest.raises(ServiceDown):
         cal.create("e1", S)
+    assert asked[0][1] == 0  # told before it is sent
     (href,) = dav.events()
-    assert told == [(href, "", "PUT")]
+    ((mark, _),) = asked
+    assert told == [(href, mark, "PUT")] and f"X-CHAIRFRAME-MADE:{mark}" in dav.events()[href][1]
     with pytest.raises(ServiceDown):  # 412: it is there, from a create that got no answer
         cal.create("e1", S)
-    assert told == [(href, "", "PUT")] * 2
+    assert told[1:] == [(href, "", "PUT")] and len(asked) == len({m for m, _ in asked}) == 2
+    dav.fault = lambda m, p: None
+    remote = cal.get(href)
+    assert remote and remote.mark == mark
+    assert cal.update(remote, replace(S, title="Changed")).mark == mark  # another write of ours leaves it
+
+
+def test_the_mark_of_a_create_is_not_on_a_date_of_its_own() -> None:
+    cal = FakeDav().service()
+    s = Series("Trip", "2027-03-27", "2027-03-28", True, "", rrule="FREQ=DAILY;COUNT=9")
+    s.overrides = {"2027-03-29": {"title": "Home"}}
+    assert cal.create("e1", s).raw.count("X-CHAIRFRAME-MADE") == 1
 
 
 def test_an_invalid_file_is_refused() -> None:

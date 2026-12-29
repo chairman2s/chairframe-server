@@ -632,3 +632,230 @@ def test_an_end_before_the_start_in_outlook_is_no_edit(house: stress.House) -> N
     assert next(iter(there.all().values())).dates == {}
     there.change_date(e, "2027-03-28", {"start": "2027-03-28T02:30", "end": "2027-03-28T04:00"})
     assert [*next(iter(there.all().values())).dates] == ["2027-03-28"]
+
+
+# -- four disputes, each with the nearest case that is still a fault --
+
+
+def split_after_a_delete(h: stress.House, service: str, **put: str) -> None:
+    """Deleted on the wall, changed in a service, and split from its first date on a phone that knew neither."""
+    say(h, "1", "wall.1", set={"title": "#1 Dinner", "notes": "old", "rrule": "FREQ=WEEKLY;COUNT=5", **DINNER})
+    h.settle()
+    h.check()
+    say(h, "2", "wall.1", delete=True)
+    h.now += 60
+    people = h.people[service]
+    ((i, e),) = people.all().items()
+    people.told([i], lambda: people.change(e, {"notes": "new"}))
+    h.now += 60
+    say(h, "3", "wall.1", split=DINNER["start"][:10], to="wall.2", set={"title": "#2 Party", **put})
+
+
+@pytest.mark.parametrize("service", ["google", "outlook", "apple"])
+def test_an_edit_of_a_deleted_event_that_was_split_since(house: stress.House, service: str) -> None:
+    split_after_a_delete(house, service)
+    house.settle()
+    house.check()
+    assert house.here() == {"#2"}
+    assert [e["notes"].strip() for e in house.store.all("events").values()] == ["new"]
+
+
+def test_an_edit_of_a_deleted_event_did_not_reach_the_split(
+    house: stress.House, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    merge = sync_._Run._merge
+
+    def lose(self: Any, link: Any, key: str, hub: Any, *rest: Any) -> Any:
+        return merge(self, link, key, hub, *rest) if key == link.key else hub.series
+
+    monkeypatch.setattr(sync_._Run, "_merge", lose)
+    split_after_a_delete(house, "google")
+    house.settle()
+    with pytest.raises(stress.Different) as e:
+        house.check()
+    assert [x[:2] for x in e.value.wrong] == [("edit lost to a delete", "#1")]
+
+
+def test_the_split_of_a_deleted_event_has_what_nobody_said(house: stress.House) -> None:
+    split_after_a_delete(house, "google", location="Hall")
+    house.settle()
+    say(house, "9", "wall.2", note=False, set={"notes": "other", "location": "Pool"})
+    house.settle()
+    with pytest.raises(stress.Different) as e:
+        house.check()
+    words = {(kind, mark, text.split()[0]) for kind, mark, text in e.value.wrong}
+    assert {("edit lost", "#2", "notes"), ("edit lost", "#2", "location")} <= words
+
+
+def ev(location: str = "", start: str = "2027-05-04", **more: Any) -> stress.Ev:
+    return stress.Ev("1", "#1 Dinner", location, "", f"{start}T17:00", f"{start}T18:00", "Europe/Oslo", **more)
+
+
+@pytest.mark.parametrize(
+    "last, kinds", [("", []), ("Hall", ["edit lost to a delete"]), (None, ["edit lost to a delete"])]
+)
+def test_a_place_that_was_given_and_taken_back(last: str | None, kinds: list[str]) -> None:
+    """Made here, deleted in Outlook, which had no place; meanwhile it is given one here, and is without it again."""
+    o = stress.Oracle()
+    o.note("hub", {"1": None}, {"1": ev()})
+    o.note("outlook", {"1": ev()}, {"1": None})
+    o.note("hub", {"1": ev()}, {"1": ev("Pool")})
+    if last is not None:
+        o.note("hub", {"1": ev("Pool")}, {"1": ev(last)})
+    assert [kind for kind, *_ in o.verdict({}, set())] == kinds
+
+
+@pytest.mark.parametrize("fault", ["", "shown", "time", "notes"])
+def test_a_series_that_begins_on_a_cancelled_date_in_google(fault: str) -> None:
+    """Google has it from the 27th, a date that is cancelled, and the others from the 4th of the next month."""
+    rule = "FREQ=WEEKLY;COUNT={}"
+    there = ev("", "2027-04-27", rule=rule.format(5), dates={} if fault == "shown" else {"2027-04-27": None})
+    here = ev(rule=rule.format(4))
+    if fault == "time":
+        there.end = there.end[:11] + "19:00"
+    if fault == "notes":
+        there.notes = "Bring cake"
+    o = stress.Oracle()
+    o.exists.add("#1")
+    o.note("google", {"1": None}, {"1": there})
+    o.note("apple", {"1": here}, {"1": None})
+    assert bool(o.verdict({}, set())) == bool(fault)
+
+
+def killed_at_a_delete(h: stress.House, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The program asks Apple to delete it, and is killed while the request is on its way out."""
+    say(h, "1", "wall.1", set={"title": "#1 Dinner", **DINNER})
+    h.settle()
+    say(h, "2", "wall.1", delete=True)
+    n = h.apple.rev
+
+    handle, on_its_way = stress.Trouble.handle_request, []
+
+    def meanwhile(name: str) -> None:
+        if on_its_way[-1] == "DELETE":
+            raise stress.Crash
+
+    def request(way: Any, r: httpx.Request) -> httpx.Response:
+        on_its_way.append(r.method)
+        return handle(way, r)
+
+    with monkeypatch.context() as m:
+        m.setattr(stress.Trouble, "handle_request", request)
+        m.setattr(h, "meanwhile", meanwhile)
+        h.safely(h.step, "apple")
+    assert h.apple.rev == n and h.ways["apple"].asked
+    later(h, "#1")
+
+
+def test_back_after_it_was_killed_at_a_delete(house: stress.House, monkeypatch: pytest.MonkeyPatch) -> None:
+    killed_at_a_delete(house, monkeypatch)
+    ((i, (_, text)),) = house.apple.events().items()
+    house.apple.put(text, i)  # a person saved it as it was: the same as one that was put back
+    house.settle()
+    house.check()
+    assert [x[:2] for x in house.reappeared] == [["#1", "apple: a delete"]]
+
+
+def test_back_after_it_was_killed_at_a_delete_and_nobody_touched_it(
+    house: stress.House, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    killed_at_a_delete(house, monkeypatch)
+    with house.store.transaction() as db:  # the program has forgotten which version it was
+        db.execute("UPDATE sync_links SET etag='x'")
+    house.expire_lists("apple")
+    assert "no write of ours without an answer explains it" in back(house)
+
+
+def test_back_after_the_first_of_two_creates_arrived_last(house: stress.House) -> None:
+    """The answered one is known, and the other has the time of its own making in it (CREATED): it is not a person's."""
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", **DINNER})
+    way = house.ways["apple"]
+    sync(house, "apple", "write late", "write ")
+    ((_, late),) = way.late
+    way.late.clear()
+    say(house, "2", "wall.1", delete=True)
+    sync(house, "apple", "write ")
+    house.now += 70
+    later(house, "#1")
+    way.give(late)
+    house.settle()
+    if not house.here():  # the program knew: then a fault of the same kind
+        say(house, "9", "wall.9", note=False, set={"title": "#1 Dinner", **DINNER})
+    assert "no write of ours without an answer explains it" in back(house)
+
+
+def one_instant(h: stress.House, more: dict[str, str] | None = None, early: bool = False) -> None:
+    """A series is renamed on the wall. Just before our write arrives in Google, a person renames one date there."""
+    say(h, "1", "wall.1", set={"title": "#1 Dinner", "rrule": "FREQ=WEEKLY;COUNT=5", **DINNER})
+    h.settle()
+    h.check()
+    say(h, "2", "wall.1", set={"title": "#1 Supper"})
+    way, people, done = h.ways["google"], h.people["google"], []
+    ((i, e),) = people.all().items()
+    day = list(e.spans())[1]
+    give = way.give
+
+    def rename(q: httpx.Request) -> httpx.Response:
+        series = q.method == "PATCH" and q.url.path.endswith(i)
+        if series and not done:
+            done.append(1)
+            put = stress.on_that(e, day) | {"title": "#1 Party"} | (more or {})
+            people.told([i], lambda: people.change_date(e, day, put))
+            if early:  # it was read once more, and written over all the same
+                url = str(q.url).partition("?")[0]
+                done.append(give(httpx.Request("GET", url, headers={"Authorization": q.headers["Authorization"]})))
+        return give(q)
+
+    way.give = rename  # type: ignore[method-assign]
+    h.settle()
+    assert len(done) == 1 + early and all(x == 1 or x.is_success for x in done)
+
+
+def test_one_date_renamed_in_the_same_instant(house: stress.House) -> None:
+    one_instant(house)
+    house.check()
+    assert [x[0] for x in house.instant] == ["#1"] and "#1 Party" in house.instant[0][2]
+    assert house.oracle.limits == {stress.INSTANT: 1}
+
+
+def broken(h: stress.House) -> str:
+    with pytest.raises(stress.Different) as e:
+        h.check()
+    assert h.instant == [] and not h.oracle.limits
+    return "; ".join(f"{kind} {words}" for kind, _, words in e.value.wrong)
+
+
+def test_one_date_renamed_one_read_earlier(house: stress.House) -> None:
+    one_instant(house, early=True)
+    assert "#1 Party" in broken(house)
+
+
+def test_one_date_renamed_in_the_same_instant_and_its_place_lost_too(
+    house: stress.House, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rewrite = type(house.google)._rewrite
+
+    def more(self: Any, cal: Any, old: Any, new: Any, sent: Any, moved: bool) -> None:
+        rewrite(self, cal, old, new, {**sent, "location": ""} if "summary" in sent else sent, moved)
+
+    monkeypatch.setattr(type(house.google), "_rewrite", more)
+    one_instant(house, {"location": "Hall"})
+    words = broken(house)
+    assert "'Hall'" in words and "#1 Party" in words
+
+
+def test_one_date_renamed_in_the_same_instant_and_the_places_differ(house: stress.House) -> None:
+    one_instant(house)
+    people = house.people["outlook"]
+    ((_, e),) = people.all().items()
+    people.change_date(e, list(e.spans())[1], stress.on_that(e, list(e.spans())[1]) | {"title": "#1 Lunch"})
+    words = broken(house)
+    assert "#1 Lunch" in words and "#1 Party" in words
+
+
+def test_one_date_renamed_in_the_same_instant_and_it_has_another_value(house: stress.House) -> None:
+    one_instant(house)
+    op = {"id": "9", "coll": "overrides", "key": "wall.1@2027-05-11", "set": {"title": "#1 Lunch"}}
+    assert "error" not in house.store.apply("x", [op], tz="Europe/Oslo")[0]
+    house.settle()
+    assert "#1 Party" in broken(house)

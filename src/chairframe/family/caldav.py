@@ -320,6 +320,7 @@ class CalDav:
         self.made: Callable[[str, str], None] | None = None  # see Service
         self.used: Callable[[str], None] | None = None
         self.deletes: Callable[[], None] | None = None
+        self.creates: Callable[[str, str], None] | None = None
 
     def close(self) -> None:
         self._dav.close()
@@ -436,7 +437,7 @@ class CalDav:
         except ical.BadCalendar:
             return remote
         remote.uid, remote.updated, remote.series = res.uid, res.updated, res.series
-        remote.key = res.key
+        remote.key, remote.mark = res.key, res.mark
         if res.cancelled:
             remote.deleted, remote.series = True, None
         return remote
@@ -476,10 +477,15 @@ class CalDav:
     def create(self, key: str, series: Series) -> Remote:
         path = _path(f"{self._self}/{quote(key, safe='')}.ics")
         uid = key + ical.OUR_UID
-        data = ical.write(series, uid, None, self._home(), self._clock())
+        mark = secrets.token_hex(16)
+        data = ical.write(series, uid, None, self._home(), self._clock(), mark)
+        if self.creates:
+            self.creates(mark, path)
         r = self._put(path, data, {"If-None-Match": "*"})
         if r.status_code in (200, 201, 204, 412) and self.made:
-            self.made(path, "")  # 412: there is one by that name now, from a create of ours that got no answer
+            self.made(
+                path, "" if r.status_code == 412 else mark
+            )  # 412: there is one by that name now, from a create of ours that got no answer
         if r.status_code in (200, 201, 204):
             return self._written(path, data, r)
         if remote := self.get(path):

@@ -1243,6 +1243,62 @@ def test_a_create_is_told_before_its_dates_are_written(fake):
     assert o.get(made.remote_id).born == told[0][1]
 
 
+@pytest.mark.parametrize("arrived", [True, False])
+def test_each_request_that_makes_an_event_has_a_mark_of_its_own(fake, arrived):
+    """The second goes out at once, and it may be the first that made the event."""
+    o, marks, told = link(fake), [], []
+    o.creates = lambda mark, remote_id: marks.append((mark, sum(r[0] == "POST" for r in fake.requests)))
+    o.made = lambda i, born: told.append(born)
+    fake.faults = [Fault("timeout", arrived, method="POST", path="events")]
+    made = o.create("e1", WEEKLY)
+    assert len({m for m, _ in marks}) == len(marks) == 2 and marks[0][1] < marks[1][1]
+    assert told == [""]  # we cannot say, so it is read
+    assert made.mark == made.born == marks[0 if arrived else 1][0] and made.series == WEEKLY
+    assert len(fake.live()) == 1
+
+
+@pytest.mark.parametrize("looks", [True, False])
+def test_a_change_of_an_event_that_was_just_deleted_is_not_taken_for_done(fake, looks):
+    """A person deletes it between our reading and our change. Outlook changes the one in Deleted Items, too."""
+    o = link(fake)
+    made = o.create("e1", WEEKLY)
+    fake.if_match, real = looks, o._call
+
+    def call(method, *args, **kwargs):
+        if method == "PATCH" and fake.live():
+            fake.person_deletes(made.remote_id)
+        return real(method, *args, **kwargs)
+
+    o._call = call
+    with pytest.raises(Changed) as e:
+        o.update(made, replace(WEEKLY, title="Changed here"))
+    assert e.value.gone or o.get(made.remote_id) is None
+
+
+@pytest.mark.parametrize("follows", [True, False])
+def test_a_date_changed_while_a_cancelled_one_is_brought_back(fake, follows):
+    """The series is made anew for that. What a person says of a date in that moment is not written over."""
+    fake.master_follows = follows
+    o = link(fake)
+    s = replace(WEEKLY, overrides={"2027-01-12": {"cancelled": True}, "2027-01-26": {"title": "Cup"}})
+    made, real = o.create("e1", s), o._call
+
+    def call(method, path, *args, **kwargs):
+        out = real(method, path, *args, **kwargs)
+        if method == "PATCH" and (kwargs.get("body") or {}).get("recurrence"):
+            o._call = real
+            fake.person_edits(made.remote_id, "2027-01-19", subject="Just now")
+        return out
+
+    o._call = call
+    want = replace(WEEKLY, overrides={"2027-01-26": {"title": "Cup"}})
+    with pytest.raises(Changed):
+        o.update(o.get(made.remote_id), want)
+    now = o.get(made.remote_id)
+    assert now.series.overrides == {"2027-01-19": {"title": "Just now"}, "2027-01-26": {"title": "Cup"}}
+    assert o.update(now, now.series).series == now.series
+
+
 def test_a_copy_of_a_copy_is_no_event_of_ours(fake):
     """Not in the list, and not when the key is looked for: the first one is long gone."""
     o = link(fake)

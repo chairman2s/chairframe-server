@@ -9,6 +9,7 @@ that nobody put back.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import itertools
 from dataclasses import replace
@@ -34,15 +35,16 @@ class Plain:
 
     def __init__(self, kind: str = "outlook") -> None:
         """`kind`: google: an id is used once, is made of the key, and what nobody has touched since it was made says
-        so; outlook: another id each time; apple: the same file each time, and no word on which of ours it is."""
+        so; outlook: another id each time; apple: the same file each time, with the mark of the create that made it."""
         self.kind = kind
         self.ids: set[str] = set()
         self.made: Any = None
         self.used: Any = None
         self.deletes: Any = None
+        self.creates: Any = None
         self.events: dict[str, Remote] = {}
         self.bin: dict[str, Remote] = {}
-        self.n = 0
+        self.n = self.asked = 0
         self.down = False
         # What happens to the next writes: lost (done, no answer), late (done in a while, no answer), half (a create is
         # done and answered, and which version it is cannot be read)
@@ -50,6 +52,7 @@ class Plain:
         self.blind = False
         self.refuses = ""  # titles with this in them
         self.unfit = self.quick = ""
+        self.told: list[str] = []  # what the next list says was deleted
         self.later: list[Any] = []
         self.soon: list[Any] = []
         self.clock = lambda: 0.0
@@ -95,7 +98,8 @@ class Plain:
 
     def arrive(self, n: int = 99) -> None:
         for do in self.later[:n]:
-            do()
+            with contextlib.suppress(Changed):
+                do()
         del self.later[:n]
 
     # the service
@@ -119,7 +123,8 @@ class Plain:
         self._up()
         while self.soon:
             self.soon.pop(0)()
-        return Changes([copy.deepcopy(r) for r in self.events.values()], "t", True)
+        gone, self.told = [Remote(i, deleted=True) for i in self.told if i not in self.events], []
+        return Changes([copy.deepcopy(r) for r in self.events.values()] + gone, "t", True)
 
     def get(self, remote_id: str) -> Remote | None:
         self._up(reading=True)
@@ -133,27 +138,32 @@ class Plain:
         if self.refuses and self.refuses in series.title:
             raise Refused("It is refused")
 
-        deleted: list[str] = []
+        deleted = [x for x in sorted(self.ids) if x.startswith(f"{key} ") and x not in self.events]
+        self.asked += 1
+        mark, asked = f"b{self.asked}", self.clock()
+        if self.kind != "google":
+            self.creates(mark, key if self.kind == "apple" else "")
 
         def do() -> Remote:
             if there := [r for r in self.events.values() if r.key == key]:
                 return copy.deepcopy(there[0])
             self.n += 1
-            i = f"id{self.n}"
-            if self.kind == "apple":
-                i = key
+            i = {"apple": key, "google": f"{key} {len(deleted)}"}.get(self.kind, f"id{self.n}")
+            if i in self.ids:
+                raise Changed("this id is used up", gone=True)
             if self.kind == "google":
-                deleted.extend(x for x in sorted(self.ids) if x.startswith(f"{key} "))
-                i = f"{key} {len(deleted)}"
                 self.ids.add(i)
             made = self.touch(Remote(i, "", key, f"uid{i}", series=copy.deepcopy(series)))
-            self.events[i] = replace(
-                made, untouched=self.kind == "google", born="" if self.kind == "apple" else f"b{self.n}"
-            )
+            if self.kind == "apple":
+                self.events[i] = replace(made, mark=mark, updated=asked)
+            else:
+                self.events[i] = replace(
+                    made, untouched=self.kind == "google", born=mark, mark=mark if self.kind == "outlook" else ""
+                )
             return copy.deepcopy(self.events[i])
 
         out = self._write(do, make=True)
-        self.made(out.remote_id, out.born)
+        self.made(out.remote_id, mark if mark in (out.born, out.mark) else "")
         if self.net == "half":
             self.blind = True
             raise ServiceDown("no version")
@@ -616,6 +626,199 @@ def test_what_must_happen(tmp_path: Path, state: Any, acts: str, when: str, must
         do(f, "delete here")
         f.rounds()
         assert not (f.store.all("events") or f.a.events or f.b.events)
+
+
+@pytest.mark.parametrize("kind", ["outlook", "google", "apple"])
+@pytest.mark.parametrize("times", [1, 2])
+@pytest.mark.parametrize(
+    ("acts", "then", "must"),
+    [
+        ("delete here", "", GONE),
+        ("delete A", "", GONE),
+        ("delete B", "", GONE),
+        ("edit here | delete here", "", GONE),
+        ("edit A | delete here", "", GONE),
+        ("delete here", "edit A", LIVES),  # what arrived, before we have looked
+        ("delete here", "drop A", LIVES),
+        ("delete A + edit here", "", LIVES),
+        ("delete here | restore here", "", LIVES),
+        ("delete here | restore A", "", LIVES),
+        ("delete here", "delete A | restore here", LIVES),
+        ("delete here", " | restore A", LIVES),
+    ],
+)
+def test_a_create_that_arrives_when_another_was_answered(
+    tmp_path: Path, kind: str, times: int, acts: str, then: str, must: str
+) -> None:
+    f = Family(tmp_path, kind)
+    f.a.net = "late"
+    f.make()
+    for _ in range(times):
+        f.now += 4000
+        f.step(f.link_a)
+    late, f.a.later, f.a.net = f.a.later, [], ""
+    f.rounds(2)
+    assert f.state() == "live" and len(late) >= times
+    mine = f.a.one()
+
+    def act(steps: str) -> None:
+        for step in steps.split(" | "):
+            for one in step.split(" + "):
+                if one == "drop A":  # an app that writes only what it knows
+                    f.a.events = {i: replace(r, mark="", born="") for i, r in f.a.events.items()}
+                elif one:
+                    do(f, one)
+            f.rounds(2)
+
+    act(acts)
+    had = set(f.a.events)
+    f.a.later = late[:1]
+    f.a.arrive()
+    if then.startswith((" ", "delete", "edit", "drop")) and set(f.a.events) == had and kind != "apple":
+        pytest.skip("it did not arrive")
+    act(then)
+    f.rounds()
+    left = list(f.store.all("events").values())
+    assert (len(left), len(f.a.events), len(f.b.events)) == ((must == LIVES),) * 3, (mine, f.state())
+    writes = f.a.n, f.b.n
+    f.rounds(2)
+    assert (f.a.n, f.b.n) == writes
+
+
+@pytest.mark.parametrize(
+    ("kind", "told", "left"), [("apple", True, 1), ("apple", False, 0), ("outlook", False, 0), ("google", False, 1)]
+)
+def test_a_create_that_was_there_and_that_a_person_deleted_before_we_knew(
+    tmp_path: Path, kind: str, told: bool, left: int
+) -> None:
+    """Put back after the one we made in its place is deleted here. Where nothing says that it was there before, it is
+    taken for one that was still on its way: the one place where a person may have to put it back once more."""
+    f = Family(tmp_path, kind)
+    f.a.net = "late"
+    f.make()
+    f.step(f.link_a)
+    f.a.net = ""
+    f.a.arrive(1)
+    f.a.later = []
+    first = f.a.events[f.a.one()]
+    f.a.delete_()
+    f.a.told = [first.remote_id] if told else []
+    f.rounds(2)
+    do(f, "delete here")
+    f.rounds(2)
+    assert not (f.store.all("events") or f.a.events or f.b.events)
+    f.a.events[first.remote_id] = replace(first, etag="back")
+    f.rounds()
+    assert len(f.store.all("events")) == len(f.a.events) == len(f.b.events) == left
+    if not left:  # once more, and it stays: now we have seen it
+        f.a.events[first.remote_id] = replace(first, etag="again")
+        f.rounds()
+        assert len(f.store.all("events")) == len(f.a.events) == len(f.b.events) == 1
+
+
+def first_then_another(f: Family) -> Any:
+    """The first create is on its way, another one was answered. What brings the first one."""
+    f.a.net = "late"
+    f.make()
+    f.step(f.link_a)
+    first, f.a.later, f.a.net = f.a.later[0], [], ""
+    f.rounds(2)
+    return first
+
+
+@pytest.mark.parametrize("kind", ["outlook", "google", "apple"])
+@pytest.mark.parametrize(
+    ("acts", "must"),
+    [("delete A", GONE), ("delete A + edit here", LIVES), ("edit here | delete A", GONE), ("edit A | delete A", GONE)],
+)
+def test_a_late_create_takes_the_place_of_one_a_person_deleted(tmp_path: Path, kind: str, acts: str, must: str) -> None:
+    """Before we have looked. The delete is the last thing a person did."""
+    f = Family(tmp_path, kind)
+    first = first_then_another(f)
+    *before, last = acts.split(" | ")
+    for act in before:
+        do(f, act)
+        f.rounds(2)
+    for act in last.split(" + "):
+        do(f, act)
+    with contextlib.suppress(Changed):
+        first()
+    f.rounds()
+    assert len(f.store.all("events")) == len(f.a.events) == len(f.b.events) == (must == LIVES)
+    title = "Edited here" if "here" in acts else "Football"
+    assert all(e["title"] == title for e in f.store.all("events").values())
+
+
+def test_the_same_file_saved_by_an_app_stays(tmp_path: Path) -> None:
+    f = Family(tmp_path, "apple")
+    first = first_then_another(f)
+    do(f, "delete here")
+    f.rounds(2)
+    first()
+    f.now += 60
+    i = f.a.one()
+    f.a.events[i] = f.a.touch(f.a.events[i])
+    f.rounds()
+    assert len(f.store.all("events")) == len(f.a.events) == len(f.b.events) == 1
+
+
+def test_a_late_create_waits_for_the_delete_of_the_one_we_know(tmp_path: Path) -> None:
+    f = Family(tmp_path)
+    first = first_then_another(f)
+    do(f, "delete here")
+
+    def busy(remote: Remote) -> None:
+        raise ServiceDown("busy", undone=True)
+
+    f.a.delete, real = busy, f.a.delete  # type: ignore[method-assign]
+    f.step(f.link_a)
+    known, f.a.events = f.a.events, {}
+    first()
+    f.a.events |= known
+    f.step(f.link_a)
+    f.a.delete = real  # type: ignore[method-assign]
+    f.rounds()
+    assert len(f.store.all("events")) == len(f.a.events) == len(f.b.events) == 0
+
+
+@pytest.mark.parametrize("same_id", [True, False])
+@pytest.mark.parametrize("how", ["used", "made"])
+def test_a_create_we_were_told_of_is_not_a_late_one(tmp_path: Path, how: str, same_id: bool) -> None:
+    """Outlook answered with it, and it was deleted there before we read it (`used`: by then already)."""
+    if (how, same_id) == ("made", False):
+        pytest.skip("nobody can know")
+    f = Family(tmp_path)
+    f.a.net = "late"
+    f.make()
+    f.step(f.link_a)
+    f.a.net = ""
+    f.a.arrive(1)
+    f.a.later = []
+    first = f.a.events[f.a.one()]
+    real = f.a.create
+
+    def create(key: str, series: Series) -> Remote:
+        f.a.create = real  # type: ignore[method-assign]
+        f.a.creates("other", "")
+        if how == "used":
+            f.a.used(first.remote_id)
+            return real(key, series)
+        f.a.made(first.remote_id, "")
+        raise ServiceDown("no version", 5.0)
+
+    f.a.delete_()
+    f.a.create = create  # type: ignore[method-assign]
+    f.step(f.link_a)
+    f.edit("events", "e1", title="Changed")
+    f.rounds()
+    assert len(f.a.events) == 1
+    do(f, "delete here")
+    f.rounds(2)
+    assert not (f.store.all("events") or f.a.events)
+    i = first.remote_id if same_id else "another"
+    f.a.events[i] = replace(first, remote_id=i, etag="back")
+    f.rounds()
+    assert len(f.store.all("events")) == len(f.a.events) == len(f.b.events) == 1
 
 
 def test_nothing_is_lost_that_a_person_put_back_last() -> None:
