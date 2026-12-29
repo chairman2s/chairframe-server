@@ -1737,6 +1737,8 @@ def knows(knew: dict[str, Any], s: Said) -> bool:
     """Whether a side that has these parts had heard of this edit. Of times and rules changed by two, a part. In Google
     a series whose first start is skipped begins one step earlier, on a cancelled date (docs/family-google.md)."""
     now = knew.get(s.part)
+    if s.part == "time" and s.shown is not None and now == s.shown:
+        return True  # just what the app shows there in which it was said, on a night the clocks skip it
     if s.part == "time" and now and s.after and now[0] and s.after[0] and s.after[2] and len(now[1]) > 0:
         early = [d for d in now[2] if d < s.after[2][0]]
         same = now[1] == s.after[1] and now[0][1] - now[0][0] == s.after[0][1] - s.after[0][0]
@@ -1810,6 +1812,8 @@ class Trouble(httpx.BaseTransport):
         self.read: dict[str, int] = {}  # each event of Outlook: how many edits there had been when it was last read
         self.rest()
         self.seen: dict[str, int] = {}  # each event of Google: how many edits there had been when it was last read
+        # What the program is deleting there right now, and what it had written down of that when it began
+        self.deleting: tuple[str, list[Any]] | None = None
         self.telling: list[tuple[str, Any]] = []  # answers of which nothing is written down yet
         self.listed: set[str] = set()  # in a list that the program is going through
 
@@ -1960,6 +1964,16 @@ class Trouble(httpx.BaseTransport):
             elif what == "first":
                 self.first.setdefault(*x)
         self.telling.clear()
+
+    def stopped(self) -> None:
+        """Killed just after it saved something. When that was about an event it was deleting here, before its request:
+        it cannot know later that the request never went out, nor could it had it saved nothing (then it would take one
+        that did for one that did not, and what a person put back would be lost)."""
+        if self.deleting:
+            i, before = self.deleting
+            if self.version(i) and self.h.row(self.name, i) != before:
+                self.asked[i] = Sent("delete", self.version(i), i)
+                self.first.pop(i, None)
 
     def ended(self, well: bool) -> None:
         """The program has come to the end of a step, or it was stopped or killed."""
@@ -2145,7 +2159,12 @@ class House:
                 self.kill(outer)
             if wrote and self.store._depth == 0 and self.by and self.by[-1]:  # one that only read saved nothing
                 self.ways[self.by[-1]].written()
-            self.kill(outer)
+            try:
+                self.kill(outer)
+            except Crash:
+                if wrote and self.by and self.by[-1]:
+                    self.ways[self.by[-1]].stopped()
+                raise
 
         self.store.transaction = transaction  # type: ignore[method-assign]
         self.sync = Syncer(self.store, self.path, {n: self.service for n in self.services}, self.clock)
@@ -2166,6 +2185,25 @@ class House:
         self.trouble = trouble
 
     def service(self, a: Any) -> Any:
+        adapter, way = self.adapter(a), self.ways[a.service]
+        delete = adapter.delete
+
+        def watched(remote: Any) -> None:
+            way.deleting = remote.remote_id, self.row(a.service, remote.remote_id)
+            try:
+                delete(remote)
+            finally:
+                way.deleting = None
+
+        adapter.delete = watched
+        return adapter
+
+    def row(self, service: str, i: str) -> list[Any]:
+        """All that the program has written down of this event there. What it means is not looked at."""
+        found = self.store._db.execute("SELECT * FROM sync_links WHERE remote_id=?", (i,)).fetchall()
+        return [tuple(x) for x in found]
+
+    def adapter(self, a: Any) -> Any:
         client = httpx.Client(transport=self.ways[a.service])
         if a.service == "google":
             return GoogleCalendar(self, "primary", client=client, sleep=self.sleep)

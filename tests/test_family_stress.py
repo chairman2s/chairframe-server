@@ -859,3 +859,68 @@ def test_one_date_renamed_in_the_same_instant_and_it_has_another_value(house: st
     assert "error" not in house.store.apply("x", [op], tz="Europe/Oslo")[0]
     house.settle()
     assert "#1 Party" in broken(house)
+
+
+@pytest.mark.parametrize("end, kinds", [("03:00", []), ("04:00", []), ("05:00", ["edit lost to a delete"])])
+def test_a_series_whose_only_date_is_skipped_in_outlook(end: str, kinds: list[str]) -> None:
+    """From two to three on the night without that hour. Outlook shows three to three; to four is what was said."""
+    rule, day = "FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU;UNTIL=20270427T215959Z", "2027-03-28T"
+    there = stress.Ev("1", "#1 Dinner", "", "", f"{day}02:00", f"{day}03:00", "Europe/Oslo", rule)
+    here = replace(there, start=f"{day}03:00", end=day + end)
+    o = stress.Oracle()
+    o.note("outlook", {"1": None}, {"1": there})
+    o.note("apple", {"1": here}, {"1": None})
+    assert [kind for kind, *_ in o.verdict({}, set())] == kinds
+
+
+def killed_before_a_delete(h: stress.House, service: str, saved: bool) -> str:
+    """Killed just after it saved that it is about to delete the event there, or while it saves that. The request was
+    never sent. Then a person saves the event as it is."""
+    say(h, "1", "wall.1", set={"title": "#1 Dinner", **DINNER})
+    h.settle()
+    say(h, "2", "wall.1", delete=True)
+    way, sent = h.ways[service], []
+    way.plan = lambda q: sent.append(q.method) or ""  # type: ignore[func-returns-value]
+
+    def kill(may: bool) -> None:
+        if way.deleting and h.row(service, way.deleting[0]) != way.deleting[1] and (h.store._depth == 0) == saved:
+            h.kill = lambda may: None  # type: ignore[method-assign]
+            raise stress.Crash
+
+    h.kill = kill  # type: ignore[method-assign]
+    h.safely(h.step, service)
+    way.plan = None
+    assert h.kill is not kill and "DELETE" not in sent
+    later(h, "#1")
+    ((i, _),) = h.people[service].all().items()
+    return i
+
+
+@pytest.mark.parametrize("service", ["google", "apple"])
+def test_back_after_it_was_killed_before_a_delete(house: stress.House, service: str) -> None:
+    i = killed_before_a_delete(house, service, saved=True)
+    if service == "apple":
+        house.apple.put(house.apple.events()[i][1], i)
+    else:
+        house.google._store(house.google.calendars["primary"], house.google.calendars["primary"].events[i])
+    house.settle()
+    house.check()
+    assert [x[:2] for x in house.reappeared] == [["#1", f"{service}: a delete"]]
+
+
+def test_back_after_it_was_killed_before_a_delete_and_nobody_touched_it(house: stress.House) -> None:
+    killed_before_a_delete(house, "apple", saved=True)
+    with house.store.transaction() as db:  # the program has forgotten which version it was
+        db.execute("UPDATE sync_links SET etag='x'")
+    house.expire_lists("apple")
+    assert "no write of ours without an answer explains it" in back(house)
+
+
+def test_back_after_it_was_killed_before_it_saved_a_delete(house: stress.House) -> None:
+    """It knows that it asked for nothing."""
+    i = killed_before_a_delete(house, "apple", saved=False)
+    house.apple.put(house.apple.events()[i][1], i)
+    house.settle()
+    assert house.here() == set()
+    say(house, "9", "wall.9", note=False, set={"title": "#1 Dinner", **DINNER})
+    assert "no write of ours without an answer explains it" in back(house)
