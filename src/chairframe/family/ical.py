@@ -405,7 +405,7 @@ class _Reader:
         """Its start, its end and which of them are the second of a time that comes twice. A series keeps its time of
         day though the clocks skip it on the first date."""
         start = start.there() if once else start
-        end = self.end(c, start)
+        end = self.end(c, start, once)
         end = end.there() if once else end
         if start.all_day:  # some write the last day itself
             return start.text(), max(end.text(), (start.at + timedelta(days=1)).isoformat()), []
@@ -414,12 +414,12 @@ class _Reader:
             end = start
         return start.text(), end.text(), second
 
-    def end(self, c: Component, start: _When) -> _When:
+    def end(self, c: Component, start: _When, once: bool) -> _When:
         end = self.prop(c, "DTEND")
         if end is not None and end.all_day == start.all_day:
             end = end.to(start.tz)
         elif p := c.get("DURATION"):
-            end = _after(start, p.value)
+            end = _after(start, p.value, once)
         else:
             end = None
         if end is None:
@@ -430,7 +430,8 @@ class _Reader:
 _DURATION = re.compile(r"([+-])?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$")
 
 
-def _after(start: _When, duration: str) -> _When | None:
+def _after(start: _When, duration: str, once: bool) -> _When | None:
+    """`once`: the end of this very date. Of a series the time of day is wanted that its ordinary dates end at."""
     m = _DURATION.match(duration.strip().upper())
     if not m or m[1] == "-":
         return None
@@ -439,6 +440,8 @@ def _after(start: _When, duration: str) -> _When | None:
     exact = timedelta(hours=hours, minutes=minutes, seconds=seconds)
     if not isinstance(at, datetime):
         return _When(at + timedelta(days=exact.days), "")
+    if not once:
+        return _When(at + exact, start.tz)
     if exact:  # days are by the calendar, hours by the clock on the wall when the clocks change
         at = _shift(_shift(at, start.tz, "UTC") + exact, "UTC", start.tz)
     return _When(at, start.tz)
@@ -515,7 +518,7 @@ def read(text: str, home: str = "UTC") -> Resource:
         if _cancelled(c):
             s.overrides[d] = {"cancelled": True}
             continue
-        own = _single(reader, c, s, d)
+        own = _single(reader, c, s, d, home)
         if own:
             s.overrides[d] = own
         else:
@@ -528,14 +531,14 @@ def _single_date(reader: _Reader, c: Component, tz: str) -> str | None:
     return w.to(tz).text()[:10] if w else None
 
 
-def _single(reader: _Reader, c: Component, s: Series, d: str) -> dict[str, Any]:
+def _single(reader: _Reader, c: Component, s: Series, d: str, home: str) -> dict[str, Any]:
     """What this date has of its own."""
     own: dict[str, Any] = {}
     for f, name in (("title", "SUMMARY"), ("location", "LOCATION"), ("notes", "DESCRIPTION")):
         if (v := _clean(c.text(name))) != getattr(s, f):
             own[f] = v
     if start := reader.prop(c, "DTSTART"):
-        start = start.to(s.tz)
+        start = start.to(forms.date_zone(s, home))
         *when, second = reader.span(c, start)
         pattern = forms.on_date(s.start, s.end, d)
         if (*when, second) not in ((*pattern, []), forms.on_the_clock(*pattern, s.tz)):
@@ -597,6 +600,7 @@ def write(series: Series, uid: str, raw: str | None = None, home: str = "UTC", n
     if cancelled != before or (moved and cancelled):
         _put_exdates(reader, master, series, sorted(cancelled))
 
+    timed = series if series.tz else replace(series, tz=home or "UTC")  # as the times of single dates are
     kept: dict[str, Component] = {}
     for c in singles:
         d = dates[id(c)]
@@ -620,7 +624,7 @@ def write(series: Series, uid: str, raw: str | None = None, home: str = "UTC", n
         start, end, second = own.get("start"), own.get("end"), own.get("second") or []
         if not start:  # on a night that skips it, the time it is then: other programs would keep a skipped end
             start, end, second = forms.on_the_clock(*pattern, series.tz)
-        has = _full(reader, c, series.tz)
+        has = _full(reader, c, timed.tz)
         want = (
             (start, end, second),
             own.get("title", series.title),
@@ -633,13 +637,16 @@ def write(series: Series, uid: str, raw: str | None = None, home: str = "UTC", n
         if new or rid.to(series.tz).text() != right or rid.all_day != series.all_day:
             c.props.insert(1, Prop("RECURRENCE-ID", "")) if new else None
             c.put("RECURRENCE-ID", *_when(reader, master, right, series))
-        if has[0] != want[0] or (moved and not second and has[4] != series.tz):
-            _put_when(reader, c, start, end, series, master, second)
+        if has[0] != want[0] or (moved and not second and len(start) > 10 and has[4] != timed.tz):
+            _put_when(reader, c, start, end, timed, master, second)
         if has[1:4] != want[1:]:
             _put_texts(c, Series(title=has[1], location=has[2], notes=has[3]), *want[1:])
         if new or has[:4] != want:
             c.put("LAST-MODIFIED", at)
             c.put("DTSTAMP", at)
+    for c in calendar.children:
+        if c.name == "VEVENT":
+            _put_end(reader, c)
     _put_zones(calendar, series)
     return serialise(calendar)
 
@@ -699,10 +706,34 @@ def _put_when(
 ) -> None:
     value = _when(reader, like or c, start, series, "start" in second)
     last = _when(reader, like or c, end, series, "end" in second)
-    c.put("DTEND" if c.get("DTEND") or not c.get("DURATION") else "DURATION", *last)
-    if d := c.get("DURATION"):
+    if (d := c.get("DURATION")) and not c.get("DTEND"):
         d.name = "DTEND"
+    c.put("DTEND", *last)
     c.put("DTSTART", *value)
+
+
+def _put_end(reader: _Reader, c: Component) -> None:
+    """DTEND must be later than DTSTART, and of the same kind (RFC 5545, 3.8.2.2), also where a person's program does
+    not keep to it. A timed event without a length has none, as an all-day event of one day may (3.6.1). A series whose
+    first time the clocks skip can only say how long it is."""
+    start, end = reader.prop(c, "DTSTART"), reader.prop(c, "DTEND")
+    if start is None or not c.get("DTEND"):
+        return
+    c.drop("DURATION")  # both are not allowed
+    length = timedelta()
+    if end and end.all_day == start.all_day:
+        if (
+            (end.at > start.at)
+            if start.all_day
+            else (_shift(end.at, end.tz, "UTC") > _shift(start.at, start.tz, "UTC"))
+        ):
+            return
+        length = end.to(start.tz).at - start.at
+    if c.get("RRULE") and length > timedelta():
+        c.put("DTEND", f"PT{length // timedelta(minutes=1)}M")
+        c.get("DTEND").name = "DURATION"
+    else:
+        c.drop("DTEND")
 
 
 def _put_exdates(reader: _Reader, master: Component, series: Series, dates: list[str]) -> None:

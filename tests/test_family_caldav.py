@@ -222,3 +222,45 @@ def test_radicale(radicale: str) -> None:
     assert [r.deleted for r in b.changes(news.token).items] == [True]
     with pytest.raises(Denied):
         caldav.Login(USER, "wrong", radicale).calendars()
+
+
+def test_a_create_is_told_before_its_version_is_asked_for() -> None:
+    dav = FakeDav(icloud=True)
+    cal, told = dav.service(), []
+    cal.made = lambda i, born: told.append((i, born, dav.requests[-1][0]))
+    dav.fault = lambda m, p: "before" if m != "PUT" and dav.events() else None
+    with pytest.raises(ServiceDown):
+        cal.create("e1", S)
+    (href,) = dav.events()
+    assert told == [(href, "", "PUT")]
+    with pytest.raises(ServiceDown):  # 412: it is there, from a create that got no answer
+        cal.create("e1", S)
+    assert told == [(href, "", "PUT")] * 2
+
+
+def test_an_invalid_file_is_refused() -> None:
+    dav = FakeDav()
+    cal = dav.service()
+    made = cal.create("e1", S)
+    r = cal._dav.request("PUT", made.remote_id, "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n")
+    assert r.status_code == 403 and dav.refused
+
+
+@pytest.mark.parametrize(("kind", "undone"), [("429", True), ("500", False), ("after", False)])
+def test_whether_a_delete_may_have_been_done(kind: str, undone: bool) -> None:
+    dav = FakeDav()
+    cal = dav.service()
+    made = cal.create("e1", S)
+    dav.fault = lambda m, p: kind if m == "DELETE" else None
+    with pytest.raises(ServiceDown) as e:
+        cal.delete(made)
+    assert e.value.undone == undone
+
+
+def test_a_delete_is_told_of_before_it_is_asked_for() -> None:
+    dav = FakeDav()
+    cal = dav.service()
+    made, told = cal.create("e1", S), []
+    cal.deletes = lambda: told.append("DELETE" in [r[0] for r in dav.requests])
+    cal.delete(made)
+    assert told == [False] and dav.requests[-1][0] == "DELETE"

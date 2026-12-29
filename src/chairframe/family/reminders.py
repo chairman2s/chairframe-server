@@ -148,7 +148,9 @@ class Reminders:
             asked = {k[:-11] for k, o in store.all("overrides").items() if o.get("remind")}
             # "This and all later dates" gives the dates to another event: what was told of them stays told.
             with store.transaction() as db:
-                came_from = dict(db.execute("SELECT dest, event FROM splits").fetchall())
+                came_from = dict(
+                    db.execute("SELECT dest, event FROM splits UNION SELECT dest, event FROM became").fetchall()
+                )
             self._events = [
                 (key, _origin(key, came_from), fields, event)
                 for key, fields in store.all("events").items()

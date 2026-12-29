@@ -20,7 +20,7 @@ from xml.sax.saxutils import escape as xml_escape
 import httpx
 
 from . import ical
-from .model import Changed, Changes, Denied, Remote, Series, ServiceDown
+from .model import Changed, Changes, Denied, Remote, Series, ServiceDown, undone
 
 log = logging.getLogger(__name__)
 
@@ -184,7 +184,7 @@ class _Dav:
         if s == 401:
             raise Denied("The calendar did not accept the user name and password.")
         if s in (408, 425, 429) or (s >= 500 and s not in (501, 505, 507)):
-            raise ServiceDown(f"The calendar server answered {s}.", _retry_after(r))
+            raise ServiceDown(f"The calendar server answered {s}.", _retry_after(r), undone(method, s))
         return r
 
     def _send(self, method: str, url: str, body: str | None, headers: dict[str, str]) -> httpx.Response:
@@ -198,7 +198,9 @@ class _Dav:
                 follow_redirects=False,
             )
         except httpx.HTTPError as e:
-            raise ServiceDown(f"The calendar server did not answer ({type(e).__name__}).") from None
+            raise ServiceDown(
+                f"The calendar server did not answer ({type(e).__name__}).", undone=undone(method)
+            ) from None
 
     def xml(self, method: str, url: str, body: str, depth: str = "0") -> tuple[int, Element | None, httpx.Response]:
         headers = {"Depth": depth, "Content-Type": "application/xml; charset=utf-8"}
@@ -315,6 +317,9 @@ class CalDav:
         self._self = _path(self._url).rstrip("/")
         self._home = home
         self._clock = clock
+        self.made: Callable[[str, str], None] | None = None  # see Service
+        self.used: Callable[[str], None] | None = None
+        self.deletes: Callable[[], None] | None = None
 
     def close(self) -> None:
         self._dav.close()
@@ -473,6 +478,8 @@ class CalDav:
         uid = key + ical.OUR_UID
         data = ical.write(series, uid, None, self._home(), self._clock())
         r = self._put(path, data, {"If-None-Match": "*"})
+        if r.status_code in (200, 201, 204, 412) and self.made:
+            self.made(path, "")  # 412: there is one by that name now, from a create of ours that got no answer
         if r.status_code in (200, 201, 204):
             return self._written(path, data, r)
         if remote := self.get(path):
@@ -522,6 +529,8 @@ class CalDav:
         return self._written(remote.remote_id, data, r)
 
     def delete(self, remote: Remote) -> None:
+        if self.deletes:
+            self.deletes()
         r = self._dav.request("DELETE", remote.remote_id, headers={"If-Match": remote.etag} if remote.etag else {})
         if r.status_code in (409, 412):
             if self.get(remote.remote_id) is None:  # 412 is also the answer for one that is not there

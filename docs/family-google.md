@@ -75,7 +75,7 @@ screen ([device flow][device]) is not offered for calendars.
   Google keeps a moment, so a series whose *first* date begins or ends at a time the clocks skip would be an hour later on all its dates. It is written as a series that begins one step
   earlier, with that date left out (`EXDATE`) and `COUNT` as the date it ends on; `cfa` in the private properties holds what was meant. Not tried with a real account. Where the rule has no such
   form (every other month, first on the 1st), all its dates are an hour later, here as there.
-- **Half-written events** are finished by the next read; see the top of `google.py`.
+- **Half-written events** are finished by the next read; see the top of `google.py`. The journal names, by the end of their ids, which cancelled dates are from before or left by a move; any other cancelled date is a person's and stays so.
 - **Ids.** We choose the event id from the key ([a-v and 0-9, never used twice][events]); a used one answers 409.
 - **Only what changed is sent** (PATCH, `If-Match`, `sendUpdates=none`), so guests, reminders, video links, colours, visibility, and formatted text in unchanged notes stay as they are.
 - **EXDATE** is read as a cancelled date. **RDATE** (extra dates) stays in Google but is not shown on the wall.
@@ -90,6 +90,19 @@ screen ([device flow][device]) is not offered for calendars.
 | Focus time, out of office, working location | Not read: they belong to a job |
 
 A write to one of these raises `Refused` with a sentence for people, and never reaches Google. `read_only(remote)` tells in advance.
+
+## What cannot be done
+
+**A person renames one date in the same instant in which we rename the series.** When the change of the date reaches Google after our last read and before our `PATCH`, the new name of that date is lost. All calendars are the same afterwards.
+The same goes for its place and notes, when we change that field of the series.
+
+- The `PATCH` can have one condition, the etag of the series (`If-Match`). A date of its own is another resource with another etag. Nothing in Google's pages says that making one changes the etag of the series, and there is no
+  request that takes conditions on both.
+- Google is reported to write a changed field over the exceptions' own. The answer and every later read then show our text. No request returns what was there before: `events` has no history, and `updated` only says that there was a change, which ours was too.
+- Reading once more before the `PATCH` makes the window smaller, not zero. It is one request wide already: the event is read, and the next request is the `PATCH`.
+- Naming the series' dates one by one instead would make each an exception for ever, and a later rename by a person in Google would no longer reach them.
+
+What was changed before our last read is kept (`test_a_date_renamed_before_we_read_is_kept_and_one_in_the_same_instant_is_not`). A new time for one date also survives, when we change only texts.
 
 ## Not sure about the real Google
 

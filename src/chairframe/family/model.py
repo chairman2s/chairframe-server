@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 
 class ServiceDown(Exception):
-    """Try again later: no network, a time-out, 429 or 5xx. `retry_after` in seconds when the service said so."""
+    """Try again later: no network, a time-out, 429 or 5xx. `retry_after` in seconds when the service said so.
+    `undone`: what we asked for was not done, for certain. Else it may have been, and only the answer is missing."""
 
-    def __init__(self, message: str = "", retry_after: float | None = None) -> None:
+    def __init__(self, message: str = "", retry_after: float | None = None, undone: bool = False) -> None:
         super().__init__(message)
-        self.retry_after = retry_after
+        self.retry_after, self.undone = retry_after, undone
+
+
+def undone(method: str, status: int = 0) -> bool:
+    """Whether a request that failed changed nothing: it only reads, or the service says that it did not take it up
+    (429: RFC 6585, 4; 503: RFC 9110, 15.6.4). A 500 or a 504 can come after the work was done."""
+    return method in ("GET", "PROPFIND", "REPORT") or status in (429, 503)
 
 
 class Denied(Exception):
@@ -65,6 +73,7 @@ class Remote:
     series: Series | None = None
     raw: Any = None  # as the service gave it, for writing back what we do not understand
     untouched: bool = False  # the service itself says that nothing was done to it since it was made
+    born: str = ""  # which of our creates made it: another one each time, and the same in a copy that a person makes
 
 
 @dataclass(slots=True)
@@ -77,8 +86,15 @@ class Changes:
 class Service(Protocol):
     """One linked calendar. Every method may raise ServiceDown or Denied.
 
-    A service may have an attribute `used`, a function of an id that `create` calls before it makes another event: what
-    was made with that id for this key existed, and somebody has deleted it."""
+    Functions that save something, None or set before `create` and `delete`. It calls the first two as soon as it is
+    told so, before its next request. `made`(id, `Remote.born`): the service has answered that it made this one now,
+    or that it is there from a create before.
+    `used`(id): what was made with that id for this key existed, and somebody has deleted it. `deletes`(): what was to
+    be read before a delete has been, and the next request deletes the event."""
+
+    made: Callable[[str, str], None] | None
+    used: Callable[[str], None] | None
+    deletes: Callable[[], None] | None
 
     def changes(self, token: str | None) -> Changes: ...
 

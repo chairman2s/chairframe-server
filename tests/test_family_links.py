@@ -25,18 +25,29 @@ class Refused(ServiceDown):
     """As Outlook's: there is no use in asking again."""
 
 
+class Killed(BaseException):
+    """The program ends here."""
+
+
 class Plain:
     """A calendar that does as it is told, and a network that need not. An id outlives a delete, as with a bin."""
 
-    def __init__(self, knows: bool = False) -> None:
-        self.knows = knows  # as Google: an id is used once, and what nobody has touched since it was made says so
+    def __init__(self, kind: str = "outlook") -> None:
+        """`kind`: google: an id is used once, is made of the key, and what nobody has touched since it was made says
+        so; outlook: another id each time; apple: the same file each time, and no word on which of ours it is."""
+        self.kind = kind
         self.ids: set[str] = set()
+        self.made: Any = None
         self.used: Any = None
+        self.deletes: Any = None
         self.events: dict[str, Remote] = {}
         self.bin: dict[str, Remote] = {}
         self.n = 0
         self.down = False
-        self.net = ""  # what happens to the next writes: lost (done, no answer), late (done in a while, no answer)
+        # What happens to the next writes: lost (done, no answer), late (done in a while, no answer), half (a create is
+        # done and answered, and which version it is cannot be read)
+        self.net = ""
+        self.blind = False
         self.refuses = ""  # titles with this in them
         self.unfit = self.quick = ""
         self.later: list[Any] = []
@@ -50,8 +61,9 @@ class Plain:
         return replace(r, etag=f"v{self.n}", updated=self.clock(), untouched=False)
 
     def one(self) -> str:
-        if not [r for r in self.events.values() if r.series.title != "Later"]:
-            pytest.skip("this calendar has nothing to do that to")
+        there = [r for r in self.events.values() if r.series.title != "Later"]
+        if len(there) != 1:
+            pytest.skip("this calendar has nothing to do that to" if not there else "which of the two?")
         (i,) = [i for i, r in self.events.items() if r.series.title != "Later"]
         return i
 
@@ -63,7 +75,18 @@ class Plain:
         if not self.bin:
             pytest.skip("nobody can put back what was not there")
         ((i, r),) = self.bin.items()
+        if i in self.events:
+            pytest.skip("a file of that name is there")
         self.events[i], self.bin = self.touch(r), {}
+
+    def copy(self) -> None:
+        """Our key and mark and all, as Outlook does. An event of its own."""
+        r = self.events[self.one()]
+        self.n += 1
+        i = f"id{self.n}"
+        key, born = ("", "") if self.kind != "outlook" else (r.key, r.born)
+        s = replace(r.series, title="Later")
+        self.events[i] = self.touch(replace(r, remote_id=i, uid=f"uid{i}", key=key, born=born, series=s))
 
     def edit(self, title: str) -> None:
         i = self.one()
@@ -84,12 +107,12 @@ class Plain:
             (self.later if make else self.soon).append(do)
             raise ServiceDown("no answer")
         out = do()
-        if self.net == "lost":
+        if self.net == "lost" or (self.net == "half" and not make):
             raise ServiceDown("no answer")
         return out
 
-    def _up(self) -> None:
-        if self.down:
+    def _up(self, reading: bool = False) -> None:
+        if self.down or (reading and self.blind and self.net == "half"):
             raise ServiceDown("away")
 
     def changes(self, token: str | None) -> Changes:
@@ -99,7 +122,7 @@ class Plain:
         return Changes([copy.deepcopy(r) for r in self.events.values()], "t", True)
 
     def get(self, remote_id: str) -> Remote | None:
-        self._up()
+        self._up(reading=True)
         return copy.deepcopy(self.events.get(remote_id))
 
     def fits(self, series: Series) -> str | None:
@@ -117,15 +140,23 @@ class Plain:
                 return copy.deepcopy(there[0])
             self.n += 1
             i = f"id{self.n}"
-            if self.knows:
+            if self.kind == "apple":
+                i = key
+            if self.kind == "google":
                 deleted.extend(x for x in sorted(self.ids) if x.startswith(f"{key} "))
                 i = f"{key} {len(deleted)}"
                 self.ids.add(i)
             made = self.touch(Remote(i, "", key, f"uid{i}", series=copy.deepcopy(series)))
-            self.events[i] = replace(made, untouched=self.knows)
+            self.events[i] = replace(
+                made, untouched=self.kind == "google", born="" if self.kind == "apple" else f"b{self.n}"
+            )
             return copy.deepcopy(self.events[i])
 
         out = self._write(do, make=True)
+        self.made(out.remote_id, out.born)
+        if self.net == "half":
+            self.blind = True
+            raise ServiceDown("no version")
         for i in deleted:
             self.used(i)
         return out
@@ -162,6 +193,10 @@ class Plain:
                 raise ServiceDown("no answer")
             return
         there = self._same(remote)
+        if self.net == "reads":
+            raise Killed
+        if self.deletes:
+            self.deletes()
 
         def do() -> None:
             if self.events.get(there.remote_id, there).etag == there.etag and there.remote_id in self.events:
@@ -173,8 +208,8 @@ class Plain:
 class Family(House):
     """The hub, the calendar A whose link is looked at, and another one, B."""
 
-    def __init__(self, path: Path, knows: bool = False) -> None:
-        self.a, self.b = Plain(knows), Plain()
+    def __init__(self, path: Path, kind: str = "outlook") -> None:
+        self.a, self.b = Plain(kind), Plain()
         super().__init__(path)
         for x in (self.a, self.b):
             x.clock = self.clock
@@ -260,7 +295,7 @@ def made_again(f: Family) -> None:
     f.a.delete_()
     f.edit("events", "e1", title="Changed")
     f.rounds(2)
-    assert f.a.one() not in f.a.bin and f.a.bin
+    assert (f.a.one() in f.a.bin) == (f.a.kind == "apple") and f.a.bin
 
 
 def made_again_lost(f: Family) -> None:
@@ -277,6 +312,22 @@ def made_again_late(f: Family) -> None:
     f.a.delete_()
     f.edit("events", "e1", title="Changed")
     f.a.net = "late"
+    f.step(f.link_a)
+    f.step(f.link_b)
+
+
+def half(f: Family) -> None:
+    """Made there and answered, and all that we were told is that it is there."""
+    f.a.net = "half"
+    f.make()
+    f.rounds(1)
+
+
+def made_again_half(f: Family) -> None:
+    live(f)
+    f.a.delete_()
+    f.edit("events", "e1", title="Changed")
+    f.a.net = "half"
     f.step(f.link_a)
     f.step(f.link_b)
 
@@ -357,6 +408,8 @@ STATES: dict[Any, tuple[str, str]] = {
     made_again: ("live", "event"),
     made_again_lost: ("new asked pending", "event"),
     made_again_late: ("new asked pending", "bin"),
+    half: ("live asked pending", "event"),
+    made_again_half: ("live asked pending", "event"),
     live: ("live", "event"),
     imported: ("", "event"),
     pending: ("live asked pending", "event"),
@@ -425,8 +478,27 @@ AFTER_A_DELETE = {
 }
 
 
-def expected(state: Any, acts: str, when: str, must: str, knows: bool) -> str:
-    if state in UNSEEN and acts in ("delete here", "delete B") and not knows:
+# The one that was deleted there is put back beside the one that we made in its place
+BESIDE = {
+    "restore A": LIVES,
+    "restore A | delete A": GONE,
+    "restore A | delete here": GONE,
+    "restore A | delete B": GONE,
+    "restore A + edit here": LIVES,
+    "restore A + edit B": LIVES,
+    "restore A + delete here": LIVES,
+    "restore A + delete B": LIVES,
+    "restore A + edit new": LIVES,
+    "restore A + delete new": LIVES,
+    "edit new + restore A": LIVES,
+    "edit new | restore A": LIVES,
+    "edit new | restore A | delete here": GONE,
+}
+AGAIN = {made_again, made_again_lost, made_again_late, made_again_half}
+
+
+def expected(state: Any, acts: str, when: str, must: str, kind: str) -> str:
+    if state in UNSEEN and acts in ("delete here", "delete B") and kind != "google":
         return REAPPEARS  # what we made shows up after that: someone may have deleted it there and put it back
     if (state, acts, when) == (going_late, "restore here | delete A", "after"):
         return LIVES  # the one that is deleted is one we made in its place, and have not seen
@@ -434,15 +506,24 @@ def expected(state: Any, acts: str, when: str, must: str, knows: bool) -> str:
         return LIVES
     if (state is unfit or (state, when) == (pending, "after")) and acts == "delete A | restore A | delete A":
         return LIVES  # what it has become here was never there
+    if (state, acts, when) == (made_again_lost, "restore A | delete A", "after"):
+        return LIVES  # the same: nobody has told us that the one that was put back has it now
+    if (state, when) == (made_again_half, "after") and acts.endswith(
+        ("restore A | delete here", "restore A | delete B")
+    ):
+        return LIVES if acts in BESIDE else must  # it could not be read that one was put back: the delete is older news
     return must
 
 
 CASES = [
-    (state, acts, when, expected(state, acts, when, must, knows), knows)
+    (state, acts, when, expected(state, acts, when, must, kind), kind)
     for state in STATES
-    for knows in ((False, True) if state in UNSEEN | {going_lost, going_late} else (False,))
+    for kind in (
+        ("outlook", "google", "apple") if state in UNSEEN | AGAIN | {half, going_lost, going_late} else ("outlook",)
+    )
     for (acts, must), when in itertools.product(
-        (AFTER_A_DELETE if state in DELETED else TABLE).items(), ("before", "between", "after")
+        (AFTER_A_DELETE if state in DELETED else (TABLE | BESIDE) if state in AGAIN else TABLE).items(),
+        ("before", "between", "after"),
     )
 ]
 
@@ -460,6 +541,8 @@ def do(f: Family, act: str) -> None:
             f.kept = (key, f.store.get("events", key))
             f.delete("events", key)
         elif what == "restore":
+            if f.a.blind and f.a.net and f.store.all("events"):
+                pytest.skip("nobody here knows that it is gone there")
             key, was = getattr(f, "kept", None) or ("e1", None)
             fields = ("title", "start", "end", "tz")
             f.football(key, **({x: was[x] for x in fields} if was else {}), rrule="")
@@ -468,6 +551,14 @@ def do(f: Family, act: str) -> None:
             f.edit("events", key, title="Edited here")
         return
     cal = f.a if where == "A" else f.b
+    if where == "new":
+        i = max(f.a.events, key=lambda i: int(f.a.events[i].etag[1:]), default="")
+        if not i or i in f.a.bin:
+            pytest.skip("it is not there yet")
+        f.a.events[i] = f.a.touch(replace(r := f.a.events[i], series=replace(r.series, title="Edited there")))
+        if what == "delete":
+            del f.a.events[i]
+        return
     if what == "delete":
         cal.delete_()
     elif what == "restore":
@@ -477,14 +568,14 @@ def do(f: Family, act: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("state", "acts", "when", "must", "knows"),
+    ("state", "acts", "when", "must", "kind"),
     CASES,
-    ids=[f"{s.__name__}{' known' * k}: {a} (late: {w})" for s, a, w, _, k in CASES],
+    ids=[f"{s.__name__} {k}: {a} (late: {w})" for s, a, w, _, k in CASES],
 )
-def test_what_must_happen(tmp_path: Path, state: Any, acts: str, when: str, must: str, knows: bool) -> None:
+def test_what_must_happen(tmp_path: Path, state: Any, acts: str, when: str, must: str, kind: str) -> None:
     """`when`: the network works again before, after the first thing done, or much later. What it still owes arrives
     before, or after our next look."""
-    f = Family(tmp_path, knows)
+    f = Family(tmp_path, kind)
     state(f)
     for key, fields in f.store.all("events").items():
         f.kept = (key, fields)
@@ -639,6 +730,128 @@ def test_a_date_saved_again_does_not_undo_that_it_was_cancelled(tmp_path: Path) 
         f.rounds()
 
 
+def test_a_date_with_its_own_notes_saved_again_does_not_undo_that_it_was_cancelled(tmp_path: Path) -> None:
+    f = Family(tmp_path)
+    f.football()
+    day = "2027-01-12"
+    f.store.apply("wall", [{"coll": "overrides", "key": f"e1@{day}", "set": {"notes": "Own\n\nnotes"}}], now=f.now)
+    f.rounds(2)
+    i = f.a.one()
+    f.a.events[i] = f.a.touch(
+        replace(f.a.events[i], series=replace(f.a.events[i].series, overrides={day: {"notes": "Own\nnotes"}}))
+    )
+    f.now += 10
+    f.store.apply("wall", [{"coll": "overrides", "key": f"e1@{day}", "set": {"cancelled": True}}], now=f.now)
+    f.rounds()
+    assert f.store.get("overrides", f"e1@{day}")["cancelled"] is True
+
+
+@pytest.mark.parametrize("then", ["delete", "nothing"])
+def test_a_series_whose_new_notes_arrived_and_its_dates_did_not(tmp_path: Path, then: str) -> None:
+    """The date still shows the notes the series had: against the new ones they look like its own. Nobody wrote them."""
+    f = Family(tmp_path)
+    f.football(notes="Old")
+    day = "2027-01-12"
+    f.store.apply("wall", [{"coll": "overrides", "key": f"e1@{day}", "set": {"title": "Cup"}}], now=f.now)
+    f.rounds(2)
+    i = f.a.one()
+    f.a.net = "late"
+    f.edit("events", "e1", notes="New")
+    f.step(f.link_a)
+    f.a.net = ""
+    f.a.soon.clear()
+    half = replace(f.a.events[i].series, notes="New", overrides={day: {"title": "Cup", "notes": "Old"}})
+    f.a.events[i] = f.a.touch(replace(f.a.events[i], series=half))
+    if then == "delete":
+        f.delete("events", "e1")
+    f.rounds()
+    assert len(f.store.all("events")) == len(f.a.events) == len(f.b.events) == (then == "nothing")
+    if then == "nothing":
+        assert "notes" not in f.store.get("overrides", f"e1@{day}")
+        assert f.a.events[f.a.one()].series.overrides == {day: {"title": "Cup"}}
+
+
+def test_a_series_somebody_changed_while_ours_was_on_its_way_and_the_date_that_kept_the_old_place(
+    tmp_path: Path,
+) -> None:
+    """A person gives the series another place: the date keeps the old one, as its own from now on. That is news,
+    also while a change of ours has no answer yet."""
+    f = Family(tmp_path)
+    f.football(location="Hall")
+    day, off = "2027-01-12", "2027-01-19"
+    f.store.apply("wall", [{"coll": "overrides", "key": f"e1@{day}", "set": {"title": "Cup"}}], now=f.now)
+    f.rounds(2)
+    f.a.net = "late"
+    f.store.apply("wall", [{"coll": "overrides", "key": f"e1@{off}", "set": {"cancelled": True}}], now=f.now)
+    f.step(f.link_a)
+    f.a.net = ""
+    f.a.soon.clear()
+    i = f.a.one()
+    f.a.events[i] = f.a.touch(
+        replace(
+            f.a.events[i],
+            series=replace(f.a.events[i].series, location="", overrides={day: {"title": "Cup", "location": "Hall"}}),
+        )
+    )
+    f.rounds()
+    assert f.store.get("overrides", f"e1@{day}")["location"] == "Hall"
+    assert f.store.get("events", "e1")["location"] == ""
+    assert f.store.get("overrides", f"e1@{off}")["cancelled"] is True
+
+
+def test_a_name_that_is_taken_by_another_event_is_not_what_we_made(tmp_path: Path) -> None:
+    f = Family(tmp_path)
+    live(f)
+    taken, real = f.a.one(), f.a.create
+
+    def create(key: str, series: Series) -> Remote:
+        f.a.made(taken, "")
+        raise ServiceDown("no answer")
+
+    f.a.create = create  # type: ignore[method-assign]
+    f.football("e2", title="Other")
+    f.step(f.link_a)
+    f.a.create = real  # type: ignore[method-assign]
+    f.delete("events", "e2")
+    f.rounds()
+    assert list(f.store.all("events")) == ["e1"] and len(f.a.events) == len(f.b.events) == 1
+
+
+def test_the_program_stopped_before_it_asked_for_the_delete(tmp_path: Path) -> None:
+    """It was still reading. What is there with a new version is no event that somebody put back."""
+    f = Family(tmp_path)
+    live(f)
+    f.delete("events", "e1")
+    f.a.net = "reads"
+    with pytest.raises(Killed):
+        f.step(f.link_a)
+    f.a.net = ""
+    f.open()
+    i = f.a.one()
+    f.a.events[i] = f.a.touch(f.a.events[i])
+    f.rounds()
+    assert len(f.store.all("events")) == len(f.a.events) == len(f.b.events) == 0
+
+
+@pytest.mark.parametrize(("undone", "left"), [(True, 0), (False, 1)])
+def test_a_delete_that_the_service_did_not_take_up(tmp_path: Path, undone: bool, left: int) -> None:
+    """429: it was not done, so what is there with a new version is no event that somebody put back."""
+    f = Family(tmp_path)
+    live(f)
+    f.delete("events", "e1")
+
+    def busy(remote: Remote) -> None:
+        raise ServiceDown("busy", 5.0, undone)
+
+    f.a.delete, real = busy, f.a.delete  # type: ignore[method-assign]
+    f.step(f.link_a)
+    f.a.delete = real  # type: ignore[method-assign]
+    i = f.a.one()
+    f.a.events[i] = f.a.touch(f.a.events[i])
+    f.rounds()
+    assert len(f.store.all("events")) == len(f.a.events) == len(f.b.events) == left
+
+
 def test_an_end_that_changes_no_date_does_not_undo_a_delete(tmp_path: Path) -> None:
     for n, (until, there) in enumerate((("0401", False), ("0420", True))):
         f = Family(tmp_path / str(n))
@@ -654,7 +867,7 @@ def test_an_end_that_changes_no_date_does_not_undo_a_delete(tmp_path: Path) -> N
 
 def test_what_we_learn_of_an_id_outlives_a_crash(tmp_path: Path) -> None:
     """The service tells that what we made was deleted there; then the program stops, before the next one is made."""
-    f = Family(tmp_path, knows=True)
+    f = Family(tmp_path, "google")
     asked_lost(f)
     f.a.net = ""
     f.a.delete_()
@@ -686,3 +899,121 @@ def test_a_delete_without_an_answer_when_no_version_is_known(tmp_path: Path) -> 
     f.a.net = ""
     f.rounds()
     assert len(f.store.all("events")) == len(f.a.events) == len(f.b.events) == 1
+
+
+@pytest.mark.parametrize("kind", ["outlook", "google", "apple"])
+@pytest.mark.parametrize("state", [made_again, made_again_lost, made_again_late, made_again_half, half, live])
+@pytest.mark.parametrize(("then", "must"), [("nothing", 2), ("delete A", 1), ("delete here", 1), ("edit A", 2)])
+def test_a_copy_of_ours_is_never_ours(tmp_path: Path, state: Any, kind: str, then: str, must: int) -> None:
+    f = Family(tmp_path, kind)
+    state(f)
+    f.a.net = ""
+    f.a.arrive()
+    f.rounds(2)
+    f.a.copy()
+    if then == "delete here":
+        f.delete("events", "e1")
+    else:
+        do(f, then)
+    f.rounds()
+    titles = sorted(e["title"] for e in f.store.all("events").values())
+    assert len(titles) == must and "Later" in titles
+    for cal in (f.a, f.b):
+        assert sorted(r.series.title for r in cal.events.values()) == titles
+
+
+@pytest.mark.parametrize("kind", ["outlook", "google", "apple"])
+@pytest.mark.parametrize("state", [live, half, made_again, made_again_lost, made_again_half, gone_there])
+@pytest.mark.parametrize("acts", ["edit A", "delete here + edit A", "delete A + edit here", "delete here", "nothing"])
+def test_an_event_moved_to_the_date_it_was_split_at(tmp_path: Path, state: Any, kind: str, acts: str) -> None:
+    """The other event is never touched by what happens to this one."""
+    f = Family(tmp_path, kind)
+
+    def make() -> None:
+        f.football()
+        op = {"coll": "events", "key": "e1", "split": "2027-01-26", "to": "e2", "set": {"title": "Later"}}
+        assert "error" not in f.store.apply("wall", [op])[0]
+        f.edit("events", "e1", start="2027-01-26T17:00", end="2027-01-26T18:00", rrule="")
+
+    f.make = make  # type: ignore[method-assign]
+    if state is half:
+        make()
+        f.a.net = "half"
+        f.step(f.link_a)
+    else:
+        state(f)
+    f.a.net = ""
+    f.a.blind = False
+    if state is gone_there:
+        f.a.restore()
+    else:
+        for act in acts.split(" + "):
+            f.now += 10
+            if act == "delete here":
+                f.delete("events", "e1")
+            elif act == "edit here":
+                f.edit("events", "e1", title="Edited here")
+            else:
+                do(f, act)
+    f.rounds()
+    hub = f.store.all("events")
+    assert hub["e2"]["title"] == "Later" and hub["e2"]["start"] == "2027-01-26T17:00"
+    titles = sorted(e["title"] for e in hub.values())
+    known = state in (made_again_lost,)
+    assert len(titles) == 1 + (acts != "delete here" or state is gone_there or (known and kind != "google"))
+    for cal in (f.a, f.b):
+        assert sorted(r.series.title for r in cal.events.values()) == titles
+
+
+def test_what_was_set_aside_and_goes_on_with_another_id(tmp_path: Path) -> None:
+    """Listed as set aside when the step began; before its turn came, it had been read under another id."""
+    f = Family(tmp_path)
+    live(f)
+    old = f.a.one()
+    with f.sync._tx() as db:
+        db.execute("UPDATE sync_links SET reread=1, next_at=0 WHERE account=? AND key='e1'", (f.link_a,))
+    f.a.events["other"] = f.a.touch(replace(f.a.events.pop(old), remote_id="other", born=""))
+    news = [copy.deepcopy(f.a.events["other"])]  # only what is new, and not a word of the old id
+    f.a.changes = lambda token: Changes(news, "t", False)  # type: ignore[method-assign]
+    f.step(f.link_a)
+    del f.a.changes  # type: ignore[method-assign]
+    assert "e1" in f.store.all("events")
+    f.rounds()
+    assert len(f.store.all("events")) == len(f.a.events) == len(f.b.events) == 1
+
+
+@pytest.mark.parametrize("marked", [True, False])
+def test_put_back_after_many_were_deleted_and_made_again(tmp_path: Path, marked: bool) -> None:
+    """ "Restore" makes them again there. Then a person takes the old ones out of the bin: they are the same events."""
+    f = Family(tmp_path)
+    for n in range(30):
+        f.football(f"m{n}", title=f"Event {n}", rrule="")
+    f.rounds(2)
+    was, f.a.events = f.a.events, {}
+    if not marked:  # nothing on them says that they are ours: only their ids do
+        was = {i: replace(r, key=None, born="", uid=f"other {i}") for i, r in was.items()}
+    f.rounds(1)
+    assert f.sync.accounts()[0]["state"] == "check"
+    f.sync.answer(f.link_a, "restore")
+    f.rounds(2)
+    assert len(f.a.events) == 30
+    f.a.events |= {i: f.a.touch(r) for i, r in was.items()}
+    f.rounds()
+    assert len(f.store.all("events")) == len(f.a.events) == len(f.b.events) == 30
+
+
+def test_a_copy_does_not_take_the_place_of_one_that_waits_to_be_made_again(tmp_path: Path) -> None:
+    """Deleted there, changed here into what does not fit there: there is nothing of it in A, only its copy."""
+    f = Family(tmp_path)
+    live(f)
+    old = f.a.one()
+    f.a.unfit = "Odd"
+    f.edit("events", "e1", title="Odd")
+    f.a.delete_()
+    f.rounds(2)
+    f.a.restore()
+    f.a.copy()
+    del f.a.events[old]
+    f.rounds()
+    assert sorted(e["title"] for e in f.store.all("events").values()) == ["Later", "Odd"]
+    assert [r.series.title for r in f.a.events.values()] == ["Later"]

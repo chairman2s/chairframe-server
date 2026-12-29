@@ -905,7 +905,10 @@ class Person:
         start = first["originalStartTime"]
         stamp = start["date"].replace("-", "") if "date" in start else f"{_at(start):%Y%m%dT%H%M%S}"
         rest = {k: copy.deepcopy(v) for k, v in m.items() if k not in ("etag", "updated")}
-        rest |= {"id": f"{event}_R{stamp}", "iCalUID": f"{event}_R{stamp}@google.com"}
+        new = f"{event}_R{stamp}"
+        while new in self.cal.events:  # split at that date before, and made longer since: that one is not written over
+            new += f"_R{stamp}"
+        rest |= {"id": new, "iCalUID": f"{new}@google.com"}
         rest["start"], rest["end"] = copy.deepcopy(first["start"]), copy.deepcopy(first["end"])
         last = _at(start) - timedelta(days=1 if "date" in start else 0, seconds=0 if "date" in start else 1)
         until = f"{last:%Y%m%d}" if "date" in start else f"{last:%Y%m%dT%H%M%SZ}"

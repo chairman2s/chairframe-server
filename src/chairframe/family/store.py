@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS answers (id TEXT PRIMARY KEY, at REAL NOT NULL, answe
 CREATE INDEX IF NOT EXISTS answers_at ON answers (at);
 CREATE TABLE IF NOT EXISTS splits (event TEXT NOT NULL, day TEXT NOT NULL, dest TEXT NOT NULL, PRIMARY KEY (event, day))
 WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS became (event TEXT PRIMARY KEY, dest TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS aside (
     coll, key, fields, times, rev, at, client, other, gone, created, why TEXT, PRIMARY KEY (coll, key)
 );
@@ -114,7 +115,15 @@ class Store:
         try:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute(f"PRAGMA synchronous={'FULL' if durable else 'OFF'}")
+            old = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
             db.executescript(_SCHEMA)
+            if "splits" in old and "became" not in old:  # it was not written down then: only the date says it
+                db.execute(
+                    "INSERT OR REPLACE INTO became SELECT s.event, s.dest FROM splits s JOIN records r"
+                    " ON r.coll = 'events' AND r.key = s.event AND r.gone > 0"
+                    " AND CASE WHEN json_valid(r.fields)"
+                    " THEN substr(json_extract(r.fields, '$.start'), 1, 10) END = s.day"
+                )
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'history'").fetchone():
                 _begin_history(db, clock())
             self._data: dict[str, dict[str, Record]] = {coll: {} for coll in f.FIELDS}
@@ -133,6 +142,7 @@ class Store:
             self._splits: dict[str, dict[str, str]] = {}
             for event, day, dest in db.execute("SELECT event, day, dest FROM splits"):
                 self._splits.setdefault(event, {})[day] = dest
+            self._became: dict[str, str] = dict(db.execute("SELECT event, dest FROM became"))
             rows, size = db.execute("SELECT COUNT(*), COALESCE(SUM(size), 0) FROM history").fetchone()
             self._history: tuple[int, int] = (rows, size)
         except BaseException:
@@ -307,6 +317,7 @@ class Store:
                 self._undo, self._doomed = [], False
                 self._before = (self._rev, dict(self._changed), self._history)
                 splits = {event: dict(days) for event, days in self._splits.items()}
+                became = dict(self._became)
             self._depth += 1
             try:
                 yield self._db
@@ -324,7 +335,7 @@ class Store:
                     for coll, key, was in reversed(self._undo):
                         self._put(coll, key, was)
                     self._rev, self._changed, self._history = self._before
-                    self._splits = splits
+                    self._splits, self._became = splits, became
                 raise
             finally:
                 self._depth -= 1
@@ -435,14 +446,37 @@ class Store:
         for event, day, dest in work.splits:
             self._db.execute("INSERT OR REPLACE INTO splits VALUES (?, ?, ?)", (event, day, dest))
             self._splits.setdefault(event, {})[day] = dest
+        for (coll, key), r in work.new.items():
+            if coll == "events" and not r.gone and key in self._became:  # it is there again, as itself
+                self._db.execute("DELETE FROM became WHERE event = ?", (key,))
+                del self._became[key]
+        for event, dest in work.became:
+            self.became(event, dest)
         return self._rev
 
     def became(self, event: str, dest: str) -> None:
         """A deleted event goes on as `dest`: edits of it go there from now on, putting it back too."""
         with self.transaction() as db:
-            day = self._data["events"][event].fields["start"][:10]
-            db.execute("INSERT OR REPLACE INTO splits VALUES (?, ?, ?)", (event, day, dest))
-            self._splits.setdefault(event, {})[day] = dest
+            db.execute("INSERT OR REPLACE INTO became VALUES (?, ?)", (event, dest))
+            self._became[event] = dest
+
+    def heir(self, event: str) -> str:
+        """The event a deleted one goes on as. Empty: it was only deleted, or that one is gone as well. This is written
+        down when it happens; that a deleted event and another begin on the same date says nothing."""
+        with self._lock:
+            return self._heir(event, self.record)
+
+    def _heir(self, event: str, find: Callable[[str, str], Record | None]) -> str:
+        for _ in range(100):
+            r = find("events", event)
+            if r is None:
+                return ""
+            if not r.gone:
+                return event
+            if event not in self._became:
+                return ""
+            event = self._became[event]
+        return ""
 
     def _forget(self, newest: int, now: float | None = None) -> None:
         """Takes the oldest edits out of the history: those that are KEEP_HISTORY old at `now`, or enough to be a tenth
@@ -587,7 +621,7 @@ def _begin_history(db: sqlite3.Connection, now: float) -> None:
             " ORDER BY gone, coll NOT IN ('events', 'lists'), coll, key",
             (now - KEEP_HISTORY,),
         ).fetchall()
-        divided = {row[0] for row in db.execute("SELECT DISTINCT event FROM splits")}
+        divided = {row[0] for row in db.execute("SELECT event FROM became")}
         whole = {(rev, coll, key) for rev, _, _, coll, key, _ in found if coll == "events" and key not in divided}
         rows: list[tuple[Any, ...]] = []
         for rev, at, client, coll, key, fields in found:
@@ -612,6 +646,7 @@ class _Work:
         self.rev = store._rev + 1
         self.new: dict[tuple[str, str], Record] = {}
         self.splits: list[tuple[str, str, str]] = []
+        self.became: list[tuple[str, str]] = []
         # A linked calendar is merged with what is here, and tells its dates before or after their event: what it writes
         # is not somebody's text that could get lost, and must bring back nothing by itself.
         self.merging = client.startswith("sync:")
@@ -854,8 +889,8 @@ class _Work:
 
     def follow(self, coll: str, key: str) -> str:
         """What a split has given to another event since: one date, or, when it was from the first date, all of it."""
-        if coll == "events" and key in self.store._splits and (r := self.find(coll, key)) and r.gone:
-            return self.follow_day(key, date.fromisoformat(r.fields["start"][:10]))
+        if coll == "events" and key in self.store._became:
+            return self.store._heir(key, self.find) or key
         if coll != "overrides":
             return key
         event = self.follow_day(key[:-11], date.fromisoformat(key[-10:]))
@@ -865,10 +900,13 @@ class _Work:
     def follow_day(self, event: str, on: date) -> str:
         for _ in range(100):
             r = self.find("events", event)
-            days = [d for d in self.store._splits.get(event, ()) if d <= on.isoformat()]
-            if not r or not days or (not r.gone and recur.occurs_on(r.fields, on)):
-                break
-            there = self.store._splits[event][max(days)]
+            if r and r.gone and event in self.store._became:
+                there = self.store._heir(event, self.find)
+            else:
+                days = [d for d in self.store._splits.get(event, ()) if d <= on.isoformat()]
+                if not r or not days or recur.occurs_on(r.fields, on):  # its own date, though it was deleted
+                    break
+                there = self.store._splits[event][max(days)]
             r = self.find("events", there)
             if r is None or r.gone:
                 break
@@ -922,6 +960,8 @@ class _Work:
             new = new | {"end": self.as_long(new["start"], whole)}
         self.shift(to, whole, first, new, {d: v.fields for d, v in later.items()})
         self.splits.append((key, first.isoformat(), to))
+        if first == r.start:
+            self.became.append((key, to))
 
     def set_all(self, key: str, on: date, new: dict[str, Any], base: int | None) -> None:
         """Said of one date, meant for all: start and end are what that occurrence becomes."""

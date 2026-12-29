@@ -72,7 +72,7 @@ the person logs in again.
 | Texts | sent as plain text; Outlook makes HTML of it. A body people wrote is not touched unless the notes changed. The block with the link of an online meeting stays, as Microsoft requires [10] |
 | Time zones | Windows names [11]. `Europe/Oslo` and `Europe/Berlin` are the same zone in Outlook, so the event also remembers ours |
 | A date Outlook refuses | the other dates are written, `update` raises `Refused` with Outlook's words, and `fits` repeats them. It is not asked for again until the event changes or the server restarts. Until then it is reported as it was before, not as done and not as taken away |
-| A copy a person made | carries our key too. It is remembered as a copy for as long as it is there, also when the first event is gone and made again |
+| A copy a person made | carries all our properties. `ChairFrameBorn` is another random value each time we make an event, so of those with the same one the first is ours and the others are copies. Which one was the first is remembered in the sync token, also when it is gone: a copy of a copy is no event of ours either. |
 | A series that starts in the hour the clocks skip | read in UTC, 02:30 looks like 03:30 on that date, so the time of day is taken from another date of the series |
 | Cut off in the middle | the marker described at the top of `outlook.py` |
 

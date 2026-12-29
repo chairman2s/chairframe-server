@@ -9,9 +9,11 @@ import random
 import re
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 from functools import lru_cache
 from urllib.parse import unquote
 from xml.sax.saxutils import escape
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -49,6 +51,7 @@ class FakeDav:
         self.rewrite: Callable[[ical.Component], None] = lambda calendar: None
         self.requests: list[tuple[str, str]] = []
         self.password = PASSWORD
+        self.refused: list[str] = []  # why a file was
         self.make("family", "Family")
 
     # for tests
@@ -181,6 +184,10 @@ class FakeDav:
         assert r.method == "PUT"
         text = r.content.decode()
         assert all(len(line.encode()) <= 75 for line in text.split("\r\n")), "a line is too long"
+        if why := forbidden(text):
+            self.refused.append(why)
+            space = 'xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"'
+            return httpx.Response(403, text=f"<d:error {space}><c:valid-calendar-data/></d:error>")
         uid = _uid(text)
         assert uid
         if any(h != href and _uid(t) == uid for h, (_, t) in events.items()):
@@ -283,6 +290,104 @@ class FakeDav:
             body += f"<response><href>{cal}</href><status>HTTP/1.1 507 Insufficient Storage</status></response>"
         at = rows[-1][0] if more else self.rev
         return self._multi(body + f"<sync-token>https://{PARTITION}/sync/token-{at}</sync-token>")
+
+
+_DATE, _TIME = re.compile(r"\d{8}"), re.compile(r"(\d{8}T\d{6})(Z?)")
+_ONCE = [
+    "UID",
+    "DTSTAMP",
+    "DTSTART",
+    "DTEND",
+    "DURATION",
+    "RECURRENCE-ID",
+    "CREATED",
+    "LAST-MODIFIED",
+    "SEQUENCE",
+    "SUMMARY",
+    "LOCATION",
+    "DESCRIPTION",
+    "CLASS",
+    "GEO",
+    "ORGANIZER",
+    "PRIORITY",
+    "STATUS",
+    "TRANSP",
+    "URL",
+]
+_LINE = re.compile(r'[A-Za-z0-9-]+(;[A-Za-z0-9-]+=("[^"]*"|[^";:,]+)(,("[^"]*"|[^";:,]+))*)*:')
+
+
+def forbidden(text: str) -> str:
+    """What RFC 5545 does not allow in a file, and RFC 4791 (4.1) in a calendar. Empty: nothing that we look for."""
+    try:
+        return _forbidden(text)
+    except (ValueError, KeyError) as e:
+        return f"cannot be read: {e!r}"
+
+
+def _forbidden(text: str) -> str:
+    if re.search(r"[^\r]\n|\r[^\n]", text) or not text.endswith("\r\n"):
+        return "a line does not end in CRLF (3.1)"
+    if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", text):
+        return "a control character (3.1)"
+    for line in text.replace("\r\n ", "").split("\r\n"):
+        if line and not _LINE.match(line):
+            return f"not a line of a file, or a parameter is empty (3.1, 3.2): {line[:60]}"
+    calendar = ical.parse(text)
+    if any(len(calendar.all(n)) != 1 for n in ("VERSION", "PRODID")) or calendar.get("METHOD"):
+        return "VERSION and PRODID once, and no METHOD (3.6; RFC 4791, 4.1)"
+    named = [c for c in calendar.children if c.name == "VTIMEZONE"]
+    zones = [c.text("TZID") for c in named]
+    if len(set(zones)) != len(zones) or not all(c.children for c in named):
+        return "a zone is there twice, or says nothing (3.6.5)"
+    events = [c for c in calendar.children if c.name == "VEVENT"]
+    masters = [e for e in events if not e.get("RECURRENCE-ID")]
+    which = [p.value for e in events if (p := e.get("RECURRENCE-ID"))]
+    if not events or len({e.text("UID") for e in events}) != 1 or len(masters) > 1 or len(set(which)) != len(which):
+        return "one UID, and each date once (RFC 4791, 4.1)"
+    like = masters[0].get("DTSTART") if masters else None
+    return next((why for e in events if (why := _forbidden_event(e, zones, like))), "")
+
+
+def _forbidden_event(e: ical.Component, zones: list[str], like: ical.Prop | None) -> str:
+    if any(len(e.all(n)) > 1 for n in _ONCE) or not (e.get("UID") and e.get("DTSTAMP") and e.get("DTSTART")):
+        return "a property that must be there once (3.6.1)"
+    if e.get("DTEND") and e.get("DURATION"):
+        return "both DTEND and DURATION (3.6.1)"
+    for name in ("DTSTAMP", "CREATED", "LAST-MODIFIED"):
+        if (p := e.get(name)) and not re.fullmatch(r"\d{8}T\d{6}Z", p.value):
+            return f"{name} is not in UTC (3.8.7)"
+    if (p := e.get("SEQUENCE")) and not p.value.isdigit():
+        return "SEQUENCE is not a number (3.8.7.4)"
+    times: dict[str, list[tuple[bool, datetime]]] = {}
+    for p in (p for p in e.props if p.name in ("DTSTART", "DTEND", "RECURRENCE-ID", "EXDATE", "RDATE")):
+        day, tzid = p.params.get("VALUE") == "DATE", p.params.get("TZID", "").strip('"')
+        for v in p.value.split(",") if p.params.get("VALUE") != "PERIOD" else ():
+            m = (_DATE if day else _TIME).fullmatch(v)
+            if not m or (tzid and (day or m[2])):
+                return f"{p.name}: value and form do not go together (3.2.19, 3.2.20): {p.params} {v}"
+            if tzid and tzid not in zones:
+                return f"{p.name}: the zone {tzid!r} is not in the file (3.2.19)"
+            at = datetime.strptime(m[0].rstrip("Z"), "%Y%m%d" if day else "%Y%m%dT%H%M%S")
+            zone = "UTC" if day or m[2] else ical.zone_name(tzid) or "UTC"
+            times.setdefault(p.name, []).append((day, at.replace(tzinfo=ZoneInfo(zone)).astimezone(UTC)))
+    start = times["DTSTART"][0]
+    if end := times.get("DTEND"):
+        if end[0][0] != start[0]:
+            return "DTEND is of another kind than DTSTART (3.8.2.2)"
+        if end[0][1] <= start[1]:
+            return "DTEND is not later than DTSTART (3.8.2.2)"
+    if like:
+        whole = like.params.get("VALUE") == "DATE"
+        if any(d != whole for n in ("RECURRENCE-ID", "EXDATE") for d, _ in times.get(n, ())):
+            return "a date is of another kind than the DTSTART of the series (3.8.4.4, 3.8.5.1)"
+    for p in e.all("RRULE"):
+        rule = dict(x.split("=", 1) for x in p.value.upper().split(";"))
+        if "COUNT" in rule and "UNTIL" in rule:
+            return "both COUNT and UNTIL (3.3.10)"
+        if "UNTIL" in rule and not re.fullmatch(r"\d{8}" if start[0] else r"\d{8}T\d{6}Z", rule["UNTIL"]):
+            return "UNTIL is of another kind than DTSTART (3.3.10)"
+    return ""
 
 
 def ics(text: str) -> str:

@@ -590,3 +590,42 @@ def test_quick_enough(make):
     began = time.thread_time()  # not the time others take
     s.apply("c", [random_op(rng, n) for n in range(5000)])
     assert time.thread_time() - began < 5
+
+
+def split_and_moved(s):
+    """`e` gives its dates from 2026-12-15 to `late`, and is moved to that very date later."""
+    weekly(s)
+    ok(s, "events", "e", split="2026-12-15", to="late", set={"title": "Late"})
+    ok(s, "events", "e", set={"start": "2026-12-15T17:00", "end": "2026-12-15T18:30", "rrule": ""})
+
+
+def test_an_event_that_was_deleted_on_the_date_of_an_old_split_has_become_nothing(make, store):
+    split_and_moved(store)
+    base = store.rev
+    ok(store, "events", "e", delete=True)
+    assert store.heir("e") == "" and store.heir("late") == "late"
+    ok(store, "events", "e", client="phone", base=base, set={"notes": "Cake"})
+    assert store.get("events", "e")["notes"] == "Cake" and not store.get("events", "late").get("notes")
+
+
+def test_a_split_from_the_first_date_is_remembered_as_such(make, store):
+    weekly(store)
+    ok(store, "events", "e", split="2026-12-01", to="new", set={"title": "New"})
+    store.close()
+    s = make()
+    assert s.heir("e") == "new"
+    ok(s, "events", "e", set={"notes": "Cake"})
+    assert s.get("events", "new")["notes"] == "Cake" and s.get("events", "e") is None
+
+
+def test_splits_from_before_it_was_written_down(make, store):
+    weekly(store)
+    ok(store, "events", "e", split="2026-12-01", to="new", set={"title": "New"})
+    weekly(store, "other")
+    ok(store, "events", "other", split="2026-12-15", to="later", set={"title": "Later"})
+    ok(store, "events", "other", delete=True)
+    with store.transaction() as db:
+        db.execute("DROP TABLE became")
+    store.close()
+    s = make()
+    assert (s.heir("e"), s.heir("other")) == ("new", "")

@@ -1233,3 +1233,68 @@ def test_the_nights_the_clocks_change(fake, rrule):
         requests = len(fake.requests)
         o.update(r, outward(want))
         assert not any(m != "GET" for m, _ in fake.requests[requests:])
+
+
+def test_a_create_is_told_before_its_dates_are_written(fake):
+    o, told = link(fake), []
+    o.made = lambda i, born: told.append((i, born, len(fake.live()), fake.requests[-1][0]))
+    made = o.create("e1", WEEKLY)
+    assert [t[0] for t in told] == [made.remote_id] and told[0][1] and told[0][3] == "POST"
+    assert o.get(made.remote_id).born == told[0][1]
+
+
+def test_a_copy_of_a_copy_is_no_event_of_ours(fake):
+    """Not in the list, and not when the key is looked for: the first one is long gone."""
+    o = link(fake)
+    made = o.create("e1", WEEKLY)
+    copy = fake.person_copies(made.remote_id)
+    token = o.changes(None).token
+    fake.person_deletes(made.remote_id)
+    token = o.changes(token).token
+    fake.time += 60
+    second = fake.person_copies(copy.id)
+    o = link(fake)
+    c = o.changes(token)
+    assert {r.remote_id: (r.key, r.born) for r in c.items} == {second.id: (None, "")}
+    third = fake.person_copies(second.id)
+    assert o.create("e1", WEEKLY).remote_id not in (copy.id, second.id, third.id)
+
+
+def test_two_that_we_made_are_both_ours(fake):
+    o = link(fake)
+    first = o.create("e1", WEEKLY)
+    o.changes(None)
+    fake.events[first.remote_id].calendar = "deleted"
+    second = o.create("e1", WEEKLY)
+    fake.events[first.remote_id].calendar = "cal-main"
+    got = {r.remote_id: (r.key, r.born) for r in o.changes(None).items}
+    assert {k for k, _ in got.values()} == {"e1"} and len({b for _, b in got.values()}) == 2 and second.remote_id in got
+
+
+def test_a_copy_that_we_first_see_when_the_first_one_is_gone(fake):
+    o = link(fake)
+    made = o.create("e1", WEEKLY)
+    token = o.changes(None).token
+    copy = fake.person_copies(made.remote_id)
+    fake.person_deletes(made.remote_id)
+    got = {r.remote_id: r.key for r in link(fake).changes(token).items if not r.deleted}
+    assert got == {copy.id: None}
+
+
+@pytest.mark.parametrize(("kind", "undone"), [("429", True), ("503", True), ("timeout", False)])
+def test_whether_a_delete_may_have_been_done(fake, kind, undone):
+    o = link(fake)
+    made = o.create("e1", WEEKLY)
+    fake.faults = [Fault(kind, method="DELETE")] * 9
+    with pytest.raises(ServiceDown) as e:
+        o.delete(made)
+    assert e.value.undone == undone
+
+
+def test_a_delete_is_told_of_after_all_that_is_read_first(fake):
+    o = link(fake)
+    made, told = o.create("e1", WEEKLY), []
+    o.deletes = lambda: told.append(fake.requests[-1][0])
+    before = len(fake.requests)
+    o.delete(made)
+    assert [r[0] for r in fake.requests[before:]].index("DELETE") == 1 and told == ["GET"]

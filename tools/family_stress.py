@@ -181,9 +181,11 @@ def spans(rule: str, start: str, end: str, tz: str, first_counts: bool, shown: s
     `shown`: as a calendar service may have it. "alone": the start and the end of a date are each that time of day, so
     a start that is skipped is later without its end. Neither Google nor Microsoft says so, or anything else.
     "exact": a calendar file. DTSTART and DTEND are each a moment (RFC 5545, 3.3.5), and "the same exact duration will
-    apply to all the members" (3.8.5.3). A skipped start is a date like the others (3.3.10 with erratum 4271)."""
+    apply to all the members" (3.8.5.3); "exact 60" says how many minutes (DURATION). A skipped start is a
+    date like the others (3.3.10 with erratum 4271)."""
     out = {}
-    long = absolute(end, tz) - absolute(start, tz) if shown == "exact" and len(start) > 10 else -1
+    long = absolute(end, tz) - absolute(start, tz) if shown.startswith("exact") and len(start) > 10 else -1
+    long = int(shown[6:]) if shown.startswith("exact ") else long
     for d in pattern(rule, start, tz, first_counts):
         a, b = on_date(start, end, d)
         if long >= 0:
@@ -534,7 +536,22 @@ def read_ics(i: str, text: str) -> Ev:
     def texts(c: dict[str, Any]) -> tuple[str, ...]:
         return tuple(_unescape(c.get(n, [("", "")])[0][1]) for n in ("SUMMARY", "LOCATION", "DESCRIPTION"))
 
+    def minutes(c: dict[str, Any]) -> int:
+        m = re.fullmatch(
+            r"\+?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:0+S)?)?", c.get("DURATION", [("", "P0D")])[0][1]
+        )
+        assert m, text
+        w, d, h, n = (int(x or 0) for x in m.groups())
+        return ((w * 7 + d) * 24 + h) * 60 + n
+
     def when(c: dict[str, Any], name: str, tz: str) -> str:
+        if name == "DTEND" and name not in c:  # it ends when it starts, or with its day (RFC 5545, 3.6.1)
+            at, n = when(c, "DTSTART", tz), minutes(c)
+            if len(at) == 10:
+                return (date.fromisoformat(at) + (timedelta(minutes=n) or DAY)).isoformat()
+            if "RRULE" in c:
+                return plus(at, timedelta(minutes=n))
+            return in_zone(datetime.fromtimestamp((absolute(at, tz) + n) * 60, UTC), tz)
         at, zone = _ics_when(*c[name][0])
         return convert(at if "RRULE" in c else settled(at, zone), zone, tz) if zone else at
 
@@ -542,7 +559,7 @@ def read_ics(i: str, text: str) -> Ev:
     tz = tz or HOME
     start = start if "RRULE" in m or len(start) == 10 else settled(start, tz)
     e = Ev(i, *texts(m), start, when(m, "DTEND", tz), tz, m["RRULE"][0][1] if "RRULE" in m else "",
-           way="exact")  # fmt: skip
+           way=f"exact {minutes(m)}" if "DURATION" in m and len(start) > 10 else "exact")  # fmt: skip
     if not e.rule:
         assert len(all_) == 1, text
         return e
@@ -571,6 +588,157 @@ def read_ics(i: str, text: str) -> Ev:
         elif d[:10] <= LAST.isoformat():
             e.strays.append(x)
     return e
+
+
+_ONCE = {"UID", "DTSTAMP", "DTSTART", "DTEND", "DURATION", "RECURRENCE-ID", "CREATED", "LAST-MODIFIED", "SUMMARY",
+         "DESCRIPTION", "LOCATION", "SEQUENCE", "STATUS", "TRANSP", "CLASS", "ORGANIZER", "PRIORITY", "URL", "GEO",
+         "RRULE"}  # fmt: skip
+_PARTS = {"FREQ": r"DAILY|WEEKLY|MONTHLY|YEARLY", "UNTIL": r"\d{8}(T\d{6}Z?)?", "COUNT": r"[1-9]\d*",
+          "INTERVAL": r"[1-9]\d*", "WKST": r"MO|TU|WE|TH|FR|SA|SU", "BYMONTH": r"(1[0-2]|[1-9])(,(1[0-2]|[1-9]))*",
+          "BYDAY": r"([+-]?\d{1,2})?(MO|TU|WE|TH|FR|SA|SU)(,([+-]?\d{1,2})?(MO|TU|WE|TH|FR|SA|SU))*",
+          "BYMONTHDAY": r"[+-]?[1-9]\d?(,[+-]?[1-9]\d?)*", "BYSETPOS": r"[+-]?[1-9]\d*(,[+-]?[1-9]\d*)*",
+          "BYYEARDAY": r"[+-]?[1-9]\d*(,[+-]?[1-9]\d*)*", "BYWEEKNO": r"[+-]?[1-9]\d?(,[+-]?[1-9]\d?)*"}  # fmt: skip
+
+
+def invalid(text: str) -> Counter[str]:
+    """What RFC 5545 (and RFC 4791, 4.1: one event to a file) says must not be in a file with an event, in words
+    without its values. What it only says should not be is left out: long lines, a start that its rule is not on."""
+    out: Counter[str] = Counter()
+    if not text:
+        return out
+    if re.search(r"(?<!\r)\n|\r(?!\n)", text):
+        out["a line does not end with CRLF (3.1)"] += 1
+    if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", text):
+        out["a control character (3.1)"] += 1
+    root: tuple[str, list[Any], list[Any]] = ("", [], [])
+    stack, zones = [root], Counter[str]()
+    for line in re.sub(r"\r?\n[ \t]", "", text).splitlines() if text.endswith("\n") else [""]:
+        m = re.fullmatch(
+            r"([A-Za-z0-9-]+)((?:;[A-Za-z0-9-]+=(?:\"[^\"]*\"|[^\";:,]*)(?:,(?:\"[^\"]*\"|[^\";:,]*))*)*):(.*)", line
+        )
+        if not m:
+            out["a line that is no property (3.1)"] += 1
+            continue
+        name, value = m[1].upper(), m[3]
+        given = [x.partition("=") for x in re.findall(r';((?:"[^"]*"|[^";])+)', m[2])]
+        params = {k.upper(): v.strip('"') for k, _, v in given}
+        if name == "BEGIN":
+            new: tuple[str, list[Any], list[Any]] = (value.upper(), [], [])
+            stack[-1][2].append(new)
+            stack.append(new)
+        elif name == "END":
+            if len(stack) == 1 or stack.pop()[0] != value.upper():
+                out["BEGIN and END do not match (3.4)"] += 1
+                return out
+        else:
+            stack[-1][1].append((name, params, value))
+    if len(stack) != 1 or root[1] or [c[0] for c in root[2]] != ["VCALENDAR"]:
+        out["not one VCALENDAR (3.4)"] += 1
+        return out
+    _, props, parts = root[2][0]
+    for name in ("VERSION", "PRODID"):
+        if sum(p[0] == name for p in props) != 1:
+            out[f"not one {name} (3.6)"] += 1
+    if any(p[0] == "METHOD" for p in props):
+        out["METHOD in a file of a calendar (RFC 4791, 4.1)"] += 1
+    for kind, own, inner in parts:
+        if kind != "VTIMEZONE":
+            continue
+        zones.update([p[2] for p in own if p[0] == "TZID"] or [""])
+        good = bool(inner) and all(
+            c[0] in ("STANDARD", "DAYLIGHT")
+            and [len([p for p in c[1] if p[0] == n]) for n in ("DTSTART", "TZOFFSETTO", "TZOFFSETFROM")] == [1, 1, 1]
+            and all(re.fullmatch(r"\d{8}T\d{6}", p[2]) and "TZID" not in p[1] for p in c[1] if p[0] == "DTSTART")
+            and all(re.fullmatch(r"[+-]\d{4}(\d\d)?", p[2]) for p in c[1] if p[0].startswith("TZOFFSET"))
+            for c in inner
+        )
+        out["a VTIMEZONE that says too little (3.6.5)"] += not good
+    out["a zone is defined twice, or without a name (3.6.5)"] += any(n > 1 or not z for z, n in zones.items())
+    events = [c for c in parts if c[0] == "VEVENT"]
+    if not events:
+        out["no event"] += 1
+    out["events with other UIDs (RFC 4791, 4.1)"] += len({p[2] for c in events for p in c[1] if p[0] == "UID"}) > 1
+    main = next((c for c in events if all(p[0] != "RECURRENCE-ID" for p in c[1])), None)
+    first = next((_kind(p) for p in main[1] if p[0] == "DTSTART"), "") if main else ""
+    ids = Counter(_ics_when(";TZID=" + p[1].get("TZID", ""), p[2]) for c in events for p in c[1]
+                  if p[0] == "RECURRENCE-ID" and _kind(p))  # fmt: skip
+    out["one date twice (3.8.4.4)"] += any(n > 1 for n in ids.values())
+    out["the event itself twice"] += sum(all(p[0] != "RECURRENCE-ID" for p in c[1]) for c in events) > 1
+    for _, own, _ in events:
+        n = Counter(p[0] for p in own)
+        got = {p[0]: p for p in own}
+        for name in _ONCE:
+            out[f"{name} twice (3.6.1)"] += n[name] > 1
+        for name in ("UID", "DTSTAMP", "DTSTART"):
+            out[f"no {name} (3.6.1)"] += not n[name]
+        out["DTEND and DURATION (3.6.1)"] += bool(n["DTEND"] and n["DURATION"])
+        for p in own:
+            name, params, value = p
+            if name in ("SUMMARY", "DESCRIPTION", "LOCATION", "UID"):
+                rest = re.sub(r"\\[\\;,nN]", "", value)
+                out[f"{name}: a character that is not escaped (3.3.11)"] += bool(re.search(r"[\\;,]", rest))
+            elif name in ("DTSTAMP", "CREATED", "LAST-MODIFIED"):
+                out[f"{name} is not in UTC (3.8.7)"] += not re.fullmatch(r"\d{8}T\d{6}Z", value)
+            elif name == "SEQUENCE":
+                out["SEQUENCE is no number (3.8.7.4)"] += not value.isdigit()
+            elif name in ("DTSTART", "DTEND", "RECURRENCE-ID", "EXDATE", "RDATE"):
+                kind = _kind(p)
+                if "TZID" in params and not params["TZID"]:
+                    out[f"{name}: TZID is empty (3.2.19)"] += 1
+                elif not kind:
+                    out[f"{name}: not a time as it is said to be (3.3.4, 3.3.5)"] += 1
+                elif "TZID" in params and params["TZID"] not in zones:
+                    out[f"{name}: its zone is not in the file (3.2.19)"] += 1
+                if name in ("RECURRENCE-ID", "EXDATE") and kind and first and (kind == "date") != (first == "date"):
+                    out[f"{name}: a date and a time (3.8.4.4)"] += 1
+        a, b = got.get("DTSTART"), got.get("DTEND")
+        if a and b and (ka := _kind(a)) and (kb := _kind(b)):
+            if (ka == "date") != (kb == "date"):
+                out["DTEND: a date and a time (3.8.2.2)"] += 1
+            elif (ka == "local") != (kb == "local"):
+                out["DTEND: one of the two has no zone (3.8.2.2)"] += 1
+            else:
+                known = all(p[1].get("TZID", "UTC") for p in (a, b))
+                out["DTEND is not later than DTSTART (3.8.2.2)"] += known and _instant(b) <= _instant(a)
+        if rule := got.get("RRULE"):
+            said = [x.partition("=")[::2] for x in rule[2].split(";")]
+            r = dict(said)
+            bad = len(r) != len(said) or "FREQ" not in r or {"UNTIL", "COUNT"} <= r.keys()
+            bad = bad or any(k not in _PARTS or not re.fullmatch(_PARTS[k], v) for k, v in said)
+            bad = bad or ("BYSETPOS" in r and not any(k.startswith("BY") and k != "BYSETPOS" for k in r))
+            bad = bad or (bool(re.search(r"\d", r.get("BYDAY", ""))) and r["FREQ"] not in ("MONTHLY", "YEARLY"))
+            out["RRULE: not a rule (3.3.10)"] += bad
+            if a and "UNTIL" in r and (k := _kind(a)):
+                form = {"date": r"\d{8}", "local": r"\d{8}T\d{6}"}.get(k, r"\d{8}T\d{6}Z")
+                out["RRULE: UNTIL is not as the start is (3.3.10)"] += not re.fullmatch(form, r["UNTIL"])
+    return +out
+
+
+def _kind(p: tuple[str, dict[str, str], str]) -> str:
+    """Of a time: "date", "utc", "zone" or "local". Empty: it is none of them."""
+    _, params, value = p
+    as_, kinds = params.get("VALUE", "DATE-TIME"), set()
+    for v in value.split(","):
+        try:
+            datetime.strptime(v.removesuffix("Z"), "%Y%m%dT%H%M%S" if "T" in v else "%Y%m%d")
+        except ValueError:
+            return ""
+        z, zone = v.endswith("Z"), "TZID" in params
+        good = not (z and zone) if "T" in v else not (z or zone)
+        if not good or as_ != ("DATE-TIME" if "T" in v else "DATE"):
+            return ""
+        kinds.add("date" if "T" not in v else "utc" if z else "zone" if zone else "local")
+    return kinds.pop() if len(kinds) == 1 else ""
+
+
+def _instant(p: tuple[str, dict[str, str], str]) -> datetime:
+    """A time that comes twice is the first (3.3.5)."""
+    v, zone = p[2], p[1].get("TZID", "")
+    at = datetime.strptime(v.removesuffix("Z"), "%Y%m%dT%H%M%S" if "T" in v else "%Y%m%d")
+    try:
+        return at.replace(tzinfo=ZoneInfo(zone) if zone else UTC).astimezone(UTC)
+    except (ValueError, KeyError, OSError):  # a zone by a name of its own, or an empty one
+        return at.replace(tzinfo=UTC)
 
 
 def write_ics(e: Ev, uid: str, now: float, extra: str = "") -> str:
@@ -921,7 +1089,13 @@ class There:
         before = {i: self.one(i) for i in ids}
         made = do()
         after = {i: self.one(i) for i in [*ids, *([made] if made else [])]}
-        self.h.oracle.note(self.name, before, after)
+        o, back = self.h.oracle, [e.mark for i, e in after.items() if e and not before.get(i)]
+        for mark in back:
+            dead = o.deleted.get(mark)
+            read = min(self.h.read_at.get(s, -1) for s in self.h.services)  # else a delete may be news that is older
+            if dead and dead[-1][0] <= read and mark not in self.h.here():
+                o.put_back[mark] = self.name, o.n + 1
+        o.note(self.name, before, after)
 
     def new(self) -> Ev:
         start, end = self.m.span()
@@ -1327,6 +1501,7 @@ class Oracle:
         self.loose: set[tuple[str, str]] = set()
         self.echoes: set[tuple[str, str]] = set()  # a date that shows what it did, the series being changed
         self.touched: set[str] = set()  # saved without a change, which a service takes for one
+        self.put_back: dict[str, tuple[str, int]] = {}  # in a calendar where the program had read that it was gone
         self.moved: dict[str, str] = {}  # what came out of a split -> what was split
         self.unguarded: dict[str, int] = {}  # deleted by us, and If-Match not looked at -> what we knew
 
@@ -1407,7 +1582,13 @@ class Oracle:
             dead, there = self.deleted.get(mark, []), mark in hub
             if mark in self.moved.values() and dead:  # a split at the first date: the event goes on under another name
                 continue
-            if not dead:
+            where, put = self.put_back.get(mark, ("", 0))
+            if where and not there and all(n < put for n, *_ in dead):
+                if mark in self.unguarded:
+                    self.limits["what was put back in Outlook was lost to our delete, without If-Match"] += 1
+                else:
+                    out.append(("lost", mark, f"put back in {where} after it was gone, and nobody deleted it since"))
+            elif not dead:
                 if not there:
                     out.append(("lost", mark, "nobody deleted it"))
                     continue
@@ -1752,7 +1933,13 @@ class Trouble(httpx.BaseTransport):
         sent = request.extensions.get("sent")
         had = set(self.h.outlook.events) if sent and self.name == "outlook" else set()
         if self.name != "outlook":
+            path = unquote(request.url.path)
+            was = self.h.apple.events().get(path, ("", ""))[1] if request.method == "PUT" else ""
             answer = self.inner.handle_request(q)
+            if self.name == "apple" and request.method == "PUT":  # also one that is refused for it
+                text = request.content.decode()
+                m = re.search(r"^SUMMARY[^:]*:(#\d+)", text, re.M)
+                self.h.invalid += [(m[1] if m else "?", x) for x in (invalid(text) - invalid(was)).elements()]
             if sent:
                 self.arrived(sent, answer, had)
             return answer
@@ -1796,7 +1983,9 @@ class House:
         self.faults: Counter[str] = Counter()
         self.counts: Counter[str] = Counter()
         self.unfit: Counter[str] = Counter()
+        self.read_at: dict[str, int] = {}  # how many edits there had been when all of a calendar was last read
         self.differ: Counter[str] = Counter()  # not the same everywhere, for a known reason
+        self.invalid: list[tuple[str, str]] = []  # what is wrong with the files that the program sent to Apple
         self.reappeared: list[list[str]] = []  # deleted, and here again after a write of ours without an answer
         self.kept = 0  # what the program says of that; only to be shown beside it
         self.skew = {"apple": r.choice((0.0, 0.0, -40.0, 90.0))}
@@ -1855,9 +2044,11 @@ class House:
             outer = self.store._depth == 0 and self.trouble > 0
             self.kill(outer)
             with real() as db:
+                before = db.total_changes
                 yield db
+                wrote = db.total_changes != before
                 self.kill(outer)
-            if self.store._depth == 0 and self.by and self.by[-1]:
+            if wrote and self.store._depth == 0 and self.by and self.by[-1]:  # one that only read saved nothing
                 self.ways[self.by[-1]].written()
             self.kill(outer)
 
@@ -2053,6 +2244,7 @@ class House:
         self.active.append(name)
         self.by.append(name)
         self.counts["steps"] += 1
+        began = self.oracle.n
         self.tell(f"STEP {name}")
         try:
             report = self.sync.step(self.accounts[name])
@@ -2063,6 +2255,8 @@ class House:
         self.active.remove(name)
         self.by.pop()
         self.ways[name].ended(well=report.state == "ok")
+        if report.state == "ok":
+            self.read_at[name] = began
         self.kept += report.kept
         if report.state == "check":
             self.counts["asked about many deletions"] += 1
@@ -2166,8 +2360,8 @@ class House:
                         ("apple", lambda: read_apple(self.apple))):  # fmt: skip
             if s in self.services:
                 wrong += self.compare(s, hub, read())
-        for _, text in self.apple.events().values() if "apple" in self.services else ():
-            self.differ["apple: a time in a file without its zone, TZID is empty (files)"] += "TZID=:" in text
+        wrong += [("invalid file", mark, words) for (mark, words) in dict.fromkeys(self.invalid)]
+        self.invalid.clear()
         wrong += self.look_at_wall(hub)
         by_mark = {e.mark: e for e in hub}
         with store.transaction() as db:

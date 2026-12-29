@@ -3,6 +3,7 @@
 import base64
 import contextlib
 import hashlib
+import itertools
 import json
 import os
 import random
@@ -757,6 +758,28 @@ def test_cut_off_anywhere(kind, after):
             raise AssertionError("never got through")
 
 
+@pytest.mark.parametrize("moves", [False, True])
+def test_a_date_cancelled_while_ours_was_half_written(moves):
+    """There are cancelled dates from a time when the series was at another hour. That one more is cancelled now is
+    a person's doing all the same."""
+    for mode, done in itertools.product(MODES, range(1, 7)):
+        fake = FakeGoogle(rewrites=mode)
+        cal = link(fake)
+        made = cal.create("e1", weekly(overrides={"2027-01-12": {"cancelled": True}, "2027-01-26": {"title": "Own"}}))
+        made = cal.update(made, weekly(start="2027-01-05T19:00", overrides={"2027-01-26": {"title": "Own"}}))
+        made = cal.get(made.remote_id)
+        more = {"start": "2027-01-05T18:00"} if moves else {"start": "2027-01-05T19:00", "title": "New"}
+        fake.fail("", done)
+        fake.fail("timeout_before", 9)
+        with contextlib.suppress(ServiceDown):
+            cal.update(made, weekly(**more, overrides={"2027-01-26": {"title": "Own"}}))
+        fake._faults.clear()
+        fake.person.delete_date(made.remote_id, "2027-02-02")
+        there = link(fake).get(made.remote_id).series
+        assert there.overrides["2027-02-02"] == {"cancelled": True}, (mode, done)
+        assert "2027-01-12" not in there.overrides, (mode, done)
+
+
 @pytest.mark.parametrize("edit", ["title", "delete", "all", "drag"])
 def test_a_person_in_the_middle(edit):
     """Somebody changes a date between two of our requests: it is found and not written over."""
@@ -1116,3 +1139,71 @@ def test_where_the_relay_page_sends_people(one, login):
         assert f"{parts.scheme}://{parts.netloc}" == home.replace(":80", "" if home.endswith(":80") else ":80")
         assert parts.path == g.RETURN_PATH and dict(parse_qsl(parts.query)) == {"code": "4/a&b", "state": s}
     assert out[len(good) :] == [None] * len(wrong)
+
+
+def test_a_create_is_told_before_anything_else_is_asked(one):
+    cal, told = link(one), []
+    cal.made = lambda i, born: told.append((i, born, one.requests[-1][0]))
+    made = cal.create("e1", weekly(overrides={"2027-01-12": {"cancelled": True}}))
+    assert told == [(made.remote_id, made.remote_id, "POST")] and made.born == made.remote_id
+
+
+def test_a_time_on_one_date_of_an_all_day_series_is_by_the_clocks_of_the_home():
+    fake = FakeGoogle(tz="America/New_York")
+    home = lambda: g.GoogleCalendar(  # noqa: E731
+        Token(), "primary", client=httpx.Client(transport=fake.transport()), sleep=lambda _: None, tz="Europe/Oslo"
+    )
+    own = {"2027-01-12": {"start": "2027-01-12T09:00", "end": "2027-01-12T10:00"}}
+    made = home().create("e1", event(start="2027-01-05", end="2027-01-06", rrule="FREQ=WEEKLY", overrides=own))
+    assert home().get(made.remote_id).series.overrides == own
+    (there,) = (e for e in fake.person.cal.events.values() if e.get("recurringEventId"))
+    assert there["start"]["dateTime"].startswith("2027-01-12T09:00:00+01:00")
+
+
+def test_a_date_renamed_before_we_read_is_kept_and_one_in_the_same_instant_is_not(one):
+    """docs/family-google.md, What cannot be done: between our read and our PATCH a new title of one date is lost."""
+    cal = link(one)
+    made = cal.create("e1", weekly())
+    one.person.edit_date(made.remote_id, "2027-01-12", summary="Party")
+    now = cal.get(made.remote_id)
+    assert now.etag != made.etag and now.series.overrides == {"2027-01-12": {"title": "Party"}}
+    with pytest.raises(Changed):
+        cal.update(made, replace(made.series, title="Supper"))
+    renamed = []
+
+    def just_then(method, _):
+        if method == "PATCH" and not renamed:
+            renamed.append(1)
+            one.person.edit_date(made.remote_id, "2027-01-19", summary="Cinema")
+
+    one.fault = just_then
+    cal.update(now, replace(now.series, title="Supper"))
+    assert "Cinema" not in {t for _, _, t, _, _ in one.shown("2027-01-01", "2027-02-01")}
+
+
+@pytest.mark.parametrize(("kind", "undone"), [("429", True), ("503", True), ("timeout_after", False)])
+def test_whether_a_delete_may_have_been_done(one, kind, undone):
+    cal = link(one)
+    made = cal.create("e1", event())
+    one.fault = lambda method, _: kind if method == "DELETE" else None
+    with pytest.raises(ServiceDown) as e:
+        cal.delete(made)
+    assert e.value.undone == undone
+
+
+def test_a_delete_is_told_of_after_all_that_is_read_first(one):
+    cal = link(one)
+    made, told = cal.create("e1", weekly()), []
+    cal.deletes = lambda: told.append(one.requests[-1][0])
+    before = len(one.requests)
+    cal.delete(made)
+    assert [r[0] for r in one.requests[before:]][-1] == "DELETE" and told == ["GET"]
+
+
+def test_two_splits_at_one_date_are_two_events(one):
+    """In the pretend Google; the real one will not write over an event either, whatever id it gives."""
+    i = one.person.add("Class", "2027-01-05", "2027-01-06", recurrence=["RRULE:FREQ=WEEKLY"])
+    first = one.person.edit_following(i, "2027-01-19", summary="First")
+    one.person.edit(i, recurrence=["RRULE:FREQ=WEEKLY"])
+    second = one.person.edit_following(i, "2027-01-19", summary="Second")
+    assert first != second and one.person.cal.events[first]["summary"] == "First"

@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
 import pytest
-from family_fakes.caldav_fake import ics
+from family_fakes.caldav_fake import forbidden, ics
 from family_fakes.nights import moments, nights
 
 from chairframe.family import ical
@@ -215,7 +215,6 @@ def test_a_zone_nobody_knows_is_told_by_its_offsets() -> None:
         ("DTSTART:20270105T160000Z\nDTEND:20270105T170000Z", "2027-01-05T16:00", "2027-01-05T17:00", "UTC"),
         ("DTSTART:20270105T160000\nDTEND:20270105T170059", "2027-01-05T16:00", "2027-01-05T17:00", HOME),
         ("DTSTART;VALUE=DATE:20270105", "2027-01-05", "2027-01-06", ""),
-        ("DTSTART;VALUE=DATE:20270105\nDTEND;VALUE=DATE:20270105", "2027-01-05", "2027-01-06", ""),
         ("DTSTART;VALUE=DATE:20270105\nDURATION:P3D", "2027-01-05", "2027-01-08", ""),
         ("DTSTART:20270105T160000", "2027-01-05T16:00", "2027-01-05T16:00", HOME),
         # The night the clocks go forward: a day is a day on the clock, 24 hours are not
@@ -428,3 +427,108 @@ def test_a_date_of_a_series_at_a_skipped_time() -> None:
     assert canon(now, HOME) == canon(s, HOME)
     assert "DTSTART;TZID=Europe/Oslo:20270328T033000" in text and "DTEND;TZID=Europe/Oslo:20270328T041500" in text
     assert ical.write(outward(now), "u1", text, HOME, NOW) == text
+
+
+SCHOOL = Series(title="School", start="2027-10-25", end="2027-10-26", all_day=True, rrule="FREQ=DAILY;COUNT=20")
+
+
+@pytest.mark.parametrize("second", [[], ["end"], ["start", "end"]])
+def test_a_time_on_one_date_of_an_all_day_series(second: list[str]) -> None:
+    """By the clocks of the home, and in the repeated hour it says which of the two."""
+    own = {"start": "2027-10-31T02:15", "end": "2027-10-31T02:45"}
+    if second == ["end"]:
+        own["start"] = "2027-10-31T01:15"
+    s = replace(SCHOOL, overrides={"2027-10-31": {**own, **({"second": second} if second else {})}})
+    c = canon(s, HOME)
+    assert c and c.overrides == s.overrides
+    _, text = back(s)
+    assert (forbidden(text) == "" and "TZID=:" not in text and "TZID=Europe/Oslo" in text) or second == ["start", "end"]
+    assert ical.write(outward(read(text)), "u1", text, HOME, NOW) == text
+
+
+def test_a_time_in_another_zone_on_one_date_of_an_all_day_series() -> None:
+    _, text = back(replace(SCHOOL, overrides={"2027-11-02": {"start": "2027-11-02T09:00", "end": "2027-11-02T10:00"}}))
+    text = text.replace("TZID=Europe/Oslo:20271102T", "TZID=Europe/London:20271102T").replace(
+        "TZID:Europe/Oslo", "TZID:Europe/London"
+    )
+    assert read(text).overrides["2027-11-02"]["start"] == "2027-11-02T10:00"
+
+
+def test_an_event_without_a_length_has_no_end() -> None:
+    """DTEND must be later than DTSTART (RFC 5545, 3.8.2.2); without one it ends when it starts (3.6.1)."""
+    s = Series("Tea", "2027-01-05T17:00", "2027-01-05T17:00", False, HOME)
+    _, text = back(s)
+    assert "DTEND" not in text and "DURATION" not in text and forbidden(text) == ""
+    _, text = back(replace(s, end="2027-01-05T18:00"), text)
+    assert "DTEND;TZID=Europe/Oslo:20270105T180000" in text
+    _, text = back(s, text)
+    assert "DTEND" not in text and forbidden(text) == ""
+    week = replace(s, rrule="FREQ=WEEKLY", overrides={"2027-01-12": {"title": "Cake"}})
+    assert forbidden(back(week)[1]) == ""
+    day = Series("Holiday", "2027-01-05", "2027-01-06", True)
+    assert "DTEND;VALUE=DATE:20270106" in back(day)[1]
+
+
+@pytest.mark.parametrize(("start", "end"), [("02:15", "03:15"), ("02:30", "03:00"), ("02:15", "02:45")])
+def test_a_series_whose_first_time_is_skipped(start: str, end: str) -> None:
+    s = Series("Night", f"2027-03-28T{start}", f"2027-03-28T{end}", False, HOME, rrule="FREQ=WEEKLY")
+    now, text = back(s)
+    assert (now.start[11:], now.end[11:]) == (start, end) and forbidden(text) == ""
+    assert ("DURATION:PT" in text) == (end != "02:45") and ("DTEND" in text) == (end == "02:45")
+    moved = replace(s, start="2027-03-29T17:00", end="2027-03-29T18:00")
+    _, text = back(moved, text)
+    assert "DURATION" not in text and "DTEND;TZID=Europe/Oslo:20270329T180000" in text
+
+
+@pytest.mark.parametrize("line", ["DURATION:PT1H30M", "DTEND;TZID=Europe/Oslo:20270105T183000"])
+def test_a_persons_own_way_to_say_the_end_stays(line: str) -> None:
+    text = ics(f"UID:1\nSUMMARY:x\nDTSTART;TZID=Europe/Oslo:20270105T170000\n{line}\nRRULE:FREQ=WEEKLY")
+    s = read(text)
+    assert s.end == "2027-01-05T18:30"
+    assert line in flat(ical.write(replace(outward(s), title="y"), "1", text, HOME, NOW))
+
+
+def test_a_file_that_says_the_end_twice_says_it_once_when_it_is_moved() -> None:
+    text = ics("UID:1\nSUMMARY:x\nDTSTART:20270105T170000Z\nDTEND:20270105T180000Z\nDURATION:PT1H")
+    s = replace(read(text), end="2027-01-05T19:00")
+    out = ical.write(outward(s), "1", text, HOME, NOW)
+    assert out.count("DTEND") == 1 and "DURATION" not in out
+
+
+GOOD = "UID:1\nDTSTAMP:20270101T000000Z\nSUMMARY:x\nDTSTART:20270105T170000Z"
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        GOOD.replace("DTSTART:20270105T170000Z", "DTSTART;TZID=:20270105T170000"),
+        GOOD.replace("DTSTART:20270105T170000Z", "DTSTART;TZID=Mars/Base:20270105T170000"),
+        GOOD.replace("DTSTART:20270105T170000Z", "DTSTART;TZID=Europe/Oslo;VALUE=DATE:20270105"),
+        GOOD.replace("DTSTAMP:20270101T000000Z\n", ""),
+        f"{GOOD}\nDTEND:20270105T170000Z",
+        f"{GOOD}\nDTEND;VALUE=DATE:20270106",
+        f"{GOOD}\nDTEND:20270105T180000Z\nDURATION:PT1H",
+        f"{GOOD}\nSUMMARY:y",
+        f"{GOOD}\nRRULE:FREQ=WEEKLY;COUNT=3;UNTIL=20270201T170000Z",
+        f"{GOOD}\nRRULE:FREQ=WEEKLY;UNTIL=20270201",
+        f"{GOOD}\nRRULE:FREQ=WEEKLY\nEXDATE;VALUE=DATE:20270112",
+        f"{GOOD}\nCREATED:20270105T170000",
+        f"{GOOD}\nSEQUENCE:x",
+        f"{GOOD}\nLOCATION:a\x07b",
+    ],
+)
+def test_the_pretend_apple_knows_an_invalid_file(lines: str) -> None:
+    assert forbidden(ics(GOOD)) == ""
+    assert forbidden(ics(lines))
+
+
+def test_an_invalid_end_that_a_person_wrote_goes_with_our_next_edit() -> None:
+    """A single date is made of the event itself, end and all."""
+    lines = "UID:1\nSUMMARY:x\nDTSTART;TZID=Europe/Oslo:20270105T170000\nDTEND;TZID=Europe/Oslo:20270105T170000"
+    text = ics(f"{lines}\nRRULE:FREQ=WEEKLY")
+    s = replace(outward(read(text)), overrides={"2027-01-12": {"title": "y"}})
+    out = ical.write(s, "1", text, HOME, NOW)
+    assert forbidden(out) == "" and canon(read(out), HOME) == canon(s, HOME)
+    text = ics("UID:1\nSUMMARY:x\nDTSTART;VALUE=DATE:20270105\nDTEND;VALUE=DATE:20270105")
+    out = ical.write(replace(outward(read(text)), title="y"), "1", text, HOME, NOW)
+    assert forbidden(out) == "" and read(out).end == "2027-01-06"

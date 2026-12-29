@@ -12,7 +12,8 @@ import httpx
 import pytest
 from family_fakes.outlook_fake import OutlookFake
 
-from chairframe.family import google
+from chairframe.family import caldav, google
+from chairframe.family import sync as sync_
 from chairframe.family.model import Series
 from chairframe.family.outlook import OutlookCalendar, Tokens
 
@@ -379,11 +380,247 @@ def test_a_list_that_was_not_gone_through(house: stress.House) -> None:
         assert way.why_back("x", 6)[0] == ""  # deleted again after it had come back
 
 
-def test_back_after_a_create_with_half_an_answer(house: stress.House) -> None:
-    """iCloud says that it has the file, and not its version. Reading that fails: not one of the excused."""
-    house.apple.icloud = True
-    made_and_deleted(house, "apple", "write ", "read before", "write ", "read before")
-    assert "our create was answered, but not with a version" in back(house)
+def killed(h: stress.House, service: str, written: bool) -> None:
+    """Made on the wall and asked of the service, which answers. Then the program is killed: while it writes the answer
+    down, or just after that."""
+    say(h, "1a", "wall.1", set={"title": "#1 Dinner", **DINNER})
+    way, was = h.ways[service], [0]
+
+    def kill(may: bool) -> None:
+        if any(x.answered for x in way.made.values()):
+            was[0] = was[0] or h.store._db.total_changes
+            if h.store._db.total_changes > was[0] and (h.store._depth == 0) == written:
+                h.kill = lambda may: None  # type: ignore[method-assign]
+                raise stress.Crash
+
+    h.kill = kill  # type: ignore[method-assign]
+    for _ in range(3):
+        h.safely(h.step, service)
+        h.now += 70
+        if h.kill is not kill:
+            break
+    assert h.kill is not kill
+    (sent,) = way.made.values()
+    assert (sent.answered, sent.heard) == (True, written)
+    say(h, "1b", "wall.1", delete=True)
+    later(h, "#1")
+
+
+@pytest.mark.parametrize("service", ["outlook", "apple"])
+def test_back_after_it_was_killed_before_it_wrote_the_answer_down(house: stress.House, service: str) -> None:
+    """Whatever it read from its own notes in between."""
+    killed(house, service, written=False)
+    house.settle()
+    assert house.here() == {"#1"}
+    house.check()
+    assert [x[:2] for x in house.reappeared] == [["#1", f"{service}: a create, killed before it wrote down the answer"]]
+
+
+@pytest.mark.parametrize("service", ["outlook", "apple"])
+def test_back_after_it_was_killed_when_the_answer_was_written_down(house: stress.House, service: str) -> None:
+    killed(house, service, written=True)
+    assert house.ways[service].known
+    house.settle()
+    assert house.here() == set()
+    say(house, "9", "wall.9", note=False, set={"title": "#1 Dinner", **DINNER})
+    assert "no write of ours without an answer explains it" in back(house)
+
+
+def half(h: stress.House) -> str:
+    """iCloud says that it has the file, and not its version, and nothing can be read after that. Then it is deleted on
+    the wall. Its id there."""
+    h.apple.icloud = True
+    for s in h.services:
+        h.step(s)
+    say(h, "1a", "wall.1", set={"title": "#1 Dinner", **DINNER})
+    h.ways["apple"].plan = lambda q: "before" if q.method != "PUT" and h.apple.events() else ""
+    h.safely(h.step, "apple")
+    h.ways["apple"].plan = None
+    h.now += 70
+    (i,) = h.apple.events()
+    say(h, "1b", "wall.1", delete=True)
+    later(h, "#1")
+    return i
+
+
+def test_half_an_answer_is_an_answer(house: stress.House) -> None:
+    i, way = half(house), house.ways["apple"]
+    assert way.known[i] == "our create was answered, but not with a version"
+    way.first[i] = "v", house.oracle.n
+    assert way.why_back(i, 0) == ("", None)
+
+
+def test_deleted_after_half_an_answer(house: stress.House) -> None:
+    """Reading the version fails. That its create arrived the program knows."""
+    half(house)
+    house.settle()
+    house.check()
+    assert (house.here(), house.reappeared) == (set(), [])
+
+
+@pytest.mark.parametrize("guesses", [False, True])
+@pytest.mark.parametrize("service", ["outlook", "apple"])
+def test_a_program_that_deletes_on_a_guess_is_found(
+    house: stress.House, monkeypatch: pytest.MonkeyPatch, service: str, guesses: bool
+) -> None:
+    """Our create gets no answer. A person deletes it there, another on the wall, and then it is put back there."""
+    if guesses:
+        both = sync_._Run._both
+        monkeypatch.setattr(
+            sync_._Run,
+            "_both",
+            lambda self, db, link, hub, remote, there: both(
+                self, db, link, hub, replace(remote, untouched=True), there
+            ),
+        )
+
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", **DINNER})
+    sync(house, service, "write crash after")
+    there = house.people[service]
+    (e,) = there.all().values()
+    there.told([e.id], lambda: there.remove(e))
+    say(house, "2", "wall.1", delete=True)
+    for s in (*house.services, *house.services):  # it reads that nothing is there
+        house.step(s)
+        house.now += 70
+    assert house.here() == set()
+    ((_, was),) = [x for x in there.trash if x[0] == e.id]
+    there.told([e.id], lambda: there.restore(e.id, was))
+    house.settle()
+    if guesses:
+        assert house.here() == set()
+        with pytest.raises(stress.Different) as x:
+            house.check()
+        assert {w[1] for w in x.value.wrong} == {"#1"}
+    else:
+        assert house.here() == {"#1"}
+        house.check()
+        assert house.reappeared == []
+
+
+# Files that go to Apple
+
+EVENT = """BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:x
+BEGIN:VTIMEZONE
+TZID:Europe/Oslo
+BEGIN:STANDARD
+DTSTART:20260101T000000
+TZOFFSETFROM:+0100
+TZOFFSETTO:+0100
+END:STANDARD
+END:VTIMEZONE
+BEGIN:VEVENT
+UID:a
+DTSTAMP:20270101T000000Z
+DTSTART;TZID=Europe/Oslo:20270504T170000
+DTEND;TZID=Europe/Oslo:20270504T180000
+RRULE:FREQ=WEEKLY;UNTIL=20270601T215959Z
+EXDATE;TZID=Europe/Oslo:20270511T170000
+SUMMARY:Dinner\\, at 6
+END:VEVENT
+BEGIN:VEVENT
+UID:a
+DTSTAMP:20270101T000000Z
+RECURRENCE-ID;TZID=Europe/Oslo:20270518T170000
+DTSTART;VALUE=DATE:20270518
+DTEND;VALUE=DATE:20270519
+END:VEVENT
+END:VCALENDAR
+"""
+
+
+@pytest.mark.parametrize(
+    "old, new, words",
+    [
+        ("", "", ""),
+        ("DTEND;TZID=Europe/Oslo:20270504T180000", "DTEND:20270504T160000Z", ""),
+        ("DTSTART;TZID=Europe/Oslo", "DTSTART;TZID=", "DTSTART: TZID is empty"),
+        ("DTEND;TZID=Europe/Oslo", "DTEND;TZID=America/New_York", "DTEND: its zone is not in the file"),
+        ("20270504T180000", "20270504T170000", "DTEND is not later than DTSTART"),
+        ("DTEND;VALUE=DATE:20270519", "DTEND;TZID=Europe/Oslo:20270518T190000", "DTEND: a date and a time"),
+        ("DTEND;TZID=Europe/Oslo:20270504T180000", "DTEND:20270504T180000", "DTEND: one of the two has no zone"),
+        ("VALUE=DATE:20270519", "VALUE=DATE:20270532", "DTEND: not a time as it is said to be"),
+        ("EXDATE;TZID=Europe/Oslo:20270511T170000", "EXDATE;VALUE=DATE:20270511", "EXDATE: a date and a time"),
+        ("20270601T215959Z", "20270601", "UNTIL is not as the start is"),
+        ("UNTIL=20270601T215959Z", "COUNT=0", "not a rule"),
+        ("\\,", ",", "a character that is not escaped"),
+        ("SUMMARY", "SUMMARY:x\nSUMMARY", "SUMMARY twice"),
+        ("DTSTAMP:20270101T000000Z\nRE", "RE", "no DTSTAMP"),
+        ("UID:a\nDTSTAMP:20270101T000000Z\nRE", "UID:b\nDTSTAMP:20270101T000000Z\nRE", "other UIDs"),
+        ("END:STANDARD\n", "", "do not match"),
+    ],
+)  # fmt: skip
+def test_what_is_wrong_with_a_file(old: str, new: str, words: str) -> None:
+    assert old in EVENT
+    found = stress.invalid(EVENT.replace(old, new, 1).replace("\n", "\r\n"))
+    assert (words in "; ".join(found)) and len(found) == bool(words)
+
+
+def test_a_file_that_says_how_long_it_lasts() -> None:
+    """From a time that is skipped, DTEND an hour later is the same moment. With DURATION every date has its hour."""
+    head = EVENT.replace("20270504T17", "20270328T02").partition("EXDATE")[0] + "END:VEVENT\nEND:VCALENDAR\n"
+    ends = head.replace("20270504T180000", "20270328T030000")
+    lasts = head.replace("DTEND;TZID=Europe/Oslo:20270504T180000", "DURATION:PT1H")
+    assert "DTEND is not later" in str(stress.invalid(ends.replace("\n", "\r\n")))
+    assert not stress.invalid(lasts.replace("\n", "\r\n"))
+    for text, want in ((ends, 0), (lasts, 60)):
+        spans = stress.read_ics("x", text).spans(True).values()
+        assert {b - a for a, b in spans} == {want}
+    none = head.replace("DTEND;TZID=Europe/Oslo:20270504T180000\n", "").replace(
+        "RRULE:FREQ=WEEKLY;UNTIL=20270601T215959Z\n", ""
+    )
+    e = stress.read_ics("x", none)
+    assert e.start == e.end
+
+
+@pytest.mark.parametrize("refused", [False, True])
+def test_an_invalid_file_is_broken(house: stress.House, monkeypatch: pytest.MonkeyPatch, refused: bool) -> None:
+    """And no matter that the next one is right."""
+    write = caldav.ical.write
+    monkeypatch.setattr(caldav.ical, "write", lambda *a: write(*a).replace("DTEND;TZID=Europe/Oslo", "DTEND;TZID="))
+    if refused:
+        inner = house.ways["apple"].inner
+        house.ways["apple"].inner = httpx.MockTransport(
+            lambda q: httpx.Response(403) if q.method == "PUT" else inner.handle_request(q)
+        )
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", **DINNER})
+    house.step("apple")
+    monkeypatch.setattr(caldav.ical, "write", write)
+    if refused:
+        house.ways["apple"].inner = inner
+        house.now += 100_000  # it is not asked for again at once
+    say(house, "2", "wall.1", set={"title": "#1 Supper"})
+    house.settle()
+    with pytest.raises(stress.Different) as x:
+        house.check()
+    assert ("invalid file", "#1", "DTEND: TZID is empty (3.2.19)") in x.value.wrong
+
+
+def test_one_date_of_an_all_day_series_gets_a_time_in_apple(house: stress.House) -> None:
+    say(
+        house,
+        "1",
+        "wall.1",
+        set={"title": "#1 Dinner", "start": "2027-05-04", "end": "2027-05-05", "all_day": True, "rrule": "FREQ=WEEKLY"},
+    )
+    say(
+        house,
+        "2",
+        "wall.1@2027-05-11",
+        coll="overrides",
+        set={"start": "2027-05-11T17:00", "end": "2027-05-11T18:00", "all_day": False},
+    )
+    house.settle()
+    house.check()
+
+
+def test_an_event_that_ends_when_it_starts_in_apple(house: stress.House) -> None:
+    """DTEND must be later than DTSTART. Without DTEND it ends when it starts (RFC 5545, 3.6.1)."""
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", **DINNER, "end": DINNER["start"]})
+    house.settle()
+    house.check()
 
 
 def test_an_end_before_the_start_in_outlook_is_no_edit(house: stress.House) -> None:

@@ -55,7 +55,7 @@ import httpx
 
 from . import recur
 from . import series as canonical
-from .model import Changed, Changes, Denied, Remote, Series, ServiceDown
+from .model import Changed, Changes, Denied, Remote, Series, ServiceDown, undone
 
 log = logging.getLogger(__name__)
 
@@ -509,6 +509,11 @@ def _print_text(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()[:12]
 
 
+def _dead(exception: str) -> str:
+    """In a journal: this exception is cancelled, or may be after a move. The end of its id is its original time."""
+    return "x" + exception.rpartition("_")[2][-16:]
+
+
 def _no_journal(private: Mapping[str, str]) -> dict[str, str | None]:
     return {k: None for k in private if k.startswith(_JOURNAL)}
 
@@ -526,9 +531,14 @@ class GoogleCalendar:
         base_url: str = API,
         client: httpx.Client | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        tz: str = "",
     ) -> None:
-        self.tokens, self.calendar_id, self._sleep = tokens, calendar_id, sleep
-        self.used: Callable[[str], None] | None = None  # see Service
+        """`tz`: the household's zone, for a date with a time in an all-day series and for events that name no zone.
+        Without it the calendar's own is used."""
+        self.tokens, self.calendar_id, self._sleep, self._household = tokens, calendar_id, sleep, tz
+        self.made: Callable[[str, str], None] | None = None  # see Service
+        self.used: Callable[[str], None] | None = None
+        self.deletes: Callable[[], None] | None = None
         self._url = f"{base_url.rstrip('/')}/calendars/{quote(calendar_id, safe='')}/events"
         self._client = client or httpx.Client(timeout=20)
         self._tz = self._role = ""
@@ -601,6 +611,8 @@ class GoogleCalendar:
                 made = self._call("POST", "", body=body, allow=(409,))
             except _Gone as e:
                 raise self._closed(e) from None
+            if made and self.made:
+                self.made(made["id"], made["id"])
             if made and generation and (old := self._read(event_id(key, generation - 1))):
                 # A person has restored the one before in this very moment: that one stays, and not two
                 with contextlib.suppress(_Gone, _Conflict):
@@ -637,6 +649,8 @@ class GoogleCalendar:
                 return
             raise
         self._may_edit(group.master)
+        if self.deletes:
+            self.deletes()
         try:
             self._call("DELETE", group.master["id"], etag=group.master.get("etag"))
         except _Conflict as e:
@@ -706,7 +720,7 @@ class GoogleCalendar:
     def _home(self) -> str:
         if not self._tz:
             self._list({"maxResults": 1})
-        return self._tz
+        return self._household or self._tz
 
     def _read(self, event: str, news: Mapping[str, Raw] | None = None) -> _Group | None:
         """The event as it is now, with its single dates. None: deleted, or it is a date of a series we can read.
@@ -855,6 +869,7 @@ class GoogleCalendar:
             series=series or group.whole(),
             raw={"event": m, "exceptions": group.parts(), "read_only": self._why_not(m) or ""},
             untouched=_untouched(m),
+            born=m["id"] if self._key(m) else "",
         )
 
     def _deleted(self, raw: Raw) -> Remote:
@@ -986,18 +1001,26 @@ class GoogleCalendar:
         known = set()
         contents = [content for _, content in group.dates.values()]
         for raw in group.singles.values():  # those of an earlier time of the series may fit again
-            if all(raw is not x for x, _ in group.dates.values()):
-                contents.append(CANCELLED if raw.get("status") == "cancelled" else group._content(raw))
-        if "start" in body or "recurrence" in body:  # a series that moves leaves its old exceptions behind as cancelled
-            contents.append(CANCELLED)
+            if raw.get("status") != "cancelled" and all(raw is not x for x, _ in group.dates.values()):
+                contents.append(group._content(raw))
         moved = _Group(group.master, {}, group.home)
         moved.series = want
+        # A series that moves leaves its old exceptions behind as cancelled, or takes those that were with it to their
+        # date under another id. Any other cancelled date is a person's, whatever else is cancelled
+        moves = "start" in body or "recurrence" in body
+        for i, raw in group.singles.items():
+            original = raw.get("originalStartTime") or {}
+            if (moves or raw.get("status") == "cancelled") and (moved._day(original) or group._day(original)):
+                known.add(_dead(i))
+            if moves and raw.get("status") == "cancelled" and (day := group._old_day(original)):
+                known.add("x" + day)
         for day, (_, content) in group.dates.items():  # Google may let those go along that were at the series' own time
             old = group.pattern(day)
             if content != CANCELLED and all(content[n] == old[n] for n in _ENDS) and canonical.has_date(want, day):
                 contents.append(content | {n: moved.pattern(day)[n] for n in _ENDS})
         for content in contents:
-            known |= {group.print(content), group.print(content if content == CANCELLED else content | over)}
+            if content != CANCELLED:
+                known |= {group.print(content), group.print(content | over)}
         texts = {f: _print_text(getattr(want, f)) for f in _TEXTS}
         return _pack(want.overrides, sorted(known), _private(group.master), at, texts)
 
@@ -1022,7 +1045,7 @@ class GoogleCalendar:
                         foreign, meant = foreign or bool(kept), meant | kept
                     if now == meant:
                         continue
-                    if day in group.dates and group.print(now) not in journal["known"]:
+                    if day in group.dates and not self._as_known(group, journal, day, now):
                         foreign = True
                         continue
                     at = group.dates[day][0]["id"] if day in group.dates else ""
@@ -1046,6 +1069,14 @@ class GoogleCalendar:
                     raise _Gone("deleted meanwhile") from None
                 group = self._regroup(again, fresh)
         raise ServiceDown("The event keeps changing in Google")
+
+    @staticmethod
+    def _as_known(group: _Group, journal: Mapping[str, Any], day: str, now: Mapping[str, Any]) -> bool:
+        """Whether a date looks as it did when we began, or as Google may have left it."""
+        known = journal["known"]
+        # The first: a journal from a version that did not say which of them were cancelled
+        dead = {"x" + day, _dead(group.dates[day][0]["id"])} if now == CANCELLED else set()
+        return group.print(dict(now)) in known or not dead.isdisjoint(known)
 
     @staticmethod
     def _own_since(group: _Group, journal: Mapping[str, Any], day: str, now: Mapping[str, Any]) -> dict[str, Any]:
@@ -1131,7 +1162,7 @@ class GoogleCalendar:
             token = self.tokens.access(stale=token)
         if r.status_code in allow:
             return None
-        return _answer(r)
+        return _answer(r, method)
 
 
 def _bearer(token: str) -> dict[str, str]:
@@ -1142,10 +1173,10 @@ def _send(client: httpx.Client, method: str, url: str, **kw: Any) -> httpx.Respo
     try:
         return client.request(method, url, **kw)
     except httpx.HTTPError as e:
-        raise ServiceDown(f"Google did not answer ({type(e).__name__})") from e
+        raise ServiceDown(f"Google did not answer ({type(e).__name__})", undone=undone(method)) from e
 
 
-def _answer(r: httpx.Response) -> Raw | None:
+def _answer(r: httpx.Response, method: str = "GET") -> Raw | None:
     """The JSON of a good answer; the right exception for any other."""
     status = r.status_code
     if status == 204:
@@ -1167,9 +1198,9 @@ def _answer(r: httpx.Response) -> Raw | None:
     except (KeyError, ValueError):
         wait = None
     if status == 429 or (status == 403 and any(x in _BUSY for x in reasons)):
-        raise ServiceDown(f"Google asks us to wait ({message})", wait or 60.0)
+        raise ServiceDown(f"Google asks us to wait ({message})", wait or 60.0, True)
     if status >= 500 or status in (408, 407) or data is None:
-        raise ServiceDown(f"Google is not well ({message})", wait)
+        raise ServiceDown(f"Google is not well ({message})", wait, undone(method, status))
     if status == 401 or any("insufficientPermissions" in x or "insufficient" in x.lower() for x in reasons):
         raise Denied(f"Google wants you to log in again ({message})")
     if status == 403 and "accessNotConfigured" in reasons:

@@ -143,7 +143,8 @@ class History:
 
     def _not_divided_since(self, db: sqlite3.Connection, key: str, rev: int) -> None:
         """Else its later dates would be there twice: in it, and in the event they were given to."""
-        for (dest,) in db.execute("SELECT dest FROM splits WHERE event = ?", (key,)).fetchall():
+        there = "SELECT dest FROM splits WHERE event = ? UNION SELECT dest FROM became WHERE event = ?"
+        for (dest,) in db.execute(there, (key, key)).fetchall():
             r = self._store.record("events", dest)
             if r and not r.gone and r.created > rev:
                 raise CannotUndo("the later dates have become an event of their own since: undo that first")

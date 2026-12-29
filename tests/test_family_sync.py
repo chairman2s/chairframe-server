@@ -598,10 +598,8 @@ def test_a_meeting_deleted_after_a_split_stays_away_and_is_not_doubled(tmp_path:
 
     rounds()
     (key,) = house.hub()
-    with house.store.transaction() as db:
-        db.execute("INSERT INTO splits (event, day, dest) VALUES (?, '2027-01-01', 'other')", (key,))
-        house.store._splits[key] = {"2027-01-01": "other"}
     house.store.apply("wall", [{"coll": "events", "key": key, "delete": True}])
+    house.store.became(key, "other")
     rounds()
     with house.store.transaction() as db:
         db.execute("UPDATE sync_accounts SET token=NULL")  # everything is read again
@@ -1424,3 +1422,154 @@ def test_by_itself(house: House) -> None:
 def test_no_secret_in_what_the_pages_get(house: House) -> None:
     house.link()
     assert "login" not in json.dumps(house.sync.accounts()[0])
+
+
+def test_an_edit_of_an_event_deleted_on_the_date_of_an_old_split_goes_to_no_other(house: House) -> None:
+    house.football(rrule="FREQ=WEEKLY")
+    op = {"coll": "events", "key": "e1", "split": "2027-01-19", "to": "e2", "set": {"title": "Later", "notes": "Shoes"}}
+    assert "error" not in house.store.apply("wall", [op])[0]
+    dav, a = house.link()
+    house.same()
+    house.edit("events", "e1", start="2027-01-19T17:00", end="2027-01-19T18:00", rrule="")
+    house.same()
+    (there,) = (h for h, s in dav.series().items() if s.title == "Football")
+    dav.edit(there, set_(notes="Cake"))
+    house.delete("events", "e1")
+    house.step(a)
+    assert sorted((s.title, s.notes) for s in house.same()) == [("Football", "Cake"), ("Later", "Shoes")]
+
+
+def test_a_file_made_again_and_deleted_again(house: House) -> None:
+    """Made again under the same name in the step that had listed the old one: the new one is not in that list."""
+    house.football()
+    dav, a = house.link(sync=False)
+    house.step(a)
+    dav.remove(href(dav))
+    house.edit("events", "e1", title="Supper")
+    house.step(a)
+    dav.remove(href(dav))
+    assert house.same() == []
+
+
+def test_the_dates_of_a_create_whose_version_nobody_could_read(house: House) -> None:
+    """iCloud says that it has made it, and nothing after that. It is known to be ours: deleted here, it goes."""
+    dav, a = house.link()
+    house.football()
+    dav.fault = lambda m, p: "before" if m != "PUT" and dav.events() else None
+    house.step(a)
+    dav.fault = lambda m, p: None
+    house.delete("events", "e1")
+    house.now += 7200
+    assert house.same() == [] and not dav.events()
+
+
+def outlook(house: House) -> tuple[Any, str]:
+    from test_family_converge import Outlook
+
+    there = Outlook(house.clock)
+    house.sync.services["outlook"] = lambda _: there.service()
+    return there, house.sync.add_account("outlook", "", "Outlook")
+
+
+def test_the_first_is_put_back_while_ours_is_made_again(house: House) -> None:
+    """Two in Outlook, both ours, and the program stops before it hears of the second. No person has copied it."""
+    house.football(rrule="")
+    there, a = outlook(house)
+    _, b = house.link()
+
+    def rounds() -> None:
+        for _ in range(4):
+            house.now += 90
+            assert house.step(a).state == "ok" and house.step(b).state == "ok"
+
+    rounds()
+    (first,) = there.o.live()
+    there.o.person_deletes(first.id)
+    house.edit("events", "e1", title="Supper")
+    real = house.sync.services["outlook"]
+
+    posts: list[int] = []
+
+    def back(method: str, path: str) -> None:
+        posts.append(1) if method == "POST" and path.endswith("/events") else None
+        if len(posts) == 2:  # to the first one Outlook answers with the event that is deleted
+            first.calendar = "cal-main"
+
+    back.again = True  # type: ignore[attr-defined]
+
+    class Dies:
+        def __init__(self) -> None:
+            self.__dict__["real"] = real(None)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.real, name)
+
+        def create(self, key: str, series: Series) -> Any:
+            there.o.before = back
+            self.real.create(key, series)
+            raise KeyboardInterrupt
+
+    house.sync.services["outlook"] = lambda _: Dies()
+    house.sync.forget_service(a)
+    with pytest.raises(KeyboardInterrupt):
+        house.step(a)
+    assert len(there.o.live()) == 2
+    there.o.before = None
+    house.restart()
+    house.sync.services["outlook"] = real
+    there.o.person_edits(first.id, showAs="free")
+    rounds()
+    assert [s.title for s in house.hub().values()] == ["Supper"] == [s.title for s in there.series().values()]
+    assert [s.title for s in house.there()] == ["Supper"]
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_a_copy_of_a_copy_does_not_become_the_event_that_was_deleted(house: House, known: bool) -> None:
+    """`known`: the first copy was read before the first event went."""
+    house.football(rrule="")
+    there, a = outlook(house)
+    _, b = house.link()
+
+    def rounds() -> None:
+        for _ in range(4):
+            house.now += 90
+            assert house.step(a).state == "ok" and house.step(b).state == "ok"
+
+    rounds()
+    (first,) = there.o.live()
+    copied = there.o.person_copies(first.id)
+    there.o.person_edits(copied.id, subject="Copy")
+    if known:
+        rounds()
+    there.o.person_deletes(first.id)
+    house.edit("events", "e1", rrule="FREQ=MONTHLY;BYMONTHDAY=4,5")  # Outlook cannot hold it: it stays away there
+    rounds()
+    house.now += 60
+    again = there.o.person_copies(copied.id)
+    there.o.person_edits(again.id, subject="Copy of the copy")
+    rounds()
+    names = ["Copy", "Copy of the copy", "Football"]
+    assert sorted(s.title for s in house.hub().values()) == names == sorted(s.title for s in house.there())
+    assert sorted(s.title for s in there.series().values()) == names[:2]
+
+
+def test_a_copy_is_still_a_copy_when_the_calendar_is_linked_anew(house: House) -> None:
+    house.football(rrule="")
+    there, a = outlook(house)
+
+    def rounds() -> None:
+        for _ in range(3):
+            house.now += 90
+            assert house.step(a).state == "ok"
+
+    rounds()
+    (first,) = there.o.live()
+    copied = there.o.person_copies(first.id)
+    there.o.person_edits(copied.id, subject="Copy")
+    rounds()
+    house.sync.remove_account(a)
+    there.o.person_deletes(first.id)
+    a = house.sync.add_account("outlook", "", "Outlook")
+    rounds()
+    assert sorted(s.title for s in house.hub().values()) == ["Copy", "Football"]
+    assert sorted(s.title for s in there.series().values()) == ["Copy", "Football"]

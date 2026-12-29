@@ -176,7 +176,7 @@ class Logins:
         return {
             "apple": dav,
             "caldav": dav,
-            "google": lambda a: google.GoogleCalendar(self.tokens(a.login), a.calendar),
+            "google": lambda a: google.GoogleCalendar(self.tokens(a.login), a.calendar, tz=home()),
             "outlook": ms,
         }
 

@@ -88,7 +88,8 @@ in place. An override whose date the pattern no longer has is dormant: kept, not
 - After a delete the client knew of, a new `set` on an override, a meal or a `done` begins with nothing: these are known by their date, not by who made them.
 - What is written into something that is not there any more is never lost in silence: [see below](#what-belongs-to-something).
 - Edits that meet are made to fit: an end before a start that somebody else moved goes along with it. Only a client that names both gets an error.
-- An edit of a date that a `split` has given to another event since, goes to that event.
+- An edit of a date that a `split` has given to another event since, goes to that event. An edit of the split event itself goes to the other one only when the split was from the first date, so that the other is all of it. That is written down when it
+  happens (table `became`): an event that is moved to the date of an old split and then deleted has become nothing, though it begins on the same date.
 - Moving only the first date (`set` with `start`, no `occurrence`) to a day the rule does not have moves the rule along. A `set` that names `rrule` is
   taken as it is, but for `UNTIL`, which is kept as RFC 5545 wants it: a date for all day, else the end of that day in UTC.
 - At most 1,000 ops in a request. **Only a result for an op says that it was taken or refused.** After any other answer, or none, send the same again: 404 or 403 may come from
@@ -237,15 +238,25 @@ Details that matter when changing `sync.py`:
   when we made it there without an answer and see it for the first time after the delete, or when a delete of ours got no answer and the event has another version since. It is deleted for good when it is deleted once more.
   What we do know: Google uses an id once, so when it refuses one that is gone, that event existed and somebody deleted it; this is saved before the next request. The same is saved when Outlook answers a create with an event made earlier and we then find that it is gone. That is what our own request saw; Microsoft does not document what a `transactionId` gives after a delete. Google's `updated` is the last change of an event, so one that was not changed after its `created` was never put back.
   Microsoft documents `createdDateTime` and `lastModifiedDateTime` as times, and not whether deleting and putting back changes them, so they decide nothing. The same version (`etag`, `changeKey`) as before a delete without an answer means that nothing was done to it, and it is deleted.
-  Apple's file name says nothing of this, and a create that was answered, but not with its version (`etag`), counts as unknown too.
+  Apple's file name says nothing of this. A create that was answered is known, also when its version (`etag`) is not: iCloud sends none, and reading it can fail. So is one that Apple answers with 412: the file is there from a create before. The adapter says so before its next request (`Service.made`), it is saved, and deleted here
+  the event is deleted there, once it has been read. Only when it was missing there before we ever read it, and is there again, has someone put it back (`missed`), and it stays.
+- **Which of our creates made it** is on the event (`Remote.born`: another one each time; Google's id, a property in Outlook; Apple has one file for a key). Two of ours for one event, because the first was put back while the second was on its way: the
+  second goes, and what a person changed in it is kept. Two with the same `born`: a person has copied it.
   A create or delete without an answer is asked for once more at once, so that it is seldom unknown.
   Every state of a link against every such order is a table in tests/test_family_links.py, where `REAPPEARS` marks what comes back without a person.
-  A series that gave its later dates to another event and is put back in a calendar after that goes on under another key; edits of the old key, putting it back here too, are for that one (`store.became`).
+  A series that gave its later dates to another event and is put back in a calendar after that stays the event it was. Only one whose split was from its first date goes on under another key, since its own leads to the other event; edits of the old key, putting it back here too, are for that one then (`store.became`).
+- A delete is saved as asked for just before its own request, not before what is read first (`Service.deletes`).
+- **A delete the service says it did not do** is not one without an answer (`ServiceDown.undone`: 429, 503, a refusal, or a request before it that only read). Another version after it is then no sign that someone put the event back.
+- **A change of a series that arrived without its dates.** What a date has of its own is said against the series, so a date nobody touched can look as if it had the old text for its own. It is no edit when all it shows is what it showed before
+  or was to show, and the series shows only our change. When someone else has changed the series meanwhile, what a date keeps is news. A date saved again in Outlook that only lost an empty line of its notes is no edit either.
+- What is learned in a step (which ids are listed, set aside, or gone) is looked up again when its turn comes: an event may have another id by then, or be made again under the same name.
 - More than half of over 20 events deleted at once: nothing is deleted, the account's state is `check`, and a person answers `accept` or `restore`.
 - An event moved from one linked calendar to another is not a deletion. With `mirror` false only that calendar's own events are shared.
 - A meeting the family is only invited to cannot be changed in the service. An edit of it here stays on the wall, and `problem` says so.
 - An event that cannot be handled, even through a fault of ours, is set aside, counted in `problem` and tried again after 6 hours. The others go on.
-- An event that is copied in a service, our key and all, is an event of its own: the copy has another UID.
+- An event that is copied in a service, our key and all, is an event of its own: the copy has another UID. So is a copy of the copy, also when the first event is long gone.
+- **A calendar file is valid by RFC 5545**, whatever was in it before. An event without a length has no `DTEND`, since that must be later than `DTSTART` (3.8.2.2, 3.6.1). A series whose first time the clocks skip can have both at the same moment; it says
+  `DURATION` instead, which is read as the time of day its ordinary dates end at. A date with a time in an all-day series has it by the clocks of the home, in Google and Outlook as well.
 - A changed date here keeps what only the hub has (people, a reminder, a countdown) when the rest of the change is taken back in a service.
 - Extra dates (`RDATE`) and rules finer than daily stay in the calendar's own text, but the wall shows only the rule's dates, or the first date.
 

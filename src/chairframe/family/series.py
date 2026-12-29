@@ -161,13 +161,14 @@ def canon(s: Series, home: str = "UTC") -> Series | None:
         a, b = recur.moments(datetime.fromisoformat(start), datetime.fromisoformat(end), _known(tz), s.second)
         out.end = _later(start, b - a)
     for day, o in sorted(s.overrides.items()):
-        if has_date(out, day) and (own := canon_override(out, day, o)):
+        if has_date(out, day) and (own := canon_override(out, day, o, home)):
             out.overrides[day] = own
     return out
 
 
-def canon_override(s: Series, day: str, o: dict[str, Any]) -> dict[str, Any]:
-    """What a date has of its own, against a canonical series; empty: nothing. Times come both or not at all."""
+def canon_override(s: Series, day: str, o: dict[str, Any], home: str) -> dict[str, Any]:
+    """What a date has of its own, against a canonical series; empty: nothing. Times come both or not at all. A date
+    with a time in an all-day series has it by the clocks of the home (`date_zone`)."""
     if o.get("cancelled"):
         return {"cancelled": True}
     own: dict[str, Any] = {}
@@ -179,18 +180,23 @@ def canon_override(s: Series, day: str, o: dict[str, Any]) -> dict[str, Any]:
     if o.get("all_day") is not None and bool(o["all_day"]) != (len(start) == 10):
         start = start[:10] if o["all_day"] else start + "T00:00"
     end = moment(o.get("end")) or (pattern[1] if start == pattern[0] else "")
-    second = o.get("second") or []
-    back = len(start) > 10 and len(end) == len(start) and ("end" in second or recur.twice(end, _known(s.tz)))
+    second, tz = o.get("second") or [], date_zone(s, home)
+    back = len(start) > 10 and len(end) == len(start) and ("end" in second or recur.twice(end, _known(tz)))
     if len(end) != len(start) or (end < start and not back):
         end = _keep_length(start, pattern)
     if len(start) == 10 and end <= start:
         end = _next_day(start)
-    when = on_the_clock(start, end, s.tz, second)
-    if when != on_the_clock(*pattern, s.tz):
+    when = on_the_clock(start, end, tz, second)
+    if when != on_the_clock(*pattern, tz):
         own["start"], own["end"] = when[:2]
         if when[2]:
             own["second"] = when[2]
     return own
+
+
+def date_zone(s: Series, home: str) -> str:
+    """The zone of the times that single dates have."""
+    return s.tz or home
 
 
 def on_the_clock(start: str, end: str, tz: str, second: Collection[str] = ()) -> tuple[str, str, list[str]]:

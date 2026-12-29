@@ -46,7 +46,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from .model import Changed, Changes, Denied, Remote, Series, ServiceDown
+from .model import Changed, Changes, Denied, Remote, Series, ServiceDown, undone
 from .series import on_the_clock
 from .winzones import TO_IANA, TO_WINDOWS
 
@@ -58,7 +58,8 @@ _SET = "{7c3f0f3e-6d0b-4c58-9a57-2f1d8f6f4b1e}"  # ours alone: made for this
 _OURS = uuid.UUID("7c3f0f3e-6d0b-4c58-9a57-2f1d8f6f4b1e")
 KEY_PROP = f"String {_SET} Name ChairFrameKey"
 STATE_PROP = f"String {_SET} Name ChairFrameState"
-_PROPS = f"singleValueExtendedProperties($filter=id eq '{KEY_PROP}' or id eq '{STATE_PROP}')"
+BORN_PROP = f"String {_SET} Name ChairFrameBorn"  # another one for each time we make an event, and never changed
+_PROPS = f"singleValueExtendedProperties($filter=id eq '{KEY_PROP}' or id eq '{STATE_PROP}' or id eq '{BORN_PROP}')"
 _FIELDS = (
     "id,subject,body,start,end,isAllDay,location,recurrence,originalStartTimeZone,originalStart,type,seriesMasterId,"
     "iCalUId,createdDateTime,lastModifiedDateTime,changeKey,isOrganizer,isOnlineMeeting,attendees"
@@ -778,9 +779,12 @@ class OutlookCalendar:
         self._client = client or httpx.Client(timeout=30)
         self._now, self._sleep = now, sleep
         self._copies: set[str] = set()  # events a person copied in Outlook, our key and all
+        self._first: dict[str, str] = {}  # see _find_copies
         self._filters = True  # Outlook looks for events by their UID
         self._made: dict[str, tuple[int, int]] = {}  # key → which transactionId is next, how often it was in the way
-        self.used: Callable[[str], None] | None = None  # see Service
+        self.made: Callable[[str, str], None] | None = None  # see Service
+        self.used: Callable[[str], None] | None = None
+        self.deletes: Callable[[], None] | None = None
         self._given: set[str] = set()  # ids of the events we made
         self._server_time = 0.0  # as the last answer had it
         self._ahead = 0.0  # how far our clock is ahead of Outlook's
@@ -813,7 +817,7 @@ class OutlookCalendar:
             try:
                 r = self._client.request(method, url, json=body, headers=headers)
             except httpx.TransportError as e:
-                raise ServiceDown(f"No contact with Outlook: {type(e).__name__}") from e
+                raise ServiceDown(f"No contact with Outlook: {type(e).__name__}", undone=undone(method)) from e
             if r.status_code == 401 and refused is None:
                 refused = token
                 continue
@@ -828,9 +832,9 @@ class OutlookCalendar:
             if abs(ahead - self._ahead) > 2:
                 self._ahead = float(ahead)
         self._server_time = there or self._now()
-        return self._answer(r)
+        return self._answer(r, method)
 
-    def _answer(self, r: httpx.Response) -> dict[str, Any]:
+    def _answer(self, r: httpx.Response, method: str) -> dict[str, Any]:
         try:
             a = r.json() if r.content else {}
         except ValueError:
@@ -853,7 +857,7 @@ class OutlookCalendar:
         if r.status_code in (409, 412) or code == "ErrorIrresolvableConflict":
             raise _Conflict(message or code)
         if r.status_code in (408, 423, 429) or r.status_code >= 500:
-            raise ServiceDown(f"Outlook is busy ({r.status_code})", _retry_after(r))
+            raise ServiceDown(f"Outlook is busy ({r.status_code})", _retry_after(r), undone(method, r.status_code))
         raise Refused(f"Outlook did not accept a change: {message or code}", code)
 
     def _pages(self, path: str, params: dict[str, str], prefer: str = "") -> Iterator[dict[str, Any]]:
@@ -1106,6 +1110,7 @@ class OutlookCalendar:
             updated=_stamp(raw) + self._ahead,
             series=view.series,
             raw={"read_only": _read_only(raw), "meeting": _meeting(raw)},
+            born="" if copy else _prop(raw, BORN_PROP) or "",
         )
 
     def get(self, remote_id: str) -> Remote | None:
@@ -1133,7 +1138,7 @@ class OutlookCalendar:
             rows = self._list({"$select": fields, "$expand": _PROPS, "$top": "100" if full else "500"})
         except _Gone:
             raise ServiceDown("The calendar is no longer in Outlook. Choose another") from None
-        self._copies = _find_copies(rows, set(t.get("copies") or ()))
+        self._copies, self._first = _find_copies(rows, set(t.get("copies") or ()), t.get("first"), t["seen"])
         seen = {i: _version(r) for i, r in rows.items()}
 
         gone, miss, ids = [], set(), None
@@ -1177,6 +1182,7 @@ class OutlookCalendar:
             "seen": seen,
             "half": half,
             "copies": sorted(self._copies),
+            "first": self._first,
             "delta": delta,
             "window": window,
             "full_at": now if full else t["full_at"],
@@ -1247,12 +1253,17 @@ class OutlookCalendar:
             return self._remote(self._finish(raw, view) if view.state.get("todo") else raw)
         want, rule = self._normal(series)
         todo = {"series": _as_json(want), "old": {}} if want.overrides else None
+        born = uuid.uuid4().hex
         body = {
             "subject": _short(want.title),
             "body": {"contentType": "text", "content": want.notes},
             "location": {"displayName": _short(want.location)},
             **self._when(want, rule),
-            "singleValueExtendedProperties": [{"id": KEY_PROP, "value": key}, self._state(_ours(want), todo)],
+            "singleValueExtendedProperties": [
+                {"id": KEY_PROP, "value": key},
+                {"id": BORN_PROP, "value": born},
+                self._state(_ours(want), todo),
+            ],
         }
         if rule is None:
             del body["recurrence"]
@@ -1265,6 +1276,8 @@ class OutlookCalendar:
                 raise ServiceDown("Outlook says the event is there already, but not where")
             if (other := self._not_new(got, body, want, rule, asked)) is None:
                 self._given.add(got["id"])
+                if self.made:
+                    self.made(got["id"], born)
                 break
             if other:  # as it is: a person may have changed it since, and the hub merges the two
                 view = self._view(other)
@@ -1330,7 +1343,9 @@ class OutlookCalendar:
         query = f"singleValueExtendedProperties/Any(ep: ep/id eq '{KEY_PROP}' and ep/value eq '{key}')"
         rows = self._list({"$filter": query, "$select": "id,createdDateTime"})
         for r in sorted(rows.values(), key=lambda r: (r.get("createdDateTime") or "", r["id"])):
-            if r["id"] not in self._copies and (raw := self._read(r["id"])):
+            if r["id"] in self._copies or not (raw := self._read(r["id"])):
+                continue
+            if self._first.get(_making(raw), _mark(r["id"])) == _mark(r["id"]):  # else a copy, made just now
                 return raw
         return None
 
@@ -1352,6 +1367,8 @@ class OutlookCalendar:
             raise Changed("It was changed in Outlook")
         if _read_only(raw):
             return
+        if self.deletes:
+            self.deletes()
         try:
             self._call("DELETE", f"/me/events/{quote(raw['id'], safe='')}", etag=raw.get("@odata.etag") or "")
         except _Gone:
@@ -1799,17 +1816,32 @@ def _kept(old: dict[str, Any], view: _View, days: Iterable[str]) -> dict[str, An
     return out
 
 
-def _find_copies(rows: dict[str, dict[str, Any]], known: set[str]) -> set[str]:
-    """`known` are copies whatever the others are, also when the first one is gone: it may be made again, and is then
-    the youngest."""
-    first: dict[str, str] = {}
+def _find_copies(
+    rows: dict[str, dict[str, Any]], known: set[str], first: dict[str, str] | None, seen: Collection[str]
+) -> tuple[set[str], dict[str, str]]:
+    """A copy that a person makes has all our properties. What we make has a BORN_PROP of its own, also when it is made
+    for a key that has an event: the one before was deleted then, and somebody has put it back. So of those that are of
+    one making, the first is ours and the others are copies. Which one was the first is remembered (`first`: short
+    marks of the making → of the id): copies stay copies, and are copied again, when that one is long gone.
+    `known` were copies the last time. → the copies, and `first` for the next time"""
     copies = known & rows.keys()
+    if first is None:  # it was not remembered yet: what was `seen` and was no copy
+        first = {_making(r): _mark(i) for i, r in rows.items() if i in seen and i not in copies}
+    first = dict(first)
     for r in sorted(rows.values(), key=lambda r: (r.get("createdDateTime") or "", r["id"])):
-        if r["id"] in copies:
-            continue
-        if (key := _prop(r, KEY_PROP)) and first.setdefault(key, r["id"]) != r["id"]:
+        mark = "" if r["id"] in copies else _mark(r["id"])
+        if (making := _making(r)) and first.setdefault(making, mark) != mark:
             copies.add(r["id"])
-    return copies
+    return copies, first
+
+
+def _making(row: dict[str, Any]) -> str:
+    key = _prop(row, KEY_PROP)
+    return _mark(f"{key} {_prop(row, BORN_PROP) or ''}") if key else ""
+
+
+def _mark(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
 def _pack(token: dict[str, Any]) -> str:
