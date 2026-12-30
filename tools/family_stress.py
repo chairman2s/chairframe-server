@@ -1494,7 +1494,8 @@ class Oracle:
         self.final: set[str] = set()  # came back, see `House.excuse`, and was deleted once more
         self.renamed: set[str] = set()  # one event's number on another
         self.shared: set[str] = set()  # not judged: invitations in two services, and what got another's number
-        self.fields = self.contested = 0
+        self.agreed: dict[str, dict[str, Any]] = {}  # of each event: what it was when all was last at rest
+        self.fields = self.contested = self.silent = 0
         self.limits: Counter[str] = Counter()  # differences that are known, and are not the program's to avoid
         self.new_round()
 
@@ -1636,12 +1637,28 @@ class Oracle:
                 out.append(("back", mark, "deleted, and changed by nobody"))
             if there and not dead:
                 out += self._parts(mark, hub[mark])
+                out += self._unsaid(mark, hub[mark])
         for mark in hub.keys() - self.renamed:
             if mark not in self.ever:
                 out.append(("made up", mark, "nobody made it"))
             elif mark not in self.exists and mark not in self.born and mark not in self.deleted and mark not in skip:
                 out.append(("back", mark, "deleted in an earlier round"))
         return out
+
+    def _unsaid(self, mark: str, e: Ev) -> Iterator[tuple[str, str, str]]:
+        """What is another than when all was last at rest, and nobody said so. Of a date: only when nobody has moved the
+        series or cancelled the date, or said the same thing of the series, since all of these change what it shows."""
+        was, now, parts = self.agreed.get(mark), e.said(), self.said.get(mark, {})
+        if was is None or mark in self.renamed or mark in self.moved or mark in self.moved.values():
+            return
+        for part in {**was, **now}:
+            day, _, name = part.rpartition(" ")
+            if part in parts or (day and not parts.keys().isdisjoint(("time", name, f"{day} gone"))):
+                continue
+            self.silent += 1
+            if was.get(part) != now.get(part):
+                out = f"{part} was {was.get(part)!r} and is {now.get(part)!r}"
+                yield "changed by nobody", mark, f"{out}; said: {sorted(parts)}"
 
     def _went_along(self, mark: str, s: Said, hub: dict[str, Ev]) -> bool:
         """Whether this edit of an event that was deleted, and then split from its first date by one who did not know
@@ -1792,7 +1809,7 @@ class Sent:
     kind: str  # "create" or "delete"
     guard: str = ""  # of a delete: the version it asked for, else the one that was there
     id: str = ""  # of the event it made, or was to delete
-    left: Ev | None = None  # of a create: what it made
+    left: Ev | None = None  # of a create: what it made; of a delete: what was there when it was asked for
     version: str = ""
     answered: bool = False
     heard: bool = False  # and the program lived to write something down after that
@@ -1902,13 +1919,18 @@ class Trouble(httpx.BaseTransport):
             return h.outlook._etag(o) if o and o.calendar == "cal-main" else ""
         return h.apple.events().get(i, ("", ""))[0]
 
+    def meant(self, i: str, guard: str) -> Ev | None:
+        """The event that we ask to delete there. Not one that a person has saved since: we ask for another version."""
+        return self.h.people[self.name].one(i) if guard and self.version(i) == guard else None
+
     def sent(self, request: httpx.Request) -> Sent | None:
         path = request.url.path
         i = unquote(path if self.name == "apple" else path.rpartition("/")[2])
         if request.method == "DELETE":
             if (self.name == "outlook" and "." in i) or (self.name == "google" and "_" in i):
                 return None  # one date
-            sent = self.asked[i] = Sent("delete", request.headers.get("If-Match") or self.version(i), i)
+            guard = request.headers.get("If-Match") or self.version(i)
+            sent = self.asked[i] = Sent("delete", guard, i, self.meant(i, guard))
             self.first.pop(i, None)
             return sent
         if request.method == "POST" and path.endswith("/events"):
@@ -1972,7 +1994,7 @@ class Trouble(httpx.BaseTransport):
         if self.deleting:
             i, before = self.deleting
             if self.version(i) and self.h.row(self.name, i) != before:
-                self.asked[i] = Sent("delete", self.version(i), i)
+                self.asked[i] = Sent("delete", self.version(i), i, self.h.people[self.name].one(i))
                 self.first.pop(i, None)
 
     def ended(self, well: bool) -> None:
@@ -1996,7 +2018,7 @@ class Trouble(httpx.BaseTransport):
             why = "a create" + ", killed before it wrote down the answer" * made.answered
             return why + ", killed while reading a list it was in" * (i in self.perhaps), made.left
         if asked and not asked.heard and first != asked.guard:
-            return "a delete", None
+            return "a delete", asked.left
         return "", None
 
     def raced(self, q: httpx.Request) -> httpx.Response:
@@ -2526,6 +2548,7 @@ class House:
         self.oracle_skips = unfit
         self.oracle.exists = set(by_mark)
         self.last_said, self.last_deleted = self.oracle.said, self.oracle.deleted
+        self.oracle.agreed = {e.mark: e.said() for e in hub}
         self.oracle.new_round()
         self.counts["rounds"] += 1
         self.counts["events compared"] += len(hub)
@@ -2744,7 +2767,8 @@ def family(seed: int, edits: int, options: Options, log: Callable[[str], None], 
         if house:
             o = house.oracle
             out |= {"edits": dict(o.edits), "kinds": dict(o.kinds), "faults": dict(house.faults), "counts": dict(house.counts),  # noqa: E501
-                    "unfit": dict(house.unfit), "fields": o.fields, "contested": o.contested, "setting": house.setting,
+                    "unfit": dict(house.unfit), "fields": o.fields, "fields nobody spoke of": o.silent,
+                    "contested": o.contested, "setting": house.setting,
                     "limits": dict(o.limits), "differ": dict(house.differ),
                     "instant": house.instant, "reappeared": house.reappeared, "the program says it kept": house.kept,
                     "events": len(o.ever),
@@ -2813,6 +2837,9 @@ def summary(families: list[dict[str, Any]]) -> dict[str, Any]:
         "kinds": total("kinds"),
         "events": sum(f.get("events", 0) for f in families),
         "parts of events edited": sum(f.get("fields", 0) for f in families),
+        "parts nobody spoke of, compared with the round before": sum(
+            f.get("fields nobody spoke of", 0) for f in families
+        ),
         "of them by two at once": sum(f.get("contested", 0) for f in families),
         "faults": total("faults"),
         "counts": total("counts"),

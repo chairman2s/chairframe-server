@@ -255,6 +255,38 @@ def test_back_after_a_delete_without_an_answer(house: stress.House, service: str
     assert house.here() == set()
 
 
+@pytest.mark.parametrize("so", ["as it was there", "as it was before", "changed there before the delete"])
+def test_back_after_a_delete_without_an_answer_as_it_was_there(house: stress.House, so: str) -> None:
+    """Changed here and deleted here before the change was sent. The delete gets no answer, and somebody saves the
+    event in Apple as it is: that has the old title. Nothing else may be here again, nor what a person had said there
+    since we last read it, which our delete was not meant for."""
+    say(house, "1", "wall.1", set={"title": "#1 Lunch", **DINNER})
+    house.settle()
+    say(house, "2", "wall.1", set={"title": "#1 Dinner"})
+    house.settle()
+    say(house, "3", "wall.1", set={"title": "#1 Supper"})
+    say(house, "4", "wall.1", delete=True)
+    way, ((i, (_, text)),) = house.ways["apple"], house.apple.events().items()
+    assert "#1 Dinner" in text
+    sync(house, "apple", "write crash")
+    assert "wall.1" in i and way.asked[i].left and way.asked[i].left.title == "#1 Dinner"
+    if so != "as it was there":
+        text = text.replace("#1 Dinner", "#1 Lunch")
+    if so == "changed there before the delete":
+        house.apple.put(text, i)
+        assert way.meant(i, way.asked[i].guard) is None
+        return
+    house.apple.put(text, i)
+    later(house, "#1")
+    if so == "as it was before":
+        assert "this is not what was deleted" in back(house)
+        return
+    house.settle()
+    house.check()
+    assert [x[:2] for x in house.reappeared] == [["#1", "apple: a delete, as it was when that was sent"]]
+    assert house.here() == set()
+
+
 def test_back_with_every_write_answered(house: stress.House) -> None:
     made_and_deleted(house, "apple", "write ")
     house.settle()
@@ -871,6 +903,59 @@ def test_a_series_whose_only_date_is_skipped_in_outlook(end: str, kinds: list[st
     o.note("outlook", {"1": None}, {"1": there})
     o.note("apple", {"1": here}, {"1": None})
     assert [kind for kind, *_ in o.verdict({}, set())] == kinds
+
+
+DAILY = {"rrule": "FREQ=DAILY;COUNT=5"}
+
+
+@pytest.mark.parametrize("what", ["place", "own place", "own time", "a cancelled date", "nothing"])
+def test_changed_by_nobody(house: stress.House, what: str) -> None:
+    """The same everywhere, but it is not what it was when all was last at rest, and nobody said so. Somebody did say
+    another thing of the same date."""
+    day, other = "wall.1@2027-05-06", "wall.1@2027-05-07"
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", "location": "Home", **DINNER, **DAILY})
+    for op in (
+        {"id": "2", "key": day, "set": {"location": "Club"}},
+        {"id": "3", "key": other, "set": {"cancelled": True}},
+    ):
+        assert "error" not in house.said_here("wall", {"coll": "overrides", **op})
+    house.settle()
+    house.check()
+    assert "error" not in house.said_here(
+        "wall", {"id": "4", "coll": "overrides", "key": day, "set": {"title": "#1 Party"}}
+    )
+    fault = {"place": ("events", "wall.1", {"location": "Shop"}), "own place": ("overrides", day, {"location": "Home"}),
+             "own time": ("overrides", "wall.1@2027-05-08", {"start": "2027-05-08T19:00", "end": "2027-05-08T20:00"}),
+             "a cancelled date": ("overrides", other, {"cancelled": False})}.get(what)  # fmt: skip
+    if fault:
+        coll, key, put = fault
+        (answer,) = house.store.apply("x", [{"id": "5", "coll": coll, "key": key, "set": put}], tz="Europe/Oslo")
+        assert "error" not in answer
+    house.settle()
+    if not fault:
+        house.check()
+        assert house.oracle.silent
+        return
+    with pytest.raises(stress.Different) as e:
+        house.check()
+    assert "changed by nobody" in {kind for kind, *_ in e.value.wrong}
+
+
+def test_moving_a_series_changes_its_dates(house: stress.House) -> None:
+    """Nobody spoke of the single date, but of the series: that is no change by nobody."""
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", **DINNER, **DAILY})
+    house.settle()
+    house.check()
+    op = {"id": "2", "coll": "overrides", "key": "wall.1@2027-05-06", "set": {"title": "#1 Party", "location": "Club"}}
+    assert "error" not in house.said_here("wall", op)
+    house.settle()
+    house.check()
+    say(house, "3", "wall.1", set={"location": "Club"})
+    house.settle()
+    house.check()
+    say(house, "4", "wall.1", set={"start": "2027-05-09T17:00", "end": "2027-05-09T18:00"})
+    house.settle()
+    house.check()
 
 
 def killed_before_a_delete(h: stress.House, service: str, saved: bool) -> str:
