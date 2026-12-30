@@ -778,9 +778,9 @@ class FakeGoogle:
 
     def _store(self, cal: Calendar, e: Event) -> Event:
         self.count += 1
-        self._last = max(self.now(), self._last + 0.001)
+        self._last = round(max(self.now(), self._last + 0.001), 3)  # never the same millisecond twice
         e["updated"] = datetime.fromtimestamp(self._last, UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-        e["etag"] = f'"{int(self._last * 1000) * 2}{self.count % 10}"'
+        e["etag"] = f'"{round(self._last * 1000) * 2}{self.count % 10}"'
         cal.before[e["id"]] = cal.events.get(e["id"])
         cal.events[e["id"]] = e
         cal.changed[e["id"]] = self.count

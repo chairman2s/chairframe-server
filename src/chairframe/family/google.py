@@ -453,7 +453,8 @@ class _Group:
 
     def etag(self) -> str:
         parts = sorted(f"{r['id']} {r.get('etag') or r.get('status')}" for r in self.parts())
-        return hashlib.sha256("\n".join([self.master.get("etag", ""), *parts]).encode()).hexdigest()[:32]
+        own = self.master.get("etag", "")  # first by itself: a list shows no more of a series that has not changed
+        return f"{_print_text(own)}-{hashlib.sha256(chr(10).join([own, *parts]).encode()).hexdigest()[:32]}"
 
     def all_dates(self) -> str:
         """A fingerprint of what the single dates are now."""
@@ -551,6 +552,9 @@ class GoogleCalendar:
         self.used: Callable[[str], None] | None = None
         self.deletes: Callable[[], None] | None = None
         self.creates: Callable[[str, str], None] | None = None
+        self.doubted: dict[str, Remote] = {}
+        self.still: Callable[[str], None] | None = None
+        self.seen: Callable[[Remote], None] | None = None
         self._url = f"{base_url.rstrip('/')}/calendars/{quote(calendar_id, safe='')}/events"
         self._client = client or httpx.Client(timeout=20)
         self._tz = self._role = ""
@@ -565,30 +569,36 @@ class GoogleCalendar:
             if r.get("recurringEventId"):
                 singles.setdefault(r["recurringEventId"], {})[r["id"]] = r
         out: list[Remote] = []
+
+        def add(remote: Remote) -> None:
+            out.append(remote)
+            if self.seen and not remote.deleted:
+                self.seen(remote)
+
         for mid, raw in masters.items():
             if raw.get("status") == "cancelled":
                 if not full:
-                    out.append(self._deleted(raw))
+                    add(self._deleted(raw))
             elif full:
-                out.append(self._settled(_Group(raw, singles.get(mid, {}), self._home())))
+                add(self._settled(_Group(raw, singles.get(mid, {}), self._home())))
             elif not raw.get("recurrence"):
-                out.append(self._settled(_Group(raw, {}, self._home())))
+                add(self._settled(_Group(raw, {}, self._home())))
             else:  # the exceptions that did not change are not in the answer
                 group = self._read(mid, singles.get(mid, {}))
-                out.append(self._settled(group) if group else self._deleted(raw))
+                add(self._settled(group) if group else self._deleted(raw))
         for mid in singles.keys() - masters.keys():
             group = None if full else self._read(mid, singles[mid])
             if group:
-                out.append(self._settled(group))
+                add(self._settled(group))
                 continue
             if not full and self._is_deleted(mid):  # just now: the next list says so
                 continue
             # Invited to single dates of somebody's series: each is an event of its own here
             for raw in singles[mid].values():
                 if raw.get("status") != "cancelled":
-                    out.append(self._remote(_Group(raw, {}, self._home())))
+                    add(self._remote(_Group(raw, {}, self._home())))
                 elif not full:
-                    out.append(self._deleted(raw))
+                    add(self._deleted(raw))
         return Changes(out, new_token, full)
 
     def get(self, remote_id: str) -> Remote | None:
@@ -700,6 +710,11 @@ class GoogleCalendar:
                 while True:
                     page = self._list(params)
                     items |= {r["id"]: r for r in page["items"]}
+                    for r in page["items"]:
+                        was = self.doubted.get(r["id"])
+                        same = was and r.get("etag") and was.etag.startswith(f"{_print_text(r['etag'])}-")
+                        if was and same and r.get("status") != "cancelled" and self.still:
+                            self.still(was.remote_id)
                     if page.get("nextPageToken"):
                         params["pageToken"] = page["nextPageToken"]
                     elif page.get("nextSyncToken"):

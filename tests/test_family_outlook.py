@@ -23,7 +23,7 @@ from family_fakes.outlook_fake import Fault, Oops, OutlookFake
 
 from chairframe.family import outlook, recur
 from chairframe.family.model import Changed, Denied, Series, ServiceDown
-from chairframe.family.outlook import OutlookCalendar, Tokens, login_poll, login_start
+from chairframe.family.outlook import OutlookCalendar, Tokens, _unpack, login_poll, login_start
 from chairframe.family.series import canon, outward
 
 OSLO = "Europe/Oslo"
@@ -1400,3 +1400,128 @@ def test_a_delete_is_told_of_after_all_that_is_read_first(fake):
     before = len(fake.requests)
     o.delete(made)
     assert [r[0] for r in fake.requests[before:]].index("DELETE") == 1 and told == ["GET"]
+
+
+@pytest.mark.parametrize("takes_it", [True, False])
+@pytest.mark.parametrize("made", ["with it", "after"])
+def test_a_date_that_outlook_shows_like_that_anyway_keeps_its_times(fake, monkeypatch, made, takes_it):
+    """02:00-03:00 every week: in the night that skips 02:00 Outlook shows 03:00-03:00, and we mean 03:00-04:00. Who
+    says 03:00-03:00 for that date has said something, though Outlook has it already. Nobody has written down whether it
+    takes that for a change."""
+    o, day = link(fake), "2027-03-28"
+    patch = fake._patch
+
+    def no_change(e, d, body):
+        same = d and d not in e.singles and body.keys() == {"start", "end", "isAllDay"}
+        if not (same and body["start"]["dateTime"][11:16] == body["end"]["dateTime"][11:16] == "03:00"):
+            patch(e, d, body)
+
+    if not takes_it:
+        monkeypatch.setattr(fake, "_patch", no_change)
+    plain = replace(WEEKLY, start="2027-03-14T02:00", end="2027-03-14T03:00", rrule="FREQ=WEEKLY", overrides={})
+    own = {day: {"start": f"{day}T03:00", "end": f"{day}T03:00"}}
+    assert plain.tz == OSLO
+    if made == "with it":
+        i = o.create("e1", replace(plain, overrides=own)).remote_id
+    else:
+        i = o.create("e1", plain).remote_id
+        assert eq(o.update(o.get(i), replace(plain, overrides=own)).series, replace(plain, overrides=own))
+    assert eq(link(fake).get(i).series, replace(plain, overrides=own))
+    assert [str(d) for d in fake.events[i].singles] == ([day] if takes_it else [])
+    # It stays when the rest is changed, here or by a person there
+    new = replace(plain, title="New", overrides=own)
+    assert eq(o.update(o.get(i), new).series, new)
+    fake.person_edits(i, subject="Theirs")
+    assert eq(o.get(i).series, replace(new, title="Theirs"))
+    # and goes when it is taken away, or when a person gives the date other times
+    assert eq(o.update(o.get(i), plain).series, plain)
+    assert eq(link(fake).get(i).series, plain)
+    o.update(o.get(i), replace(plain, overrides=own))
+    later = {day: {"start": f"{day}T03:00", "end": f"{day}T05:00"}}
+    assert eq(o.update(o.get(i), replace(plain, overrides=later)).series, replace(plain, overrides=later))
+    # Other times for all dates, by a person: what was said of this one was about the old ones
+    o.update(o.get(i), replace(plain, overrides=own))
+    zone = "W. Europe Standard Time"
+    fake.person_edits(
+        i,
+        start={"dateTime": "2027-03-14T10:00:00", "timeZone": zone},
+        end={"dateTime": "2027-03-14T11:00:00", "timeZone": zone},
+    )
+    assert o.get(i).series.overrides == {}
+
+
+@pytest.mark.parametrize("filters", [True, False])
+@pytest.mark.parametrize("who", ["ours", "a person's"])
+def test_one_left_half_done_is_deleted_before_the_rest_is_done(fake, who, filters):
+    """It is read once more to do the rest. Outlook still answers, from Deleted Items: that is not an event."""
+    o = link(fake)
+    o._filters = filters
+    token = o.changes(None).token
+    made = o.create("e1", replace(WEEKLY, overrides=OWN))
+    fake.faults = [Fault("503", method="DELETE")]
+    with pytest.raises(ServiceDown):
+        o.update(made, CUTS["time"](made.series))
+    fake.faults = [Fault("503", method="DELETE") for _ in range(9)]
+    token = o.changes(token).token
+    assert _unpack(token)["half"] == [made.remote_id]
+    fake.faults = []
+    o.delete(o.get(made.remote_id)) if who == "ours" else fake.person_deletes(made.remote_id)
+    for _ in range(2):
+        changes = o.changes(token)
+        assert all(r.deleted for r in changes.items)
+        token = changes.token
+    assert _unpack(token)["half"] == []
+
+
+def test_one_deleted_after_the_list_and_before_it_is_read(fake):
+    o = link(fake)
+    token = o.changes(None).token
+    i = o.create("e1", replace(WEEKLY, overrides=OWN)).remote_id
+    read = o._read
+
+    def first_deleted(event):
+        o._read = read
+        fake.person_deletes(event)
+        return read(event)
+
+    o._read = first_deleted
+    assert [(r.remote_id, r.deleted) for r in o.changes(token).items] == [(i, True)]
+
+
+@pytest.mark.parametrize("if_match", [True, False])
+@pytest.mark.parametrize("change", ["a date", "the title", "delete"])
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [*SKIPPED, ("2027-03-28T03:30", "2027-03-28T04:30"), ("2027-03-28T02:00", "2027-03-28T03:00")],
+)
+def test_moved_while_we_ask_for_the_other_dates(fake, start, end, change, if_match):
+    """Their time of day is that of the series only if they are of the version that we have read. Else a person's move
+    of the series would look like ours, and be undone."""
+    s = replace(WEEKLY, start=start, end=end, overrides={})
+    made = link(fake).create("e1", s)
+    fake.if_match = if_match
+    o, zone = link(fake), "W. Europe Standard Time"
+    ask = o._day_of
+
+    def moved_first(series, day):
+        o._day_of = ask
+        fake.person_edits(
+            made.remote_id,
+            start={"dateTime": "2027-03-28T07:00:00", "timeZone": zone},
+            end={"dateTime": "2027-03-28T08:00:00", "timeZone": zone},
+        )
+        return ask(series, day)
+
+    o._day_of = moved_first
+    new = replace(s, title="New") if change == "the title" else replace(s, overrides={"2027-04-04": {"title": "Away"}})
+    if change == "delete":
+        r = o.get(made.remote_id)
+        assert (r.series.start, r.series.end) == (start, end)
+        with pytest.raises(Changed):
+            o.delete(r)
+    else:
+        with contextlib.suppress(Changed):  # or the answer says so
+            assert o.update(made, new).series.start == "2027-03-28T07:00"
+    assert o._day_of == ask
+    now = link(fake).get(made.remote_id).series
+    assert (now.start, now.end) == ("2027-03-28T07:00", "2027-03-28T08:00")

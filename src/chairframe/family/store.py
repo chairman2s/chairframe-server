@@ -273,11 +273,23 @@ class Store:
         with self._lock:
             return {key: r for key, r in self._data[coll].items() if not r.gone}
 
-    def overrides(self, event: str) -> dict[str, dict[str, Any]]:
-        """The single-date changes of an event, by date."""
+    def overrides(self, event: str, gone: int = 0) -> dict[str, dict[str, Any]]:
+        """The single-date changes of an event, by date. `gone`: those that were deleted with this revision."""
         with self._lock:
             there = self._data["overrides"]
-            return {k[-10:]: there[k].fields for k in sorted(self._under.get(event, ())) if not there[k].gone}
+            return {k[-10:]: there[k].fields for k in sorted(self._under.get(event, ())) if there[k].gone == gone}
+
+    def back_since(self, coll: str, key: str, rev: int) -> bool:
+        """Whether it was made or put back after this revision."""
+        r = self.record(coll, key)
+        if r is None or r.gone or r.rev <= rev:
+            return False
+        with self._lock:
+            row = self._db.execute(
+                "SELECT 1 FROM history WHERE rev>? AND coll=? AND key=? AND before IS NULL AND after IS NOT NULL",
+                (rev, coll, key),
+            )
+            return row.fetchone() is not None
 
     def settings(self) -> dict[str, Any]:
         return DEFAULTS | (self.get("settings", "family") or {})
@@ -1035,7 +1047,7 @@ class _Work:
                 change = dict(change)
                 if change.pop("second", None) and change.get("start") and change.get("end"):
                     a, b = (datetime.fromisoformat(change[k]) for k in ("start", "end"))
-                    a_, b_ = recur.moments(a, b, old["tz"], there[d]["second"])
+                    a_, b_ = recur.moments(a, b, old["tz"] or self.household(), there[d]["second"])
                     change["end"] = recur.show(a + (b_ - a_), False)
                 for name in ("start", "end"):
                     if v := change.get(name):

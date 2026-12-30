@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 from test_family_sync import HOME, House
 
+from chairframe.family import sync as sync_
 from chairframe.family.model import Changed, Changes, Remote, Series, ServiceDown
 
 
@@ -42,6 +43,9 @@ class Plain:
         self.used: Any = None
         self.deletes: Any = None
         self.creates: Any = None
+        self.doubted: dict[str, Remote] = {}
+        self.still: Any = None
+        self.seen: Any = None
         self.events: dict[str, Remote] = {}
         self.bin: dict[str, Remote] = {}
         self.n = self.asked = 0
@@ -56,6 +60,8 @@ class Plain:
         self.later: list[Any] = []
         self.soon: list[Any] = []
         self.clock = lambda: 0.0
+        self.same = False  # an event that is put back has the version it had
+        self.meanwhile: Any = None  # what somebody does when the next list is on its way to us
 
     # people
 
@@ -80,7 +86,7 @@ class Plain:
         ((i, r),) = self.bin.items()
         if i in self.events:
             pytest.skip("a file of that name is there")
-        self.events[i], self.bin = self.touch(r), {}
+        self.events[i], self.bin = r if self.same else self.touch(r), {}
 
     def copy(self) -> None:
         """Our key and mark and all, as Outlook does. An event of its own."""
@@ -124,7 +130,11 @@ class Plain:
         while self.soon:
             self.soon.pop(0)()
         gone, self.told = [Remote(i, deleted=True) for i in self.told if i not in self.events], []
-        return Changes([copy.deepcopy(r) for r in self.events.values()] + gone, "t", True)
+        out = Changes([copy.deepcopy(r) for r in self.events.values()] + gone, "t", True)
+        if self.meanwhile:
+            self.meanwhile, act = None, self.meanwhile
+            act()
+        return out
 
     def get(self, remote_id: str) -> Remote | None:
         self._up(reading=True)
@@ -507,9 +517,46 @@ BESIDE = {
 AGAIN = {made_again, made_again_lost, made_again_late, made_again_half}
 
 
+# "list, X": X is done here while we work through a list of A that was read before it
+WORKING = {
+    "list, delete here": GONE,
+    "list, delete here | restore A": LIVES,
+    "list, delete here | restore B": LIVES,
+    "list, delete here | restore here": LIVES,
+    "list, edit here": LIVES,
+    "list, edit here | delete here": GONE,
+    "edit A + list, delete here": LIVES,
+    "edit A + list, edit here": LIVES,
+    "delete A + list, delete here": GONE,
+    "delete A + list, delete here | restore A": LIVES,
+    "delete A + list, edit here": LIVES,
+    "delete A + list, delete and restore here": LIVES,
+    "delete A + restore A + list, delete here": GONE,
+    "delete A | restore A + list, delete here": GONE,
+    "list, delete and restore here": LIVES,
+    "list, delete and restore here | delete here": GONE,
+}
+WORKING_AFTER_A_DELETE = {
+    "list, restore here": LIVES,
+    "restore A + list, restore here": LIVES,
+    "restore here + list, delete here": GONE,
+    "restore A + restore here + list, delete here": GONE,
+    "restore A + restore here + list, delete here | restore A": LIVES,
+    "restore A + restore here + edit here + list, delete here": GONE,
+    "restore here | list, delete here": GONE,
+    "restore A | list, delete here": GONE,
+    "restore A | delete A + list, delete and restore here": LIVES,
+}
+
+
 def expected(state: Any, acts: str, when: str, must: str, kind: str) -> str:
     if state in UNSEEN and acts in ("delete here", "delete B") and kind != "google":
         return REAPPEARS  # what we made shows up after that: someone may have deleted it there and put it back
+    late = {asked_late, made_again_late}
+    if kind != "google" and when != "before" and (state in late and acts == "list, delete here"):
+        return REAPPEARS  # the same: it was not in that list
+    if kind != "google" and (state, acts, when) == (going_late, "restore here | list, delete here", "after"):
+        return LIVES  # a second one that we asked for arrives after all of that, as with "restore here | delete here"
     if (state, acts, when) == (going_late, "restore here | delete A", "after"):
         return LIVES  # the one that is deleted is one we made in its place, and have not seen
     if state in UNSURE and acts == "delete A":
@@ -518,10 +565,6 @@ def expected(state: Any, acts: str, when: str, must: str, kind: str) -> str:
         return LIVES  # what it has become here was never there
     if (state, acts, when) == (made_again_lost, "restore A | delete A", "after"):
         return LIVES  # the same: nobody has told us that the one that was put back has it now
-    if (state, when) == (made_again_half, "after") and acts.endswith(
-        ("restore A | delete here", "restore A | delete B")
-    ):
-        return LIVES if acts in BESIDE else must  # it could not be read that one was put back: the delete is older news
     return must
 
 
@@ -532,13 +575,30 @@ CASES = [
         ("outlook", "google", "apple") if state in UNSEEN | AGAIN | {half, going_lost, going_late} else ("outlook",)
     )
     for (acts, must), when in itertools.product(
-        (AFTER_A_DELETE if state in DELETED else (TABLE | BESIDE) if state in AGAIN else TABLE).items(),
+        (
+            AFTER_A_DELETE | WORKING_AFTER_A_DELETE
+            if state in DELETED
+            else TABLE | WORKING | (BESIDE if state in AGAIN else {})
+        ).items(),
         ("before", "between", "after"),
     )
 ]
 
 
 def do(f: Family, act: str) -> None:
+    if act.startswith("list, "):
+        acts = act.removeprefix("list, ").replace("delete and", "delete here and").split(" and ")
+
+        def meanwhile() -> None:
+            for one in acts:
+                do(f, one)
+
+        f.a.meanwhile = meanwhile
+        f.step(f.link_a)
+        if f.a.meanwhile:  # there was no list
+            f.a.meanwhile = None
+            meanwhile()
+        return
     f.now += 10
     what, _, where = act.partition(" ")
     if what == "nothing":
@@ -949,6 +1009,31 @@ def test_a_date_with_its_own_notes_saved_again_does_not_undo_that_it_was_cancell
     assert f.store.get("overrides", f"e1@{day}")["cancelled"] is True
 
 
+@pytest.mark.parametrize("own", [False, True])
+@pytest.mark.parametrize("title", ["", "Cup"])
+@pytest.mark.parametrize("seen", ["Own notes", "Other"])
+def test_a_date_saved_again_does_not_undo_its_new_notes(tmp_path: Path, own: bool, title: str, seen: str) -> None:
+    """Outlook drops an empty line when a date is saved, and the notes look like new ones: newer than those that were
+    written here. What else was changed there is an edit, and so are notes with other words."""
+    f = Family(tmp_path)
+    f.football(notes="Own\n\nnotes")
+    day = "2027-01-12"
+    if own:
+        f.store.apply("wall", [{"coll": "overrides", "key": f"e1@{day}", "set": {"location": "Hall"}}], now=f.now)
+    f.rounds(2)
+    f.now += 10
+    f.store.apply("wall", [{"coll": "overrides", "key": f"e1@{day}", "set": {"notes": "New"}}], now=f.now)
+    f.now += 10
+    i = f.a.one()
+    s = f.a.events[i].series
+    date = s.overrides.get(day, {}) | {"notes": seen.replace(" ", "\n")} | ({"title": title} if title else {})
+    f.a.events[i] = f.a.touch(replace(f.a.events[i], series=replace(s, overrides={day: date})))
+    f.rounds()
+    got = f.store.get("overrides", f"e1@{day}")
+    assert (got["notes"], got.get("title") or "") == ("New" if seen == "Own notes" else "Other", title)
+    assert f.a.events[i].series.overrides[day]["notes"] == got["notes"]
+
+
 @pytest.mark.parametrize("then", ["delete", "nothing"])
 def test_a_series_whose_new_notes_arrived_and_its_dates_did_not(tmp_path: Path, then: str) -> None:
     """The date still shows the notes the series had: against the new ones they look like its own. Nobody wrote them."""
@@ -1220,3 +1305,357 @@ def test_a_copy_does_not_take_the_place_of_one_that_waits_to_be_made_again(tmp_p
     f.rounds()
     assert sorted(e["title"] for e in f.store.all("events").values()) == ["Later", "Odd"]
     assert [r.series.title for r in f.a.events.values()] == ["Later"]
+
+
+def ends(f: Family, must: str) -> None:
+    f.rounds()
+    assert len(f.store.all("events")) == len(f.a.events) == len(f.b.events) == (must != GONE)
+
+
+@pytest.mark.parametrize("how", ["the answer says so", "it has another version, and is gone when we ask"])
+def test_gone_there_when_we_delete_it_and_put_back_here_after_that(tmp_path: Path, how: str) -> None:
+    """Our delete found nothing to delete, or another version. Who puts the event back here after that, wants it."""
+    f = Family(tmp_path)
+    live(f)
+    f.delete("events", "e1")
+    delete, get = f.a.delete, f.a.get
+
+    def deleting(remote: Remote) -> None:
+        f.a.delete = delete  # type: ignore[method-assign]
+        if how == "the answer says so":
+            f.a.delete_()
+            f.football(rrule="")
+            raise Changed("gone", gone=True)
+        f.a.get = getting  # type: ignore[method-assign]
+        raise Changed("another version")
+
+    def getting(remote_id: str) -> Remote | None:
+        f.a.get = get  # type: ignore[method-assign]
+        f.a.delete_()
+        f.football(rrule="")
+        return None
+
+    f.a.delete = deleting  # type: ignore[method-assign]
+    ends(f, LIVES)
+
+
+@pytest.mark.parametrize("kind", ["outlook", "google", "apple"])
+def test_put_back_here_while_a_late_create_is_in_the_list(tmp_path: Path, kind: str) -> None:
+    f = Family(tmp_path, kind)
+    first = first_then_another(f)
+    f.kept = ("e1", f.store.get("events", "e1"))
+    do(f, "delete A")
+    with contextlib.suppress(Changed):
+        first()
+    do(f, "list, delete and restore here")
+    ends(f, LIVES)
+
+
+@pytest.fixture
+def waiting(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each list has something that must wait, so the next one is read from the same place."""
+    finish = sync_._Run._finish
+
+    def waits(self: Any, *args: Any) -> None:
+        self.again = True
+        finish(self, *args)
+
+    monkeypatch.setattr(sync_._Run, "_finish", waits)
+
+
+@pytest.mark.parametrize(
+    ("kind", "state", "acts", "must"),
+    [
+        ("outlook", gone_there, "restore A + restore here + list, delete here", GONE),
+        # What we knew of it is over once it is dealt with
+        ("outlook", live, "edit A | delete here | restore A", LIVES),
+        ("apple", live, "delete A + list, delete and restore here | delete A", GONE),
+    ],
+)
+def test_the_same_version_after_it_was_put_back(
+    tmp_path: Path, waiting: None, kind: str, state: Any, acts: str, must: str
+) -> None:
+    """In a service whose versions say what is in an event."""
+    f = Family(tmp_path, kind)
+    f.a.same = True
+    state(f)
+    f.kept = ("e1", f.store.record("events", "e1").fields)
+    for together in acts.split(" | "):
+        for act in together.split(" + "):
+            do(f, act)
+        f.rounds(2)
+    ends(f, must)
+
+
+@pytest.mark.parametrize("waits", [False, True])
+def test_a_version_from_before_that_is_back_and_goes_and_is_back_again(
+    tmp_path: Path, request: pytest.FixtureRequest, waits: bool
+) -> None:
+    if waits:
+        request.getfixturevalue("waiting")
+    f = Family(tmp_path)
+    f.a.same = True
+    live(f)
+    ((i, first),) = f.a.events.items()
+    do(f, "edit A")
+    f.rounds(2)
+    f.a.events[i] = first  # undone in the app
+
+    def both() -> None:
+        do(f, "delete here")
+        do(f, "delete A")
+
+    f.a.meanwhile = both
+    f.step(f.link_a)
+    assert not (f.store.all("events") or f.a.events)
+    with f.sync._tx() as db:  # a round that came to all of it leaves nothing behind
+        assert bool(db.execute("SELECT * FROM sync_sights").fetchall()) == waits
+    do(f, "restore A")
+    ends(f, LIVES)
+
+
+@pytest.mark.parametrize("then", ["taken", "refused", "edit A"])
+def test_an_invitation_first_seen_in_a_list_and_deleted_here_meanwhile(tmp_path: Path, then: str) -> None:
+    """Both of A and B are invited. A says no to our delete: what we read is kept as what was deleted here, so that the
+    next look does not take it for a new one."""
+    f = Family(tmp_path)
+    f.make()
+    f.step(f.link_b)
+    ((_, theirs),) = f.b.events.items()
+    f.a.events["a1"] = replace(theirs, remote_id="a1", etag="a1", key=None, born="", mark="")
+    delete, f.a.delete = f.a.delete, lambda remote: (_ for _ in ()).throw(Refused("Only who made it can"))  # type: ignore[method-assign]
+    do(f, "list, delete here")
+    f.rounds(4)
+    assert not f.store.all("events")
+    assert f.a.events
+    if then == "edit A":
+        do(f, then)
+    if then != "refused":
+        f.a.delete = delete  # type: ignore[method-assign]
+    f.now += 7 * 3600
+    f.rounds(4)
+    assert bool(f.store.all("events")) == (then == "edit A")
+    assert bool(f.a.events) == (then != "taken")
+
+
+def test_a_series_deleted_here_with_its_dates_while_we_read(tmp_path: Path) -> None:
+    """Our change of it was done and not answered, it was deleted there and put back, and then deleted here."""
+    f = Family(tmp_path)
+    f.football()
+    f.rounds(2)
+    f.a.net = "lost"
+    f.edit("overrides", "e1@2027-01-12", title="Changed")
+    f.step(f.link_a)
+    f.a.net = ""
+    do(f, "delete A")
+    f.a.told = []
+    f.rounds(2)
+    do(f, "restore A")
+    do(f, "list, delete here")
+    ends(f, GONE)
+
+
+def only_reads(f: Family, monkeypatch: pytest.MonkeyPatch, n: int = 1) -> None:
+    """Rounds that are killed when the list of A has been read and what it says is saved."""
+
+    def killed(*_: Any) -> None:
+        raise Killed
+
+    with monkeypatch.context() as m:
+        m.setattr(sync_._Run, "_guard", killed)
+        for _ in range(n):
+            with pytest.raises(Killed):
+                f.step(f.link_a)
+
+
+def a_delete_that_never_arrives(f: Family) -> None:
+    live(f)
+    f.delete("events", "e1")
+    f.a.net = "late"
+    f.step(f.link_a)
+    f.a.soon.clear()
+    f.a.net = ""
+
+
+@pytest.mark.parametrize("seen", [0, 1, 2])
+@pytest.mark.parametrize("kind", ["outlook", "google", "apple"])
+def test_saved_again_there_after_a_delete_that_did_not_arrive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, seen: int
+) -> None:
+    """Nothing was changed in it, but it has another version. If we had seen it in the old one since we asked, our
+    delete had not arrived, and nobody has put it back. If not, nobody can know, and it stays."""
+    f = Family(tmp_path, kind)
+    a_delete_that_never_arrives(f)
+    only_reads(f, monkeypatch, seen)
+    f.a.edit("Football")
+    ends(f, GONE if seen else LIVES)
+
+
+@pytest.mark.parametrize("then", ["delete here", "delete here + delete A + restore A", "nothing"])
+@pytest.mark.parametrize("kind", ["outlook", "google", "apple"])
+def test_read_in_a_list_that_does_not_come_to_its_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, then: str
+) -> None:
+    """Ours, made without an answer. It is read before it is deleted here, so nobody has put it back since: unless it
+    has another version by then."""
+    f = Family(tmp_path, kind)
+    f.a.net = "lost"
+    f.make()
+    f.step(f.link_a)
+    f.a.net = ""
+    ((i, r),) = f.a.events.items()
+    f.a.events[i] = replace(r, untouched=False)  # the service cannot tell, or we have finished it
+
+    def changes(token: str | None) -> Changes:
+        f.a.seen(copy.deepcopy(f.a.events[i]))
+        raise ServiceDown("the rest did not come")
+
+    with monkeypatch.context() as m:
+        m.setattr(f.a, "changes", changes)
+        assert f.step(f.link_a).state == "away"
+    for act in then.split(" + "):
+        do(f, act)
+    ends(f, GONE if then == "delete here" else LIVES)
+
+
+def test_the_first_reading_of_a_calendar_saves_nothing_on_the_way(tmp_path: Path) -> None:
+    f = Family(tmp_path)
+    theirs = Remote("x1", "v1", None, "theirs", series=Series("Theirs", "2027-01-05", "2027-01-06", True))
+    changes = f.a.changes
+
+    def reads(token: str | None) -> Changes:
+        f.a.seen(theirs)
+        with f.sync._tx() as db:
+            assert db.execute("SELECT * FROM sync_sights").fetchall() == []
+        return changes(token)
+
+    f.a.changes = reads  # type: ignore[method-assign]
+    assert f.step(f.link_a).state == "ok"
+    assert (f.a.doubted, f.a.still, f.a.seen) == ({}, None, None)
+
+
+@pytest.mark.parametrize("still", [False, True])
+def test_a_list_that_does_not_come_to_its_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, still: bool) -> None:
+    """What the service has seen in the first part of it is saved all the same (`Service.still`)."""
+    f = Family(tmp_path)
+    a_delete_that_never_arrives(f)
+    ((i, r),) = f.a.events.items()
+
+    def changes(token: str | None) -> Changes:
+        assert [(k, x.etag) for k, x in f.a.doubted.items()] == [(i, r.etag)]
+        if still:
+            f.a.still(i)
+        raise ServiceDown("the rest did not come")
+
+    with monkeypatch.context() as m:
+        m.setattr(f.a, "changes", changes)
+        assert f.step(f.link_a).state == "away"
+    f.a.edit("Football")
+    ends(f, GONE if still else LIVES)
+
+
+@pytest.mark.parametrize("kind", ["outlook", "google", "apple"])
+def test_put_back_there_after_a_delete_that_did_not_arrive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """Seen in the old version, then seen that it is gone, and then it is there again."""
+    f = Family(tmp_path, kind)
+    a_delete_that_never_arrives(f)
+    only_reads(f, monkeypatch)
+    f.a.delete_()
+    only_reads(f, monkeypatch)
+    f.a.restore()
+    ends(f, LIVES)
+
+
+def test_deleted_there_twice_while_no_round_ends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """It was put back here and there after the first time. The second is the last thing a person did."""
+    f = Family(tmp_path)
+    live(f)
+    f.a.delete_()
+    only_reads(f, monkeypatch)
+    f.delete("events", "e1")
+    f.football(rrule="")
+    f.a.restore()
+    only_reads(f, monkeypatch)
+    f.a.delete_()
+    ends(f, GONE)
+
+
+@pytest.mark.parametrize(("first", "same"), [("listed", False), ("listed", True), ("made since the last list", False)])
+def test_back_after_a_list_of_changes_and_gone_before_the_next(tmp_path: Path, first: str, same: bool) -> None:
+    """The list says that it is gone, and it is there again when we ask. What the next list is about begins where it
+    was gone: when it is gone again by then, that list has nothing to say (RFC 6578)."""
+    f = Family(tmp_path)
+    f.a.same = same  # it has the version it had
+    now: dict[str, dict[str, str]] = {}
+    acts: list[str] = []
+
+    def changes(token: str | None) -> Changes:
+        there = {i: r.etag for i, r in f.a.events.items()}
+        before = now[token] if token else {}
+        now[new := f"t{len(now)}"] = there
+        items = [copy.deepcopy(f.a.events[i]) for i, etag in there.items() if before.get(i) != etag]
+        items += [Remote(i, deleted=True) for i in before if i not in there]
+        while acts:
+            do(f, acts.pop(0))
+        return Changes(items, new, token is None)
+
+    f.a.changes = changes  # type: ignore[method-assign]
+    f.make()
+    f.step(f.link_b)
+    f.step(f.link_a)
+    if first == "listed":
+        f.step(f.link_a)
+    ((i, _),) = f.a.events.items()
+    do(f, "delete A")
+    acts.append("restore A")
+    f.step(f.link_a)
+    assert i in f.a.events
+    assert f.store.all("events")
+    do(f, "delete A")
+    f.rounds(3)
+    assert not (f.store.all("events") or f.a.events or f.b.events)
+
+
+def test_one_that_no_list_tells_of_is_not_asked_for_every_time(tmp_path: Path) -> None:
+    f = Family(tmp_path)
+    f.make()
+    f.step(f.link_a)
+    asked: list[str] = []
+    get = f.a.get
+    f.a.get = lambda i: asked.append(i) or get(i)  # type: ignore[method-assign, func-returns-value]
+    f.a.changes = lambda token: Changes([], "t", False)  # type: ignore[method-assign]
+    f.rounds(5)
+    assert len(asked) == 1
+
+
+@pytest.mark.parametrize("own", [{}, {"start": "2027-01-12T09:00", "end": "2027-01-12T10:00"}, {"notes": "Bring it"}])
+@pytest.mark.parametrize(
+    "before",
+    [
+        {"title": "Old"},
+        {"title": "Old", "start": "2027-01-12T08:00", "end": "2027-01-12T09:30"},
+        {"location": "Old", "notes": "Old"},
+    ],
+)
+def test_a_cancelled_date_comes_back_as_it_is_there(
+    tmp_path: Path, before: dict[str, Any], own: dict[str, Any]
+) -> None:
+    """What it had before it was cancelled here is still in its record, and is not what it has now."""
+    f = Family(tmp_path)
+    f.football()
+    f.edit("overrides", "e1@2027-01-12", **before)
+    f.rounds(2)
+    f.edit("overrides", "e1@2027-01-12", cancelled=True)
+    f.rounds(2)
+    ((i, there),) = f.a.events.items()
+    assert there.series.overrides == {"2027-01-12": {"cancelled": True}}
+    f.a.events[i] = f.a.touch(
+        replace(there, series=replace(there.series, overrides={"2027-01-12": own} if own else {}))
+    )
+    f.rounds(3)
+    want = {"2027-01-12": own} if own else {}
+    assert [r.series.overrides for x in (f.a, f.b) for r in x.events.values()] == [want, want]
+    dates = f.store.overrides("e1")
+    assert {k: v for k, v in dates.get("2027-01-12", {}).items() if v and k != "all_day"} == own

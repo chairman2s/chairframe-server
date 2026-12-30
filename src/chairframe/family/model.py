@@ -75,6 +75,8 @@ class Remote:
     untouched: bool = False  # the service itself says that nothing was done to it since it was made
     born: str = ""  # which of our creates made it: another one each time, and the same in a copy that a person makes
     mark: str = ""  # which of our creates made it, when we chose that before we sent it (`Service.creates`)
+    # The revision of the hub when this was asked for (sync.py sets it). None: not a reading of its own
+    asked: int | None = field(default=None, compare=False)
 
 
 @dataclass(slots=True)
@@ -92,12 +94,21 @@ class Service(Protocol):
     `made`(id, `Remote.born` or the mark): the service has answered that it made this one now, or that it is there from
     a create before (then without a mark). Called before the next request, as `used` is.
     `used`(id): what was made with that id for this key existed, and somebody has deleted it.
-    `deletes`(): what was to be read before a delete has been, and the next request deletes the event."""
+    `deletes`(): what was to be read before a delete has been, and the next request deletes the event.
+
+    Set before `changes`:
+    `doubted`: the events that we asked to be deleted without an answer, by id, as we knew them (`etag`).
+    `still`(id): one of those is in a list, and nothing was done to it since. Called before the next request.
+    `seen`(event): it has been read, and what was left to do of a change of ours is done. Called before the next
+    request: the answer of `changes` may never come, when another event cannot be read."""
 
     made: Callable[[str, str], None] | None
     used: Callable[[str], None] | None
     deletes: Callable[[], None] | None
     creates: Callable[[str, str], None] | None
+    doubted: dict[str, Remote]
+    still: Callable[[str], None] | None
+    seen: Callable[[Remote], None] | None
 
     def changes(self, token: str | None) -> Changes: ...
 

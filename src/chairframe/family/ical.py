@@ -577,6 +577,10 @@ def write(
     one_date = master.get("RECURRENCE-ID") is not None  # an invitation to one date of someone's series
 
     moved = _moment(old) != _moment(series)
+    if series.rrule and not old.rrule and not one_date and (start := reader.prop(master, "DTSTART")):
+        # A time that the clocks skip meant a later one. For a series it is the time of day of all its dates
+        written = reader.span(master, start.to(series.tz), once=False)
+        moved = moved or written != (series.start, series.end, series.second)
     if moved:
         _put_when(reader, master, series.start, series.end, series, second=series.second)
         if "start" in series.second and series.tz != "UTC":

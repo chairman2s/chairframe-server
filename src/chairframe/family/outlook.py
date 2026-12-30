@@ -729,11 +729,12 @@ def _edited(was: Series | None, now: Series | None) -> bool:
 
 
 def _etag(raw: dict[str, Any]) -> str:
-    """Of the master, the exceptions and the cancelled dates together."""
+    """Of the master, the exceptions and the cancelled dates together. It begins with that of the master alone, which is
+    all that a list shows."""
     parts = [raw.get("changeKey") or raw.get("@odata.etag") or ""]
     parts += sorted(_content(e) for e in raw.get("exceptionOccurrences") or ())
     parts += sorted(raw.get("cancelledOccurrences") or ())
-    return hashlib.sha256("\n".join(parts).encode()).hexdigest()[:32]
+    return f"{_version(raw)}-{hashlib.sha256(chr(10).join(parts).encode()).hexdigest()[:32]}"
 
 
 def _stamp(raw: dict[str, Any]) -> float:
@@ -787,6 +788,9 @@ class OutlookCalendar:
         self.used: Callable[[str], None] | None = None
         self.deletes: Callable[[], None] | None = None
         self.creates: Callable[[str, str], None] | None = None
+        self.doubted: dict[str, Remote] = {}
+        self.still: Callable[[str], None] | None = None
+        self.seen: Callable[[Remote], None] | None = None
         self._given: set[str] = set()  # ids of the events we made
         self._server_time = 0.0  # as the last answer had it
         self._ahead = 0.0  # how far our clock is ahead of Outlook's
@@ -994,6 +998,8 @@ class OutlookCalendar:
                         found = _shift(*when, s.start[:10])
                 if found:
                     break
+            if found and not self._comes_to(found, (s.start, s.end), zone):
+                found = None  # someone has moved the series since we read it: those are the dates of another version
             self._clocks[raw["id"]] = raw.get("changeKey") or "", found
         if found:
             return found
@@ -1002,6 +1008,11 @@ class OutlookCalendar:
         if all(len(t) == 16 and _exists(t, zone) == x for t, x in zip(mine, (s.start, s.end), strict=True)):
             return mine[0], mine[1]
         return s.start, s.end
+
+    def _comes_to(self, said: tuple[str, str], shown: tuple[str, str], zone: str) -> bool:
+        """Whether that is what the clocks make of it, with the end by itself or as long as on the other dates."""
+        by_itself = _exists(said[0], zone), _exists(said[1], zone)
+        return shown in (by_itself, self._on_the_clock(*said, zone)[:2])
 
     def _day_of(self, series: str, day: date) -> Iterator[dict[str, Any]]:
         """The dates of a series around a day."""
@@ -1168,7 +1179,8 @@ class OutlookCalendar:
         for i in sorted(again):
             row = rows.get(i)
             raw = row if full and row and i not in masters else self._read(i)
-            if raw is None:
+            # One that is not as the list has it, or not in the list, can have been deleted: it is read all the same
+            if raw is None or (_version(raw) != seen.get(i) and not self._here(raw)):
                 if not full:
                     gone.append(i)
                 seen.pop(i, None)
@@ -1178,6 +1190,8 @@ class OutlookCalendar:
                 if self._view(raw).state.get("todo"):
                     half.append(i)
             items.append(self._remote(raw))
+            if self.seen:
+                self.seen(items[-1])
         if not full:
             items += [Remote(i, deleted=True, updated=now) for i in dict.fromkeys(gone)]
         new = {
@@ -1194,7 +1208,16 @@ class OutlookCalendar:
 
     def _list(self, params: dict[str, str]) -> dict[str, dict[str, Any]]:
         """Every single event and series master of the calendar (event: List)."""
-        return {r["id"]: r for r in self._pages(f"{self._calendar}/events", params)}
+        rows = {}
+        for r in self._pages(f"{self._calendar}/events", params):
+            self._listed(r)
+            rows[r["id"]] = r
+        return rows
+
+    def _listed(self, row: dict[str, Any]) -> None:
+        was = self.doubted.get(row.get("id") or "")
+        if was and self.still and row.get("changeKey") and was.etag.startswith(f"{_version(row)}-"):
+            self.still(was.remote_id)
 
     def _delta(self, link: str, full: bool, now: float) -> tuple[str, set[str] | None, set[str]]:
         """→ the next link, the events and series it names (None: cannot say), and removed ids of unknown kind.
@@ -1216,6 +1239,7 @@ class OutlookCalendar:
                 a = self._call("GET", path, params, prefer="odata.maxpagesize=200")
                 while True:
                     for e in a.get("value") or ():
+                        self._listed(e)
                         if "@removed" in e:
                             removed.add(e["id"])
                         touched |= {x for x in (e.get("id"), e.get("seriesMasterId")) if x}
@@ -1479,11 +1503,12 @@ class OutlookCalendar:
             is_now = view.seen[d].own if d in view.seen else {}
             if d not in refused and _plain(own) != _plain(is_now) and _has(rule, want.start, d):
                 steps[d] = own
+        silently: dict[str, Any] = {}
         if steps:
-            raw = self._single_dates(raw, view, want, rule, steps, refused)
+            raw = self._single_dates(raw, view, want, rule, steps, refused, silently)
         # What was refused and went with the old times is still reported: else it looks as if a person took it away
-        kept = _kept(old, self._view(raw), refused.keys()) if refused else {}
-        if marked:
+        kept = silently | (_kept(old, self._view(raw), refused.keys()) if refused else {})
+        if marked or kept:
             raw = self._patch_master(raw, {"singleValueExtendedProperties": [self._state(_ours(want), kept=kept)]})
         if refused:
             raise Refused(refused[min(refused)])
@@ -1497,11 +1522,16 @@ class OutlookCalendar:
         rule: Rule,
         steps: dict[str, dict[str, Any]],
         refused: dict[str, str],
+        silently: dict[str, Any],
     ) -> dict[str, Any]:
-        """What is not accepted goes into `refused`, date → words, and the others go on."""
+        """What is not accepted goes into `refused`, date → words, and the others go on. In a night that skips an hour
+        Outlook may show other times than we do, and those may be the very times a date is to have: they are written
+        all the same, so that they are its own. Should Outlook not take that for a change, what was said is remembered
+        (`silently`)."""
         zone = want.tz or view.zone
         wrote: dict[str, dict[str, Any]] = {}
         nothing: set[str] = set()  # to Outlook it is so already
+        again: dict[str, dict[str, Any]] = {}  # and these are written all the same
         todo = sorted(steps, key=lambda d: (not steps[d].get("cancelled"), d))
         while todo:
             left = []
@@ -1512,6 +1542,12 @@ class OutlookCalendar:
                         self._one_date("DELETE", now)
                         wrote[d] = {}
                     elif body := self._date_patch(now, want, d, steps[d], zone):
+                        wrote[d] = {**now, **self._one_date("PATCH", now, body)}
+                    elif "start" in steps[d] and now.get("type") == "occurrence":
+                        when = self._times(now, zone, want)
+                        again[d] = {"own": steps[d], "when": when}
+                        tz = self._tz if want.all_day and len(when[0]) > 10 else zone
+                        body = self._span_json(when[0], when[1], tz, when[2:])
                         wrote[d] = {**now, **self._one_date("PATCH", now, body)}
                     else:
                         nothing.add(d)
@@ -1536,6 +1572,9 @@ class OutlookCalendar:
         for d in want.overrides.keys() | new.seen.keys():
             x, ok = new.seen.get(d), True
             if d in refused:
+                continue
+            if d in again and x is None:
+                silently[d] = again[d]
                 continue
             if d in wrote:
                 if wrote[d]:

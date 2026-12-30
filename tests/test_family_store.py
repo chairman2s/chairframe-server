@@ -346,6 +346,16 @@ def test_all_dates_monthly_and_all_day(store):
     assert (e["start"], e["end"], e["tz"], e["rrule"]) == ("2026-12-02", "2026-12-03", "", "FREQ=WEEKLY;BYDAY=WE")
 
 
+def test_an_all_day_series_moves_with_a_date_that_ends_in_the_hour_that_comes_twice(store):
+    """The series has no zone, and the times of its date are by the clocks of the home."""
+    ok(store, "events", "s", set={"title": "Fair", "start": "2026-10-04", "rrule": "FREQ=WEEKLY;BYDAY=SU"})
+    own = {"start": "2026-10-25T02:45", "end": "2026-10-25T02:15", "all_day": False, "second": ["end"]}
+    ok(store, "overrides", "s@2026-10-25", set=own)
+    ok(store, "events", "s", occurrence="2026-10-04", set={"start": "2026-10-05", "end": "2026-10-06"})
+    moved = store.overrides("s")["2026-10-26"]
+    assert (moved["start"], moved["end"], moved.get("second")) == ("2026-10-26T02:45", "2026-10-26T03:15", None)
+
+
 def test_times_are_the_households_when_the_event_has_another_zone(store):
     fields = {"title": "Call", "start": "2026-12-01T18:30", "end": "2026-12-01T19:30", "tz": "America/New_York"}
     ok(store, "events", "e", set=fields | {"rrule": "FREQ=WEEKLY;BYDAY=TU"})  # 00:30 on Wednesday in Oslo

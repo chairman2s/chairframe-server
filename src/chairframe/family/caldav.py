@@ -8,7 +8,7 @@ import logging
 import re
 import secrets
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -321,6 +321,9 @@ class CalDav:
         self.used: Callable[[str], None] | None = None
         self.deletes: Callable[[], None] | None = None
         self.creates: Callable[[str, str], None] | None = None
+        self.doubted: dict[str, Remote] = {}
+        self.still: Callable[[str], None] | None = None
+        self.seen: Callable[[Remote], None] | None = None
 
     def close(self) -> None:
         self._dav.close()
@@ -368,6 +371,7 @@ class CalDav:
                     etags[path] = None
                 elif r.status < 300 and not r.href.endswith("/"):
                     etags[path] = r.text(f"{D}getetag")
+            self._listed(etags)
             new = (root.findtext(f"{D}sync-token") or "").strip()
             if not new:
                 return None
@@ -381,6 +385,7 @@ class CalDav:
         self._gone(status)
         ctag = found[0].text(f"{CS}getctag") if found else ""
         if old and ctag and old["ctag"] == ctag:
+            self._listed(old["etags"])
             return Changes([], "e:" + json.dumps(old))
         status, found, _ = self._dav.propfind(self._url, "<d:getetag/><d:resourcetype/>", "1")
         self._gone(status)
@@ -391,10 +396,16 @@ class CalDav:
             path, kind = _path(r.href), r.props.get(f"{D}resourcetype")
             if path.rstrip("/") != self._self and not (kind is not None and len(kind)) and r.status < 300:
                 now[path] = r.text(f"{D}getetag")
+        self._listed(now)
         known = old["etags"] if old else {}
         changed: dict[str, str | None] = {p: e for p, e in now.items() if not e or known.get(p) != e}
         changed.update({p: None for p in known if p not in now})
         return Changes(self._read(changed), "e:" + json.dumps({"ctag": ctag, "etags": now}), old is None)
+
+    def _listed(self, etags: Mapping[str, str | None]) -> None:
+        for path, was in self.doubted.items():
+            if self.still and was.etag and etags.get(path) == was.etag:
+                self.still(path)
 
     def _read(self, etags: dict[str, str | None]) -> list[Remote]:
         out = [Remote(p, deleted=True) for p, e in etags.items() if e is None]
@@ -422,6 +433,8 @@ class CalDav:
                 out.append(Remote(path, deleted=True))
             elif data:
                 out.append(self._remote(path, r.text(f"{D}getetag"), data))
+                if self.seen:
+                    self.seen(out[-1])
             else:
                 continue
             seen.add(path)

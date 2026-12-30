@@ -538,3 +538,34 @@ def test_an_invalid_end_that_a_person_wrote_goes_with_our_next_edit() -> None:
     text = ics("UID:1\nSUMMARY:x\nDTSTART;VALUE=DATE:20270105\nDTEND;VALUE=DATE:20270105")
     out = ical.write(replace(outward(read(text)), title="y"), "1", text, HOME, NOW)
     assert forbidden(out) == "" and read(out).end == "2027-01-06"
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "shown"),
+    [
+        ("0100", "0200", ("02:00", "02:00")),
+        ("0130", "0200", ("02:30", "02:30")),
+        ("0130", "0230", ("02:30", "02:30")),
+        ("0030", "0130", ("00:30", "02:30")),
+        ("0200", "0300", ("02:00", "03:00")),
+    ],
+)
+def test_one_in_a_skipped_hour_that_becomes_a_series(start, end, shown):
+    """A person wrote a time that the clocks skip. For one event it means a later one. The series that it becomes here
+    has that one on all its dates, and not the one in the file."""
+    raw = (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\nUID:u\r\nDTSTAMP:20270101T000000Z\r\n"
+        f"DTSTART;TZID=Europe/London:20270328T{start}00\r\nDTEND;TZID=Europe/London:20270328T{end}00\r\n"
+        "SUMMARY:One\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+    one = ical.read(raw, "Europe/London").series
+    assert canon(one, "Europe/London").start == f"2027-03-28T{shown[0]}"
+    want = replace(one, start=f"2027-03-28T{shown[0]}", end=f"2027-03-28T{shown[1]}", rrule="FREQ=WEEKLY;COUNT=3")
+    there = ical.read(ical.write(want, "u", raw, "Europe/London"), "Europe/London").series
+    assert canon(there, "Europe/London") == canon(want, "Europe/London")
+    # and back to one
+    single = replace(want, rrule="")
+    there = ical.read(
+        ical.write(single, "u", ical.write(want, "u", raw, "Europe/London"), "Europe/London"), "Europe/London"
+    )
+    assert canon(there.series, "Europe/London") == canon(single, "Europe/London")

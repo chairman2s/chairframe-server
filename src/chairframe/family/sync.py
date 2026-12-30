@@ -79,6 +79,9 @@ CREATE TABLE IF NOT EXISTS sync_past (
 CREATE TABLE IF NOT EXISTS sync_creates (
   account TEXT NOT NULL, mark TEXT NOT NULL, key TEXT NOT NULL, sent TEXT NOT NULL, at REAL NOT NULL,
   remote_id TEXT NOT NULL, known INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account, mark));
+CREATE TABLE IF NOT EXISTS sync_sights ( -- versions seen there and not dealt with ('': seen that it is gone)
+  account TEXT NOT NULL, remote_id TEXT NOT NULL, etag TEXT NOT NULL, asked INTEGER NOT NULL,
+  PRIMARY KEY (account, remote_id, etag));
 """
 
 
@@ -177,10 +180,23 @@ def merge(
             if a and a.get("cancelled") and _saved_again(b, sr.get(n), remote):
                 out[n] = a
                 continue
-            out[n] = _merge_date(a, b, sr.get(n), lambda f, n=n: hub_time(n, f) > updated)
+            out[n] = _merge_date(
+                a, _own_notes(a, b, sr.get(n), remote), sr.get(n), lambda f, n=n: hub_time(n, f) > updated
+            )
         else:
             out[n] = a if hub_time(n, "") > updated else b
     return out
+
+
+def _own_notes(a: Any, b: Any, was: Any, series: Series) -> Any:
+    """`b`, a date there, without new notes that are the old ones but for an empty line (see _saved_again), when the
+    notes were changed here: they are no edit that could be newer than that."""
+    was = {} if was == _PENDING else was or {}
+    if not a or not b or any(d.get("cancelled") for d in (a, b, was)) or a.get("notes") == was.get("notes"):
+        return b
+    if str(b.get("notes", series.notes)).split() != str(was.get("notes", series.notes)).split():
+        return b
+    return {k: v for k, v in b.items() if k != "notes"} | {k: v for k, v in was.items() if k == "notes"}
 
 
 def _saved_again(date: Any, was: Any, series: Series) -> bool:
@@ -470,6 +486,7 @@ class Syncer:
             db.execute("DELETE FROM sync_links WHERE account=?", (key,))
             db.execute("DELETE FROM sync_past WHERE account=?", (key,))
             db.execute("DELETE FROM sync_creates WHERE account=?", (key,))
+            db.execute("DELETE FROM sync_sights WHERE account=?", (key,))
             db.execute("DELETE FROM sync_accounts WHERE key=?", (key,))
         self.forget_service(key)
 
@@ -713,6 +730,7 @@ def _code(a: Account, said: dict[str, Any]) -> dict[str, Any]:
     return {"code": a.state if a.problem else "", "code_args": {}}
 
 
+_SIGHTS = "SELECT remote_id, etag, asked FROM sync_sights WHERE account=?"
 _PASS = (ServiceDown, Denied, _Leave, _Stop, _Check, sqlite3.Error)  # not about one event
 
 
@@ -726,15 +744,32 @@ class _Run:
         self.dropped: set[str] = set()  # copies of ours taken away in this round: the list still has them
         self.again = False  # something was left lying: read the same news once more next time
         self.young: set[str] = set()  # ids of what was made in this step: after the list was, though the id was in it
+        self.absent: dict[str, int] = {}  # id → the revision of the hub when we asked, and first heard that it is gone
 
     def go(self) -> None:
         s, a = self.s, self.a
-        with s._tx():
+        with s._tx() as db:
             rev = s.store.rev
             keys = self._changed_here(a.hub_rev if a.home == self.home else 0)
-        changes = self.service.changes(a.token)
+            deleting = db.execute(
+                "SELECT key FROM sync_links WHERE account=? AND state='live' AND etag!='' AND instr(intents, '{}')",
+                (a.key,),
+            ).fetchall()
+            links = [s._link(db, "account=? AND key=?", a.key, key) for (key,) in deleting]
+        self.service.doubted = {k.remote_id: Remote(k.remote_id, k.etag, k.key) for k in links if k}
+        self.service.still = lambda remote_id: self._still(remote_id, rev)
+        self.service.seen = lambda remote: self._seen(remote, rev)
+        try:
+            changes = self.service.changes(a.token)
+        finally:
+            self.service.doubted, self.service.still, self.service.seen = {}, None, None
         self.report.reads += 1
-        items = {r.remote_id: r for r in changes.items}
+        with s._tx() as db:
+            sights = {(i, etag): n for i, etag, n in db.execute(_SIGHTS, (a.key,)).fetchall()}
+        items = {r.remote_id: replace(r, asked=rev) for r in changes.items}
+        for i, r in items.items():
+            if r.etag:
+                r.asked = sights.get((i, r.etag), rev)
         gone = {i for i, r in items.items() if r.deleted}
         with s._tx() as db:
             live = dict(
@@ -758,7 +793,29 @@ class _Run:
                 [(a.key, i) for i in gone],
             )
         gone &= set(live)
+        self.absent = {i: sights.get((i, ""), rev) for i in gone}
         with s._tx() as db:
+            # Should we not come to all of it, by a fault or because one has to wait for another, this is what was there
+            # and when we asked. The same version later on is no news of what somebody did in between.
+            # And one that we asked to be deleted, without an answer, was still there if it has the version it had then.
+            known = {
+                i: etag
+                for i, etag, intents in db.execute(
+                    "SELECT remote_id, etag, intents FROM sync_links WHERE account=? AND state='live'", (a.key,)
+                ).fetchall()
+                if {} not in json.loads(intents)
+            }
+            news = [
+                (i, r.etag, r.asked) for i, r in items.items() if not r.deleted and r.etag and r.etag != known.get(i)
+            ]
+            db.executemany(
+                "DELETE FROM sync_sights WHERE account=? AND remote_id=? AND (etag='')=?",
+                [*((a.key, i, True) for i, *_ in news), *((a.key, i, False) for i in self.absent)],
+            )
+            db.executemany(
+                "INSERT OR IGNORE INTO sync_sights VALUES (?,?,?,?)",
+                [(a.key, *x) for x in (*news, *((i, "", n) for i, n in self.absent.items()))],
+            )
             db.executemany(
                 "UPDATE sync_links SET missed=1 WHERE account=? AND remote_id=? AND state='live' AND etag=''",
                 [(a.key, i) for i in gone],
@@ -777,7 +834,7 @@ class _Run:
                 "SELECT key, remote_id, next_at<=? FROM sync_links WHERE account=? AND reread AND remote_id!=''",
                 (s.clock(), a.key),
             ).fetchall()
-        gone_ids = set(gone)
+        gone_ids, back = set(gone), set()
         for remote in items.values():
             if (
                 remote.deleted or remote.series is None or remote.remote_id in self.dropped
@@ -790,7 +847,12 @@ class _Run:
                 link = s._link(db, "account=? AND remote_id=? AND state='live'", a.key, remote_id)
             if link:  # else it was found again under another id
                 # Lists can lag behind a create: ask for the event itself before believing it is gone
+                was = "" if remote_id in gone else link.etag
                 self._look(link.key, link.remote_id)
+                with s._tx() as db:
+                    link = s._link(db, "account=? AND remote_id=? AND state='live'", a.key, remote_id)
+                if link and link.etag != was:  # back since the list: should it go again, the next has nothing to say
+                    back.add(remote_id)
         for key, remote_id, due in aside:
             with s._tx() as db:
                 link = s._link(db, "account=? AND key=?", a.key, key)
@@ -817,8 +879,11 @@ class _Run:
         if self.again:
             self._finish(a.token, rev)
         else:
-            listed = {*unlisted, *(i for i, r in items.items() if not r.deleted)} - self.young
+            listed = {*unlisted, *(i for i, r in items.items() if not r.deleted)} - self.young - back
             with s._tx() as db:
+                db.executemany(
+                    "UPDATE sync_links SET listed=0 WHERE account=? AND remote_id=?", [(a.key, i) for i in back]
+                )
                 db.executemany(
                     "UPDATE sync_links SET listed=1 WHERE account=? AND remote_id=?", [(a.key, i) for i in listed]
                 )
@@ -897,14 +962,55 @@ class _Run:
 
     def _ask(self, remote_id: str) -> Remote | None:
         self.report.reads += 1
+        asked = self.s.store.rev
         try:
             remote = self.service.get(remote_id)
         except _PASS:
             raise
         except Exception as e:  # it may have been deleted between two requests; a second look tells
             log.info("family sync: %s: asking for an event again: %r", self.a.service, e)
+            asked = self.s.store.rev
             remote = self.service.get(remote_id)
-        return None if remote is None or remote.deleted else remote
+        if remote is None or remote.deleted:
+            self.absent.setdefault(remote_id, asked)
+            return None
+        self.absent.pop(remote_id, None)
+        return replace(remote, asked=asked)
+
+    def _still(self, remote_id: str, asked: int) -> None:
+        """The service, while it reads the list: this one is there as it was when we asked for it to be deleted. It is
+        saved at once, since the rest of the list may not come."""
+        with self.s._tx() as db:
+            db.execute(
+                "INSERT OR IGNORE INTO sync_sights SELECT account, remote_id, etag, ? FROM sync_links"
+                " WHERE account=? AND remote_id=? AND state='live'",
+                (asked, self.a.key, remote_id),
+            )
+
+    def _seen(self, remote: Remote, asked: int) -> None:
+        """The service has read this one, and still reads others. Of an event that we have never known nothing is saved:
+        nobody can have deleted it here, and there may be thousands."""
+        row = (self.a.key, remote.remote_id)
+        with self.s._tx() as db:
+            found = db.execute(
+                "SELECT state='live' AND remote_id=? AND etag=? FROM sync_links"
+                " WHERE account=? AND (remote_id=? OR key=?) UNION ALL"
+                " SELECT 0 FROM sync_past WHERE account=? AND remote_id=?",
+                (remote.remote_id, remote.etag, *(self.a.key, remote.remote_id, remote.key or ""), *row),
+            ).fetchall()
+            if remote.etag and found and not any(same for (same,) in found):
+                db.execute("DELETE FROM sync_sights WHERE account=? AND remote_id=? AND etag=''", row)
+                db.execute("INSERT OR IGNORE INTO sync_sights VALUES (?,?,?,?)", (*row, remote.etag, asked))
+
+    def _still_there(self, db: sqlite3.Connection, link: _Link) -> bool:
+        """After we asked for it to be deleted, and before it got another version. Then that delete did not arrive, and
+        who changed it since found it there and put nothing back."""
+        row = (self.a.key, link.remote_id, link.etag)
+        return db.execute(_SIGHTS + " AND remote_id=? AND etag=?", row).fetchone() is not None and bool(link.etag)
+
+    def _dealt_with(self, db: sqlite3.Connection, remote_id: str) -> None:
+        """What we saw of it is in its link now. From here on the same version again is news: it was put back."""
+        db.execute("DELETE FROM sync_sights WHERE account=? AND remote_id=?", (self.a.key, remote_id))
 
     # the hub
 
@@ -926,6 +1032,22 @@ class _Run:
         fields = {f: record.get(f) or "" for f in ("title", "start", "end", "tz", "location", "notes", "rrule")}
         series = canon(Series(**fields, overrides=dates, second=record.get("second") or []), self.home)
         return _Hub(record, dates, series) if series else None
+
+    def _older(self, key: str, remote: Remote) -> bool:
+        """Whether the event was deleted here after we asked for this. What was read then is what was there before, and
+        says nothing of what anybody did about the delete: it is no event that was put back."""
+        r = self.s.store.record("events", key)
+        return r is not None and remote.asked is not None and remote.asked < r.gone
+
+    def _was_here(self, key: str) -> Units:
+        """What a deleted event was, with the dates that went with it."""
+        r = self.s.store.record("events", key)
+        if r is None or not r.gone:
+            return {}
+        dates = self.s.store.overrides(key, r.gone)
+        fields = {f: r.fields.get(f) or "" for f in ("title", "start", "end", "tz", "location", "notes", "rrule")}
+        series = canon(Series(**fields, overrides=dates, second=r.fields.get("second") or []), self.home)
+        return units(series) if series else {}
 
     def _heir(self, key: str) -> str:
         """The event this one has become: "this and all later dates" from its first date on deletes it here and makes
@@ -1006,7 +1128,8 @@ class _Run:
         is_now = got.series.overrides.get(d) or {}
         put: dict[str, Any] = {"cancelled": None}
         for part in _DATE_PARTS:  # what is as it was stays as it was said: 02:30 when the clocks skip it
-            if any(own.get(f) != is_now.get(f) for f in part):
+            # Of a cancelled one it does not show what its record still says from before
+            if is_now.get("cancelled") or any(own.get(f) != is_now.get(f) for f in part):
                 put |= {f: own.get(f) for f in part if f in own or f in has}
                 if "start" in part:
                     put["all_day"] = len(own["start"]) == 10 if "start" in own else None
@@ -1047,7 +1170,10 @@ class _Run:
                 return "" if old and old.state == "live" else key
             if back and old and old.state == "new" and old.intents:  # may have been made, or will be
                 self._past(db, _ORPHAN + key, key, old.intents)
-            if back and old and old.state == "new" and self._hub(key) is None:
+            older = self._older(key, remote)
+            if back and old and old.state == "gone" and older:  # it was put back here as well, and deleted after that
+                old.state, old.etag = "new", ""
+            if back and old and old.state == "new" and self._hub(key) is None and not older:
                 there = canon(remote.series, self.home) if remote.series and not remote.born else None
                 if there and any(i and not changed(there, i) for i in old.intents):
                     self.report.kept += 1  # the same file again: perhaps it is only ours that arrived
@@ -1121,7 +1247,7 @@ class _Run:
             )
             if back or orphan is not None:
                 # Deleted here: then it was put back since
-                here = json.dumps((began or orphan or {}) if self._hub(key) else {})
+                here = json.dumps((began or orphan or {}) if self._hub(key) or older else {})
                 db.execute(
                     "UPDATE sync_links SET sh=?, sr=?, intents='[]' WHERE account=? AND key=?",
                     (here, here, a.key, key),
@@ -1171,6 +1297,7 @@ class _Run:
             if plan is None:
                 return
             self.report.writes += 1
+            asked = self.s.store.rev
             try:
                 got = self._write(key, plan)
             except Changed as e:
@@ -1182,6 +1309,8 @@ class _Run:
                 if plan.kind == "create" or plan.remote is None:
                     seen = UNSEEN
                 else:
+                    if e.gone:
+                        self.absent.setdefault(plan.remote.remote_id, asked)
                     try:
                         seen = None if e.gone else self._ask(plan.remote.remote_id)
                     except _PASS:
@@ -1290,7 +1419,7 @@ class _Run:
                 self._gone(db, link)
                 return True
             link.made = link.made or link.state == "new"
-            self._know(link, got)
+            self._know(db, link, got)
             if plan.kind == "create":
                 self.young.add(got.remote_id)
             assert plan.series
@@ -1316,7 +1445,7 @@ class _Run:
             s._save(db, link)
             return done
 
-    def _know(self, link: _Link, remote: Remote) -> None:
+    def _know(self, db: sqlite3.Connection, link: _Link, remote: Remote) -> None:
         if link.etag and link.etag != remote.etag:
             link.old_etags = [*[e for e in link.old_etags if e != link.etag], link.etag][-8:]
         link.born = remote.mark or remote.born or (link.born if link.remote_id == remote.remote_id else "")
@@ -1326,6 +1455,7 @@ class _Run:
         link.uid, link.updated = remote.uid or link.uid, remote.updated
         link.old_etags = [e for e in link.old_etags if e != link.etag]
         link.missed = False
+        self._dealt_with(db, remote.remote_id)
 
     def _past(self, db: sqlite3.Connection, remote_id: str, key: str, sr: Any) -> None:
         now = self.s.clock()
@@ -1451,7 +1581,7 @@ class _Run:
             db.execute("DELETE FROM sync_links WHERE account=? AND key=?", (link.account, link.key))
             link.key = self._again(db, link.key)
         got = self._bring(link.key, self._hub(link.key), series, not remote.key, remote.updated)
-        self._know(link, remote)
+        self._know(db, link, remote)
         self._agree(link, units(got), units(series))
         link.why, link.tries, link.next_at, link.reread, link.intents = "", 0, 0.0, False, []
         self.s._save(db, link)
@@ -1519,7 +1649,7 @@ class _Run:
 
     def _lost(self, db: sqlite3.Connection, link: _Link, hub: _Hub | None) -> _Plan | None:
         """It is gone there."""
-        if hub is None or self._deleted_there(db, link, hub):
+        if hub is None or self._deleted_there(db, link, hub, self.absent.get(link.remote_id)):
             self._gone(db, link)
             return None
         kept = self._elsewhere(db, link)
@@ -1537,8 +1667,11 @@ class _Run:
         ).fetchone()[0]
         return elsewhere is not None and (elsewhere >= self.a.synced_at or not self.a.mirror)
 
-    def _deleted_there(self, db: sqlite3.Connection, link: _Link, hub: _Hub) -> bool:
-        """A person has deleted it there: then it goes here too, unless it was changed here since."""
+    def _deleted_there(self, db: sqlite3.Connection, link: _Link, hub: _Hub, asked: int | None) -> bool:
+        """A person has deleted it there: then it goes here too, unless it was changed here since. Or put back here
+        since `asked`, the revision of the hub when we asked and heard of that."""
+        if asked is not None and self.s.store.back_since("events", link.key, asked):
+            return False
         # {}: we asked for it to be deleted, and it has been put back here since
         if changed(hub.series, link.sh) or {} in link.intents or self._elsewhere(db, link):
             return False
@@ -1554,14 +1687,14 @@ class _Run:
         # With an id of its own each time, what was sent with it is found another way, see _key_for
         if (sent_so := self._first_seen(db, link.key, remote)) and not remote.born:
             # It could only arrive when the one that we knew there was gone, by a person's hand or by ours
-            if late and hub and link.state == "live" and was and self._deleted_there(db, link, hub):
+            if late and hub and link.state == "live" and was and self._deleted_there(db, link, hub, remote.asked):
                 hub = None
             if hub or not (late or link.state == "gone"):
                 link.state = "new" if link.state == "gone" else link.state
                 link.intents, link.made = [i for i in link.intents if not i], True
                 link.sh, link.sr = dict(sent_so[0]), dict(sent_so[0])
         if late and hub is None:
-            self._know(link, remote)
+            self._know(db, link, remote)
             link.sh, link.sr, link.intents, link.pending = dict(r), dict(r), [], True
             self.s._save(db, link)
             return _Plan("delete", remote, None)
@@ -1584,16 +1717,25 @@ class _Run:
             # Known to be the event that was deleted here. One that we have not seen before (`new`), or that has another
             # version since a delete of ours that got no answer, may as well be one that a person has put back: then it
             # stays. To delete it once more is a nuisance, to lose it is a loss.
+            older = self._older(link.key, remote)
+            was_here = self._was_here(link.key) if older else {}
             unseen = link.state == "new" and not remote.untouched
-            unsure = unseen or link.missed or ({} in link.intents and link.etag != remote.etag)
+            changed_since = {} in link.intents and link.etag != remote.etag and not self._still_there(db, link)
+            unsure = unseen or link.missed or changed_since
+            unsure = unsure and not older
             as_it_was = link.state != "gone" and link.sr and not changed(there, link.sr)
+            as_it_was = as_it_was or (older and bool(was_here) and not changed(there, was_here))
             if as_it_was and not unsure:
                 if link.why and link.next_at > self.s.clock() and link.etag == remote.etag:
                     return None  # it was refused; later
-                self._know(link, remote)
+                self._know(db, link, remote)
+                if older and (not link.sr or changed(there, link.sr)):  # should it be refused, this is what is there
+                    link.sh, link.sr = dict(r), dict(r)
                 link.pending = True
                 asked = {} in link.intents
                 self.s._save(db, link)
+                if asked:  # that one did not arrive, and the next may not be sent
+                    self._still(link.remote_id, self.s.store.rev)
                 return _Plan("delete", remote, None, asked)
             heir = self._heir(link.key)
             if heir and heir == _made_key(f"{link.key} again"):
@@ -1606,7 +1748,7 @@ class _Run:
                     return self._both(db, link, self._hub(heir), remote, there)
             if heir:
                 # What was changed there is for the event this has become. That one is made there, and this one goes.
-                self._know(link, remote)
+                self._know(db, link, remote)
                 if there_now := self._hub(heir):
                     self._merge(link, heir, there_now, remote, there, r)
                 link.sh, link.sr, link.pending = dict(r), dict(r), True
@@ -1620,7 +1762,7 @@ class _Run:
         if link.state == "gone":
             link.sh, link.sr = {}, {}
         got = self._merge(link, link.key, hub, remote, there, r)
-        self._know(link, remote)
+        self._know(db, link, remote)
         if not self._agree(link, units(got), r):
             link.pending, link.intents, link.why, link.tries = False, [], "", 0
             link.reread, link.next_at = False, 0.0
@@ -1649,6 +1791,8 @@ class _Run:
         Not before what is read first, or a program that stops there leaves a doubt about something it never asked."""
         with self.s._tx() as db:
             link = self.s._link(db, "account=? AND key=?", self.a.key, key)
+            if link:  # what was seen before that says nothing of this one
+                self._dealt_with(db, link.remote_id)
             if link and {} not in link.intents:
                 link.intents = [*link.intents, {}][-6:]
                 self.s._save(db, link)
@@ -1720,6 +1864,13 @@ class _Run:
     def _finish(self, token: str | None, rev: int) -> None:
         s, a = self.s, self.a
         with s._tx() as db:
+            if not self.again:
+                db.execute(  # but for what tells of a delete that has no answer yet
+                    "DELETE FROM sync_sights WHERE account=? AND NOT EXISTS (SELECT 1 FROM sync_links k"
+                    " WHERE k.account=sync_sights.account AND k.remote_id=sync_sights.remote_id"
+                    " AND k.etag=sync_sights.etag AND k.state='live' AND instr(k.intents, '{}'))",
+                    (a.key,),
+                )
             unfit = db.execute(
                 "SELECT why, COUNT(*) FROM sync_links WHERE account=? AND why!='' GROUP BY why ORDER BY 2 DESC",
                 (a.key,),
