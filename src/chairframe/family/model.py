@@ -104,6 +104,8 @@ class Service(Protocol):
     `used`(id): what was made with that id for this key existed, and somebody has deleted it.
     `found`(id, dates, zone, when): a person had given these dates of the event something of their own, and a change of
     ours has just taken the dates from its series. Called before they go there. The dates' own values, as in `Series`.
+    `recall`(id, series, dates): the series, where these dates are as we last saw them there, if we did after a change
+    of ours was cut off. Asked before the rest of that change is done: what a person did there meanwhile is known.
     `asleep`(id): what dates have here that the series of the event does not have now, for when it has them again there.
     `deletes`(): what was to be read before a delete has been, and the next request deletes the event.
 
@@ -131,6 +133,7 @@ class Service(Protocol):
     seen: Callable[[Remote], None] | None
     found: Callable[[str, dict[str, Any], str, float], None] | None
     asleep: Callable[[str], dict[str, dict[str, Any]]] | None
+    recall: Callable[[str, Series, tuple[str, ...]], Series] | None
 
     def changes(self, token: str | None) -> Changes: ...
 

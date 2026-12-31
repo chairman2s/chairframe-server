@@ -4,13 +4,16 @@ have it: what any of them said is not lost, and what nobody said does not appear
 from __future__ import annotations
 
 import contextlib
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-import family_stress as fs
 import pytest
-from test_family_amid import DAY, SERVICES, WEEKLY, Home
+
+sys.path[:0] = [str(Path(__file__).parent), str(Path(__file__).parent.parent / "tools")]
+import family_stress as fs  # noqa: E402
+from test_family_amid import DAY, SERVICES, WEEKLY, Home  # noqa: E402
 
 LATER = "2027-11-15"
 GOOGLE = [x for x in SERVICES if x[0] == "google"]

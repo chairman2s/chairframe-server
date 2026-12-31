@@ -773,9 +773,24 @@ class _Work:
             self.set_all(self.follow_day(key, on, self.knows(base)), on, new, base)
         else:
             knew = op.get("knew") if self.merging else None
-            self.set(coll, self.follow(coll, key, self.knows(base if knew is None else knew)), new, base)
+            to = self.follow(coll, key, self.knows(base if knew is None else knew))
+            if knew is not None and to != key and new.get("cancelled") and self.unheard((key, to), knew):
+                self.kept = True  # an edit beats it
+                return
+            self.set(coll, to, new, base)
 
     # ---- one record ----
+
+    def unheard(self, keys: Iterable[str], knew: int) -> bool:
+        """Whether one of these, a date before and after a split of its series, was given something after `knew`. The
+        split itself has written it anew, and gave it nothing."""
+        splits = {rev for given in self.store._splits.values() for _, rev in given}
+        there = [r for r in (self.find("overrides", k) for k in keys) if r and not r.fields.get("cancelled")]
+        return any(
+            r.fields.get(n) is not None and rev > knew and rev not in splits
+            for r in there
+            for n, (_, rev) in r.times.items()
+        )
 
     def write(self, coll: str, key: str, fields: dict[str, Any], gone: bool = False) -> None:
         old = self.find(coll, key)
@@ -1082,7 +1097,8 @@ class _Work:
                 new = new | {"start": shown["start"]}
             elif not new.get("end"):
                 new = new | {"end": self.as_long(new["start"], shown)}
-        if own := {k: v for k, v in this.items() if k not in new}:
+        said = new.keys() | ({"all_day", "second"} if new.get("start") else set())  # of the times that it had
+        if own := {k: v for k, v in this.items() if k not in said}:
             there[on.isoformat()] = own
         else:
             there.pop(on.isoformat(), None)

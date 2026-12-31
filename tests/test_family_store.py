@@ -330,6 +330,14 @@ def test_all_dates_said_from_one_that_was_changed(store):
     assert store.overrides("e") == {"2026-12-08": {"notes": "Bring water"}}
 
 
+def test_all_dates_said_from_one_leave_nothing_of_its_times(store):
+    """That it was all day belongs to them: left alone, it would make the date all day once the series is not."""
+    ok(store, "events", "r", set={"title": "Trip", "start": "2026-01-31", "all_day": True, "rrule": "FREQ=MONTHLY"})
+    ok(store, "overrides", "r@2026-03-31", set={"start": "2026-03-31", "end": "2026-04-03", "all_day": True})
+    ok(store, "events", "r", occurrence="2026-03-31", set={"start": "2026-03-31", "end": "2026-04-03"})
+    assert store.overrides("r") == {}
+
+
 def test_all_dates_monthly_and_all_day(store):
     ok(store, "events", "r", set={"title": "Rent", "start": "2026-01-15", "rrule": "FREQ=MONTHLY;BYMONTHDAY=15"})
     ok(store, "overrides", "r@2026-05-15", set={"title": "Rent up"})

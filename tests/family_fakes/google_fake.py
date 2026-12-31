@@ -495,7 +495,10 @@ class FakeGoogle:
         }
 
     def _envelope(self, cal: Calendar) -> Event:
-        return {"kind": "calendar#events", "etag": f'"p{self.count}"', "timeZone": cal.tz, "accessRole": cal.role}
+        # events.list: "updated: Last modification time of the calendar (as a RFC3339 timestamp)"
+        at = datetime.fromtimestamp(self._last, UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        own = {"timeZone": cal.tz, "accessRole": cal.role, "updated": at}
+        return {"kind": "calendar#events", "etag": f'"p{self.count}"'} | own
 
     def _list(self, cal: Calendar, params: dict[str, str], types: list[str]) -> Event:
         if set(types) - set(_TYPES):

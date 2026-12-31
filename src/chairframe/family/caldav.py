@@ -329,6 +329,7 @@ class CalDav:
         self.seen: Callable[[Remote], None] | None = None
         self.found: Callable[[str, dict[str, Any], str, float], None] | None = None
         self.asleep: Callable[[str], dict[str, dict[str, Any]]] | None = None
+        self.recall: Callable[[str, Series, tuple[str, ...]], Series] | None = None
 
     def close(self) -> None:
         self._dav.close()

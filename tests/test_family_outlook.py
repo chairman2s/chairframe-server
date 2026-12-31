@@ -1581,3 +1581,30 @@ def test_moved_while_we_ask_for_the_other_dates(fake, start, end, change, if_mat
     assert o._day_of == ask
     now = link(fake).get(made.remote_id).series
     assert (now.start, now.end) == ("2027-03-28T07:00", "2027-03-28T08:00")
+
+
+@pytest.mark.parametrize("shown", [True, False])
+def test_a_version_that_any_answer_has_shown_since_holds_a_write_back(fake: OutlookFake, shown: bool) -> None:
+    """An Outlook that does not look at If-Match, and a person who moves the event after we read it. Any list that we
+    ask for before we write shows its new version."""
+    fake.if_match = False
+    o = link(fake)
+    made = o.create("e1", Series(title="Dinner", start="2027-01-05T17:00", end="2027-01-05T18:00", tz=OSLO))
+    really = o._write
+
+    def write(raw, series):
+        fake.person_edits(made.remote_id, subject="Theirs")
+        if shown:
+            o._list({"$select": "id"})
+        return really(raw, series)
+
+    o._write = write
+    if shown:
+        with pytest.raises(outlook.Changed):
+            o.update(made, replace(made.series, title="Ours"))
+    else:  # no answer had it: nothing can tell (docs/family-outlook.md)
+        o.update(made, replace(made.series, title="Ours"))
+    o._write = really
+    now = o.get(made.remote_id)
+    assert now.series.title == ("Theirs" if shown else "Ours")
+    assert o.update(now, replace(now.series, title="Later")).series.title == "Later"

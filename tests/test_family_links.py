@@ -48,6 +48,7 @@ class Plain:
         self.seen: Any = None
         self.found: Any = None
         self.asleep: Any = None
+        self.recall: Any = None
         self.arrived: dict[str, Any] = {}
         self.events: dict[str, Remote] = {}
         self.bin: dict[str, Remote] = {}

@@ -159,6 +159,29 @@ def test_a_create_whose_answer_was_lost_finds_itself(fake):
     assert len(cal.changes(None).items) == 1
 
 
+@pytest.mark.parametrize("theirs", [False, True])
+def test_only_what_a_person_gave_a_date_that_the_series_lost_is_told(one, theirs):
+    """We had put a date back as its series was; then somebody renames the series and lets it end before that date."""
+    said = []
+    cal = link(one)
+    cal.found = lambda remote_id, dates, zone, when: said.append(dates)
+    zone = {"timeZone": OSLO}
+    texts = {"summary": "Old title", "location": "", "description": ""}
+    at = {"start": {"dateTime": "2027-01-19T17:00:00+01:00", **zone}, "end": {"dateTime": "2027-01-19T18:00:00+01:00"}}
+    stray = {"id": "s_20270119T160000Z", "originalStartTime": at["start"], **texts, **at}
+    first = {
+        "start": {"dateTime": "2027-01-05T17:00:00+01:00", **zone},
+        "end": {"dateTime": "2027-01-05T18:00:00+01:00"},
+    }
+    rule = ["RRULE:FREQ=WEEKLY;UNTIL=20270112T225959Z"]
+    group = g._Group({"id": "s", **texts, "summary": "New title", **first, "recurrence": rule}, {}, OSLO)
+    stray["extendedProperties"] = {"private": {g._WROTE: group.print(group._content(stray))}}
+    if theirs:
+        stray["summary"] = "Their title"
+    cal._tell(group, {"at": 1, "known": []}, stray)
+    assert said == ([{"2027-01-19": {"title": "Their title"}}] if theirs else [])
+
+
 def test_a_deleted_key_gets_a_new_id(one):
     cal = link(one)
     ids = set()

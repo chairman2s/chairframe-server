@@ -66,6 +66,15 @@ INSTANT_OUTLOOK = (
     "what a person gave one date in Outlook, in the same instant in which we changed the times or the rule of the"
     " series, was lost: Outlook drops its dates then"
 )
+INSTANT_MOVE = (
+    "what a person gave one date in Google, in the same instant in which we moved its series, was lost: Google puts the"
+    " dates of a moved series back (avoidable, at a price we do not take: a new event in place of the old at each move)"
+)
+INSTANT_BLIND = (
+    "a time or rule that a person gave a series in Outlook, in the same instant in which we changed it, was partly"
+    " written over: that Outlook ignores If-Match"
+)
+ACCEPTED = (INSTANT, INSTANT_MOVE, INSTANT_OUTLOOK, INSTANT_BLIND)  # in the instant of a write of ours; no others
 ZONES = (HOME, HOME, HOME, HOME, "America/New_York", "Asia/Tokyo", "Europe/London")
 FIRST, LAST = date(2026, 12, 1), date(2029, 2, 1)  # the years looked at
 DAYS = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
@@ -1766,8 +1775,9 @@ class Oracle:
         self.moved: dict[str, str] = {}  # what came out of a split -> what was split
         # (event, part): what a person said of one date in Google after our last read of the event and before our write
         # of the same field of its series, and what the wall had there then. From `Trouble.raced`, not the program.
-        # Or of one date in Outlook, before our write of the times or the rule of its series (`Trouble.dropped`)
-        self.raced: dict[tuple[str, str], tuple[int, Any]] = {}
+        # Or before our move of its series there, or of one date in Outlook, before our write of the times or the rule
+        # of its series, or of those themselves (`Trouble.dropped`). Last, which of the accepted limits that is
+        self.raced: dict[tuple[str, str], tuple[int, Any, str]] = {}
         # A date that a person had cancelled, when an edit gave it back to its series: who still had the cancel then
         self.held: dict[tuple[str, str], set[str]] = {}
         self.instant: list[
@@ -2139,6 +2149,12 @@ class Oracle:
                     )
         for part in {**was, **now}:
             day, _, name = part.rpartition(" ")
+            if day in days and f"{day} gone" in spoken and name in ("title", "location", "notes") and part in now:
+                # It was cancelled, or put back: with what it or its series ever had, and not with what nobody ever said
+                ever = {x for v in states for x in (v.said()[name], v.said().get(part))}
+                ever |= {v for m in self._line(mark) for x, v in self.once.get((m, day), ()) if x == name}
+                if part not in spoken and now[part] not in ever:
+                    yield "changed by nobody", mark, f"{part} is {now[part]!r}, which nobody gave it; {self._all(mark)}"
             if part in spoken or (day and (f"{day} gone" in spoken or day not in days)):
                 continue
             if day and day not in before and (part not in now or name != "gone" or self._once_gone(mark, day)):
@@ -2387,10 +2403,16 @@ class Oracle:
     def _in_the_instant(self, mark: str, part: str, edits: list[Said], now: dict[str, Any], got: Any) -> bool:
         """Lost because it was said between our last read of the event and a write of ours to its series, which wrote
         over it. Only when that was the last word on this part, and it is now as it was here then, or as its series."""
-        at, wall = self.raced.get((mark, part), (0, ""))
-        if at != edits[-1].n or not (got == wall or part not in now):
+        at, left, why = self.raced.get((mark, part), (0, "", ""))
+        if at != edits[-1].n or not (got == left or part not in now):
             return False
-        why = INSTANT_OUTLOOK if edits[-1].side == "outlook" else INSTANT
+        day, _, name = part.rpartition(" ")
+        for f in ("title", "location", "notes") if name == "gone" else ():  # and nothing else happened to that date
+            said = [s.after for s in self.said[mark].get(f"{day} {f}", ())]
+            states = [self.agreed.get(mark), *(v for s in self._all(mark) for v in (s.was, s.now))]
+            some = [x for v in states if v for x in (v.said()[f], v.said().get(f"{day} {f}"))]
+            if now.get(f"{day} {f}", now[f]) not in [now[f], *said, *some]:
+                return False
         self.instant.append((mark, part, f"it is {got!r}, not {edits[-1].after!r}, said in the same instant", why))
         return True
 
@@ -2435,6 +2457,19 @@ class Oracle:
             if self._in_the_instant(mark, part, edits, now, got):
                 return
             yield "cancel lost", mark, f"{day} is there again, and nobody spoke of it: {edits}; {self._all(mark)}"
+            return
+        elif (
+            day
+            and got
+            and not origin
+            and all(s.before and not s.after and s.now and day in s.now.spans() for s in edits)
+            and not {s.n for s in edits} & {s.n for s in parts.get("time", ())}
+        ):
+            # They only put it back, and it is there, whatever its series was given meanwhile. Not when they moved the
+            # series: then the service brings them all back by itself, and nobody asked for that
+            if self._in_the_instant(mark, part, edits, now, got):
+                return
+            yield "cancelled again", mark, f"{day} was put back, and nobody cancelled it: {edits}; {self._all(mark)}"
             return
         elif day and got and (s := self._edited_after(mark, day, edits)):
             yield "cancelled over an edit", mark, f"{day}, of {edits} and then {s}"
@@ -2979,29 +3014,48 @@ class Trouble(httpx.BaseTransport):
             if not day or f not in ("title", "location", "notes") or a[f] == b[f] or b.get(part, b[f]) != b[f]:
                 continue
             said = oracle.said.get(old.mark, {}).get(part, [])
-            if said and (s := said[-1]).side == "google" and s.after == value and s.n > self.seen.get(i, oracle.n):
-                hub = [
-                    e.said()
-                    for k in self.h.store.all("events")
-                    if (e := read_hub(self.h.store, k)) and e.mark == old.mark
-                ]
-                if len(hub) == 1:
-                    oracle.raced[old.mark, part] = s.n, hub[0].get(part, hub[0][f])
+            if not said or (s := said[-1]).side != "google" or s.after != value or s.n <= self.seen.get(i, oracle.n):
+                continue
+            if len(hub := self.here(old.mark)) == 1:
+                oracle.raced[old.mark, part] = s.n, hub[0].get(part, hub[0][f]), INSTANT
+        # Moved by us: Google puts its dates back then, with all that a person has just given one, and brings back one
+        # that they have just cancelled. Or they put one back, and it is cancelled again as all that we had cancelled
+        times = json.loads(q.content).keys() & {"start", "end", "recurrence"}
+        if self.h.setting["rewrites"] != "reported" or not times or a["time"] == b["time"]:
+            return answer
+        for part, said in oracle.said.get(old.mark, {}).items():
+            day, _, f = part.rpartition(" ")
+            s = said[-1]
+            if not day or s.side != "google" or s.after != a.get(part) or s.n <= self.seen.get(i, oracle.n):
+                continue
+            if oracle.raced.get((old.mark, part), (0,))[0] == s.n or (
+                b.get(part) == s.after and (f != "gone" or s.after)
+            ):
+                continue
+            if len(hub := self.here(old.mark)) == 1:
+                oracle.raced[old.mark, part] = s.n, hub[0].get(part, hub[0].get(f)), INSTANT_MOVE
         return answer
+
+    def here(self, mark: str) -> list[dict[str, Any]]:
+        """What the wall has now of the events of this mark."""
+        events = (read_hub(self.h.store, k) for k in self.h.store.all("events"))
+        return [e.said() for e in events if e and e.mark == mark]
 
     def dropped(self, i: str, q: httpx.Request) -> httpx.Response:
         """Gives it to Outlook. When our write of a series' times or rule takes from a date what a person gave it after
         we had last read any of the event, notes that. Nothing could tell us: the write is of the version that we read,
         or Outlook had refused it, and what the dates had is gone with the answer. Graph has no way to ask for changes
         since a version without a public address (docs/family-outlook.md)."""
-        p, oracle, times = self.h.people["outlook"], self.h.oracle, False
+        p, oracle, times, blind = self.h.people["outlook"], self.h.oracle, False, False
         if q.method == "PATCH":
             times = bool(json.loads(q.content).keys() & {"start", "end", "recurrence", "isAllDay"})
             there = self.h.outlook.events.get(
                 i
             )  # a write that Outlook would have refused, had we asked it to, could tell
-            times = times and there is not None and q.headers.get("If-Match") == self.h.outlook._etag(there)
-        old = p.one(i) if times and i in self.h.outlook.events else None
+            asked = q.headers.get("If-Match") if there else None
+            blind = times and bool(asked) and asked != self.h.outlook._etag(there) and not self.h.outlook.if_match
+            times = times and bool(asked) and asked == self.h.outlook._etag(there)
+        old = p.one(i) if (times or blind) and i in self.h.outlook.events else None
         answer = self.inner.handle_request(q)
         if q.method == "GET" and answer.is_success:
             text = unquote(str(q.url.path)) + answer.text
@@ -3010,16 +3064,20 @@ class Trouble(httpx.BaseTransport):
         if not old or not new:
             return answer
         a, b = old.said(), new.said()
+        if blind:  # it said which version it was for, and Outlook did not look: what is left is of two people
+            s = (oracle.said.get(old.mark, {}).get("time") or [None])[-1]
+            if s and s.side == "outlook" and s.after == a["time"] != b["time"] and s.n > self.seen.get(i, oracle.n):
+                oracle.raced[old.mark, "time"] = s.n, b["time"], INSTANT_BLIND
+            return answer
         for part, value in a.items():
             day, _, f = part.rpartition(" ")
             if not day or part in b:
                 continue
             said = oracle.said.get(old.mark, {}).get(part, [])
-            if said and (s := said[-1]).side == "outlook" and s.after == value and s.n > self.seen.get(i, oracle.n):
-                hub = [e.said() for k in self.h.store.all("events")
-                       if (e := read_hub(self.h.store, k)) and e.mark == old.mark]  # fmt: skip
-                if len(hub) == 1:
-                    oracle.raced[old.mark, part] = s.n, hub[0].get(part, hub[0].get(f))
+            if not said or (s := said[-1]).side != "outlook" or s.after != value or s.n <= self.seen.get(i, oracle.n):
+                continue
+            if len(hub := self.here(old.mark)) == 1:
+                oracle.raced[old.mark, part] = s.n, hub[0].get(part, hub[0].get(f)), INSTANT_OUTLOOK
         return answer
 
     def give(self, request: httpx.Request) -> httpx.Response:
@@ -3949,9 +4007,32 @@ def alone(seed: int, options: Options) -> Options:
     return replace(options, services=(name,), fixed={"amid": "0.6", "if_match": "1", **fixed})
 
 
+FOLDER = "family-stress-"
+
+
+def folder() -> Path:
+    """For one household, with the process it belongs to in its name: who has it removes it. Those of processes that
+    were killed, and could not, are removed here."""
+    for old in Path(tempfile.gettempdir()).glob(f"{FOLDER}[0-9]*-*"):
+        with contextlib.suppress(OSError):  # another process may be at it too
+            if not _runs(int(old.name.removeprefix(FOLDER).partition("-")[0])):
+                shutil.rmtree(old, ignore_errors=True)
+    return Path(tempfile.mkdtemp(prefix=f"{FOLDER}{os.getpid()}-"))
+
+
+def _runs(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        pass
+    return True
+
+
 def family(seed: int, edits: int, options: Options, log: Callable[[str], None], per_round: int = 60) -> dict[str, Any]:
     """One household: rounds of edits until there are enough of them, or something is wrong."""
-    path = Path(tempfile.mkdtemp(prefix="family-stress-"))
+    path = folder()
     began = time.time()
     out: dict[str, Any] = {"seed": seed, "wrong": []}
     house = None
@@ -3991,6 +4072,7 @@ def family(seed: int, edits: int, options: Options, log: Callable[[str], None], 
 NOT_THE_SAME = {"only here", "only there", "different", "wall", "no peace", "not quiet", "set aside", "raised"}
 
 
+FINE_BUT = "fine, but for an accepted limit"
 THE_SAME = "the same everywhere, but wrong: "
 SAID = re.compile(r"(\d{4}-\d\d-\d\d)? ?(title|location|notes|time|gone)?")
 
@@ -4000,7 +4082,7 @@ def verdict_of(one: dict[str, Any]) -> str:
     other. The second one by what was changed in the same instant, which is while a write of ours was on its way to that
     event: the very part that is wrong, or another part of it, or nothing. The worst of all that is wrong counts."""
     if not one["wrong"]:
-        return "fine"
+        return FINE_BUT if one.get("instant") else "fine"
     if any(kind in NOT_THE_SAME for kind, *_ in one["wrong"]):
         return "not the same everywhere"
     worst = 0
@@ -4029,7 +4111,7 @@ def household(seed: int, edits: int, args: argparse.Namespace, options: Options)
         one["asked"], one["verdict"] = edits, verdict_of(one)
         made = sum(one.get("edits", {}).values())
         log(f"family {seed}: {made} of {edits} edits, {one['seconds']} s, {'BROKEN' if one['wrong'] else 'fine'}")
-        if one["wrong"]:
+        if one["verdict"] != "fine":
             log(f"  {one['verdict']}")
         for w in one["wrong"]:
             log(f"  {w}")
@@ -4057,6 +4139,26 @@ def shard(n: int, args: argparse.Namespace, options: Options) -> list[dict[str, 
     return out
 
 
+def per_1000(n: int, raced: int) -> float | None:
+    return round(1000 * n / raced, 2) if raced else None
+
+
+def in_short(out: dict[str, Any]) -> str:
+    """The last thing on the screen: nobody is to read how many are fine without what was lost in them."""
+    n, fine = out["families"], out["families"] - out["broken families"]
+    but, raced = len(out["fine, but something lost in an accepted limit"]), out[RACED]
+    lines = [
+        f"{fine} of {n} households fine, {but} of these with something lost in an accepted limit; {n - fine} broken"
+    ]
+    lines.append(f"{raced} edits in the same instant as a write of ours to that event. Lost in an accepted limit:")
+    for why, (many, rate) in out["accepted limits, parts lost: how many, and for each 1,000 of those edits"].items():
+        lines.append(f"  {many}, {rate} per 1,000: {why}")
+    return "\n".join(lines)
+
+
+RACED = "edits in the same instant as a write of ours to that event"
+
+
 def summary(families: list[dict[str, Any]]) -> dict[str, Any]:
     def total(name: str) -> dict[str, int]:
         c: Counter[str] = Counter()
@@ -4071,17 +4173,24 @@ def summary(families: list[dict[str, Any]]) -> dict[str, Any]:
     for f in families:
         verdicts.setdefault(verdict_of(f), []).append(f["seed"])
     lost = [s for k, v in verdicts.items() if k.startswith(THE_SAME) and "nothing was" not in k for s in v]
+    lines = Counter(x[3] for f in families for x in f.get("instant", []))
     return {
         "families": len(families),
+        "fine, and nothing lost in an accepted limit": len(verdicts.pop("fine", [])),
+        "fine, but something lost in an accepted limit": verdicts.pop(FINE_BUT, []),
         "broken families": sum(bool(f["wrong"]) for f in families),
         "broken seeds": [f["seed"] for f in families if f["wrong"]],
         "wrong (families with it)": dict(wrong),
         "verdict 1, not the same everywhere at rest": verdicts.pop("not the same everywhere", []),
         "verdict 2, the same everywhere but an edit lost, back or wrong": {
-            k.partition(": ")[2]: v for k, v in sorted(verdicts.items()) if k != "fine"
+            k.partition(": ")[2]: v for k, v in sorted(verdicts.items())
         },
-        "edits in the same instant as a write of ours to that event": raced,
+        RACED: raced,
         "one household broken by such an instant for so many of them": raced // len(lost) if lost else None,
+        "accepted limits, parts lost: how many, and for each 1,000 of those edits": {
+            why: [lines[why], per_1000(lines[why], raced)] for why in ACCEPTED
+        }
+        | {"all of them": [lines.total(), per_1000(lines.total(), raced)]},
         "edits asked for": sum(f["asked"] for f in families),
         "edits": sum(edits.values()),
         "by source": edits,
@@ -4168,6 +4277,7 @@ def main() -> int:
     text = json.dumps(out, ensure_ascii=False, indent=1)
     (Path(args.log) / f"{args.name}-summary.json").write_text(text)
     print(text)
+    print(in_short(out))
     return 1 if out["broken families"] else 0
 
 

@@ -29,8 +29,10 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from . import recur
+from .ical import OUR_UID
 from .model import OVERRIDE_FIELDS, Changed, Denied, Remote, Series, Service, ServiceDown
 from .series import canon, canon_override, has_date, on_date, on_the_clock, outward
+from .whose import PARTS, edits, only_zone
 
 log = logging.getLogger(__name__)
 
@@ -144,24 +146,39 @@ def changed(side: Series, shadow: Units) -> bool:
     )
 
 
-_DATE_PARTS = ("title",), ("start", "end", "second"), ("location",), ("notes",)
-
-
-def _merge_date(h: Any, r: Any, base: Any, hub_newer: Callable[[str], bool]) -> Any:
-    """Both sides changed the same date, differently. An edit beats a cancellation, as it beats a delete."""
+def _merge_date(
+    h: Any, r: Any, base: Any, news: tuple[set[str], set[str]], newer: Callable[[str], bool], beneath: dict[str, Any]
+) -> Any:
+    """Both sides have changed the same date, differently. `news`: what a person changed on each side (whose.edits):
+    what only looks changed beats nothing. An edit beats a cancellation, as it beats a delete. `beneath`: what people
+    here gave the date before they cancelled it, that the other side had not heard of when it changed the date."""
     gone_h, gone_r = bool(h and h.get("cancelled")), bool(r and r.get("cancelled"))
+    here, there = news
     if gone_h or gone_r:
-        if gone_h and r:
-            return r
-        if gone_r and h:
-            return h
-        return h if hub_newer("cancelled") else r
+        kept, other, edited = (h, r, there) if gone_h else (r, h, here)
+        if (gone_h and gone_r) or not edited:
+            return kept
+        if not other:  # somebody has put it back to be as its series: the last one of the two
+            return h if newer("cancelled") else r
+        for part, fields in PARTS.items() if gone_h else ():
+            if part not in there and any(f in beneath for f in fields):
+                other = _without(other, fields) | {f: beneath[f] for f in fields if beneath.get(f) is not None}
+        return other or None
     h, r, base = h or {}, r or {}, base if base and not base.get("cancelled") and base != _PENDING else {}
     out: dict[str, Any] = {}
-    for part in _DATE_PARTS:
-        a, b, was = ({f: x[f] for f in part if f in x} for x in (h, r, base))
-        out.update(b if a == was else a if b == was else a if a == b or hub_newer(part[0]) else b)
+    for part, fields in PARTS.items():
+        a, b, was = ({f: x[f] for f in fields if f in x} for x in (h, r, base))
+        if a == was:
+            out.update(b)
+        elif b == was or part not in there:
+            out.update(a)
+        else:
+            out.update(b if part not in here or (a != b and not newer(part)) else a)
     return out or None
+
+
+def _without(own: Mapping[str, Any], fields: Iterable[str]) -> dict[str, Any]:
+    return {f: v for f, v in own.items() if f not in fields}
 
 
 _FIELDS_OF = {"when": ("start", "end", "second", "all_day", "tz")}
@@ -177,14 +194,20 @@ def merge(
     asleep: Units | None = None,
     said: Callable[[str], bool] = lambda unit: False,
     woken: Callable[[str], bool] = lambda unit: False,
+    beneath: Callable[[str], dict[str, Any]] = lambda unit: {},
+    home: str = "UTC",
 ) -> Units:
     """The three-way merge. `hub_time(unit, field)`: when that was last changed here. `asleep`: see _asleep.
     `said(unit)`: somebody here has changed that since both sides were the same, and may have put it back.
     `woken(unit)`: that side did not have what the date has here, as its series had left the date out, and nobody has
-    said it since: no edit, for a cancel to lose to."""
+    said it since: no edit, for a cancel to lose to. `beneath(unit)`: see _merge_date."""
     h, r = units(hub) | (asleep or {}), units(remote)
-    h, r = _left_behind(h, sh, r, sr), _left_behind(r, sr, h, sh)
-    zones = {_zone_of(u) for u in (h, r, sh, sr)} - {""}
+    here, there = only_zone(h, sh, home), only_zone(r, sr, home)
+    if there and not here and h["when"] != sh.get("when"):  # that side only gave it another zone, and this one a time
+        r = r | {"when": sr["when"]}
+    elif here and not there and r["when"] != sr.get("when"):
+        h = h | {"when": sh["when"]}
+    zones, z = {_zone_of(u) for u in (h, r, sh, sr)} - {""}, ""
     if len(zones) > 1 and hub.tz and remote.tz:
         a, b = h["when"], r["when"]
         w = (
@@ -196,7 +219,9 @@ def merge(
             if hub_time("when", "") > updated
             else b
         )
-        h, sh, r, sr = _in_one_zone(w[2], h, sh, r, sr)
+        z = w[2]
+        h, sh, r, sr = _in_one_zone(z, h, sh, r, sr)
+    last = _agreed(sh, sr)
     out: Units = {}
     for n in _names(h, r, sh, sr):
         a, b = _value(n, hub, h, sh), _value(n, remote, r, sr)
@@ -206,52 +231,40 @@ def merge(
             out[n] = b
         elif a == b or b == sr.get(n):
             out[n] = a
-        elif a == sh.get(n) and not (not n.startswith("o:") and said(n) and 0 < updated < hub_time(n, "")):
+        elif a == sh.get(n) and (
+            _as_agreed(sh, sr, n) if n.startswith("o:") else not (said(n) and 0 < updated < hub_time(n, ""))
+        ):
             out[n] = b  # here nothing has changed, or it was put back, and they said something else after that
         elif n == "rrule" and _same_dates(sr.get(n), b, remote):
             out[n] = a
         elif n == "rrule" and _same_dates(sh.get(n), a, hub):
             out[n] = b
         elif n.startswith("o:"):
-            if a and a.get("cancelled") and _saved_again(b, sr.get(n), remote):
-                out[n] = a
-                continue
-            if b and b.get("cancelled") and woken(n):
-                out[n] = b
-                continue
+            day, was = n[2:], sr.get(n)
+            here = edits(day, a, last.get(n), h, last, (z, z), home)
+            there = edits(day, b, was, r, sr, (z, z), home)
             # A service may forget what its dates had when a person moves the series: no word against an edit of one
-            lost = b is None and has_date(remote, n[2:]) and any(r.get(x) != sr.get(x) for x in ("when", "rrule"))
-            out[n] = _merge_date(
-                a,
-                _own_notes(a, b, sr.get(n), remote),
-                sr.get(n),
-                lambda f, n=n, lost=lost: lost or hub_time(n, f) > updated,
-            )
+            if b is None and has_date(remote, day) and any(r.get(x) != sr.get(x) for x in ("when", "rrule")):
+                there = set()
+            if woken(n):
+                here = set()
+            out[n] = _merge_date(a, b, was, (here, there), lambda f, n=n: hub_time(n, f) > updated, beneath(n))
         else:
             out[n] = a if hub_time(n, "") > updated else b
     return out
 
 
-def _left_behind(u: Units, was: Units, other: Units, other_was: Units) -> Units:
-    """A side that moved its series and left a date at the time it had there says nothing new about that date. That is
-    nothing to beat an edit of the time of that date with, which the other side has."""
+def _agreed(sh: Units, sr: Units) -> Units:
+    """What the hub had when the two last agreed. Where that was not told: what the other side has."""
+    if "when" not in sh:
+        return sr
+    out = {n: sr.get(n) if u == _PENDING else u for n, u in sh.items()}
+    return {n: u for n, u in out.items() if u is not None}
 
-    def stayed(now: Units, before: Units, n: str) -> bool:
-        a, b, when = now.get(n), before.get(n), before.get("when")
-        if not a or a == _PENDING or b == _PENDING or not _times(a) or _times(b) or not when or len(when[0]) == 10:
-            return False
-        if not _zone_of(now):  # all day since
-            return False
-        days = date.fromisoformat(when[1][:10]) - date.fromisoformat(when[0][:10])
-        had = {"start": n[2:] + when[0][10:], "end": (date.fromisoformat(n[2:]) + days).isoformat() + when[1][10:]}
-        return _times(a) == _times(_to_zone(had, _zone_of(before), _zone_of(now)))
 
-    out = dict(u)
-    for n in (n for n in u if n.startswith("o:")):
-        edited = _times(other.get(n)) and not _times(other_was.get(n)) and other_was.get(n) != _PENDING
-        if edited and stayed(u, was, n) and not stayed(other, other_was, n):
-            out[n] = _no_times(u[n])
-    return out
+def _as_agreed(sh: Units, sr: Units, n: str) -> bool:
+    """False: a date is still to get there what it has here, though nobody here has changed it; see _partly."""
+    return n not in sh or n not in sr or sh[n] == sr[n] or _PENDING in (sh[n], sr[n])
 
 
 def _in_one_zone(z: str, h: Units, sh: Units, r: Units, sr: Units) -> tuple[Units, Units, Units, Units]:
@@ -262,7 +275,7 @@ def _in_one_zone(z: str, h: Units, sh: Units, r: Units, sr: Units) -> tuple[Unit
     for n in {n for u in new for n in u if n.startswith("o:")}:
         said = []
         for now, was in ((h, sh), (r, sr)):
-            zone, old = _zone_of(now), _zone_of(was) or _zone_of(now)
+            zone, old = _zone_of(now), _zone_of(was) or _zone_of(sr) or _zone_of(now)  # was: pending, perhaps
             a, b = (None if u.get(n) == _PENDING else u.get(n) for u in (now, was))
             was_z = _to_zone(b, old, z)
             along = zone != old and bool(a and b) and _times(a) in (_times(b), _times(_to_zone(b, old, zone)))
@@ -301,29 +314,6 @@ def _to_zone(own: dict[str, Any] | None, old: str, new: str) -> dict[str, Any] |
             out[f], second = recur.convert_exactly(own[f], old, new, f in (own.get("second") or ()))
             again += [f] if second else []
     return out | ({"second": again} if again else {})
-
-
-def _own_notes(a: Any, b: Any, was: Any, series: Series) -> Any:
-    """`b`, a date there, without new notes that are the old ones but for an empty line (see _saved_again), when the
-    notes were changed here: they are no edit that could be newer than that."""
-    was = {} if was == _PENDING else was or {}
-    if not a or not b or any(d.get("cancelled") for d in (a, b, was)) or a.get("notes") == was.get("notes"):
-        return b
-    if str(b.get("notes", series.notes)).split() != str(was.get("notes", series.notes)).split():
-        return b
-    return {k: v for k, v in b.items() if k != "notes"} | {k: v for k, v in was.items() if k == "notes"}
-
-
-def _saved_again(date: Any, was: Any, series: Series) -> bool:
-    """A date that is as it was, but for notes that lost an empty line: what is left by Outlook's apps when a date is
-    saved again. Nobody edited it."""
-    was = was or {}
-    if not date or date.get("cancelled") or was.get("cancelled") or was == _PENDING:
-        return False
-    rest, notes = zip(
-        *(({**d, "notes": ""}, str(d.get("notes", series.notes)).split()) for d in (date, was)), strict=True
-    )
-    return rest[0] == rest[1] and notes[0] == notes[1]
 
 
 def _began(sent: Any, remote: Remote, home: str) -> Units:
@@ -928,6 +918,7 @@ class _Run:
         self.service.seen = lambda remote: self._seen(remote, rev)
         self.service.found = self._found
         self.service.asleep = self._sleeping
+        self.service.recall = self._recall
         try:
             changes = self.service.changes(a.token)
         finally:
@@ -1195,6 +1186,13 @@ class _Run:
         out = {d: canon_override(hub.series, d, x, self.home) for d, x in hub.dates.items()}
         return {d: own for d, own in out.items() if own and not has_date(hub.series, d)}
 
+    def _recall(self, remote_id: str, series: Series, unseen: tuple[str, ...]) -> Series:
+        """See `Service.recall`."""
+        with self.s._tx() as db:
+            link = self.s._link(db, "account=? AND remote_id=?", self.a.key, remote_id)
+        there = canon(series, self.home)
+        return replace(series, overrides=_as_seen(there, unseen, link).overrides) if link and there else series
+
     def _still_there(self, db: sqlite3.Connection, link: _Link) -> bool:
         """After we asked for it to be deleted, and before it got another version. Then that delete did not arrive, and
         who changed it since found it there and put nothing back."""
@@ -1329,6 +1327,14 @@ class _Run:
             got = self._read(key)
         return got.series
 
+    def _beneath(self, link: _Link, key: str, hub: _Hub, d: str) -> dict[str, Any]:
+        """What people gave a date here before it was cancelled here, that the other side has yet to hear of."""
+        said = {f: v for f, v in (hub.dates.get(d) or {}).items() if f in SYNCED and f != "cancelled"}
+        own = canon_override(hub.series, d, said, self.home)
+        k = f"{key}@{d}"
+        news = [p for p in PARTS.values() if self.s.store.field_rev("overrides", k, p) > max(link.known, 0)]
+        return {f: own.get(f) for p in news for f in p}
+
     def _slept(self, key: str) -> set[str]:
         """The dates that a deleted event had something for, and that its series did not have when it went."""
         r = self.s.store.record("events", key)
@@ -1349,7 +1355,7 @@ class _Run:
         own = own or {}
         is_now = got.series.overrides.get(d) or {}
         put: dict[str, Any] = {"cancelled": None}
-        for part in _DATE_PARTS:  # what is as it was stays as it was said: 02:30 when the clocks skip it
+        for part in PARTS.values():  # what is as it was stays as it was said: 02:30 when the clocks skip it
             # Of a cancelled one it does not show what its record still says from before
             if is_now.get("cancelled") or any(own.get(f) != is_now.get(f) for f in part):
                 put |= {f: own.get(f) for f in part if f in own or f in has}
@@ -1414,7 +1420,10 @@ class _Run:
             copied = copied or twin
             # One of ours, made without an answer. Late, or deleted by someone before we saw it and put back: nobody can
             # know. So it goes only where the event stays all the same, in the one we have there.
-            second = copied and old and remote.born and remote.born != old.born
+            # An Apple file has a UID that we gave it, and a copy has another: ours as well, though the real invitation
+            # has come by itself since and is the one we know
+            mine = remote.born != old.born if old and remote.born else remote.uid == f"{remote.key}{OUR_UID}"
+            second = bool(copied and old and mine)
             if second and old.state == "live" and not old.etag:
                 return ""  # what we have there has to be read first
             orphan = self._orphan(db, key, old, remote) if second else None
@@ -1622,10 +1631,11 @@ class _Run:
         self.service.acted = False
         try:
             return self.service.update(plan.remote, plan.series)
-        except Exception:
+        except Exception as e:
             if not self.service.acted and not plan.asked:
                 self._not_changed(key)
-            if self.service.arrived:
+            # What arrived in one that somebody had just deleted, that person has not seen: the change still wins
+            if self.service.arrived and not (isinstance(e, Changed) and e.gone):
                 self._partly(key, plan.series)
             raise
 
@@ -1855,7 +1865,9 @@ class _Run:
         for n in _names(hub, there, sh, sr):
             a, b = hub.get(n), there.get(n)
             if a != b and a == sh.get(n) and b == sr.get(n):
-                continue  # its own way of writing ours
+                if link.pending:
+                    todo.add(n)  # it is still to follow, see _partly
+                continue  # else its own way of writing ours
             if a != b:
                 todo.add(n)
                 sh[n] = _PENDING
@@ -1943,6 +1955,8 @@ class _Run:
     def _changed_since(self, link: _Link, hub: _Hub) -> bool:
         """Whether somebody changed it here since both sides were the same. That a date woke up is no change of it."""
         known = dict(link.sh)
+        if only_zone(now := units(hub.series), known, self.home):
+            known["when"] = now["when"]
         for d, own in hub.series.overrides.items():
             if known.get(n := f"o:{d}") in (None, _PENDING):
                 record = self.s.store.record("overrides", f"{link.key}@{d}")
@@ -2002,7 +2016,8 @@ class _Run:
             changed_since = {} in link.intents and link.etag != remote.etag and not self._still_there(db, link)
             unsure = unseen or link.missed or changed_since
             unsure = unsure and not older
-            as_it_was = link.state != "gone" and link.sr and not changed(there, link.sr)
+            same = link.sr | ({"when": r["when"]} if link.sr and only_zone(r, link.sr, self.home) else {})
+            as_it_was = link.state != "gone" and link.sr and not changed(there, same)
             as_it_was = as_it_was or (older and bool(was_here) and not changed(there, was_here))
             if as_it_was and not unsure:
                 if link.why and link.next_at > self.s.clock() and link.etag == remote.etag:
@@ -2051,7 +2066,10 @@ class _Run:
         now = self._read(link.key)
         if not self._agree(link, units(got) | _asleep(now, there, self.home), r):
             waited = not link.pending and link.next_at
-            link.pending, link.intents, link.why, link.tries = False, [{}] if late_yet else [], "", 0
+            # Not all that it is reported to have is really there: when it never can be, the family is told why
+            partly = isinstance(remote.raw, dict) and remote.raw.get("partly")
+            why = (self.service.fits(outward(got)) or "") if partly else ""
+            link.pending, link.intents, link.why, link.tries = False, [{}] if late_yet else [], why, 0
             link.reread, link.next_at = False, (waited or self.s.clock() + LATE_SECONDS) if late_yet else 0.0
             link.known = self.s.store.rev
             self.s._save(db, link)
@@ -2143,6 +2161,13 @@ class _Run:
             names |= {n for n in sent if not n.startswith("o:")}
         with self.s._tx() as db:
             if link := self.s._link(db, "account=? AND key=?", self.a.key, key):
+                if "" in self.service.arrived:
+                    # Later a date that is still to follow no longer shows that it only went along with its series here
+                    last = _agreed(link.sh, link.sr)
+                    for n in [n for n in _names(sent, last) if n.startswith("o:") and n not in names]:
+                        own, had = sent.get(n), last.get(n)
+                        if own and had and own != had and not edits(n[2:], own, had, sent, last, home=self.home):
+                            link.sh[n] = own
                 for side, n in itertools.product((link.sh, link.sr), names):
                     side.pop(n, None)
                     if n in sent:
@@ -2184,6 +2209,8 @@ class _Run:
                 and n not in link.sr
                 and self.s.store.field_rev("overrides", f"{key}@{n[2:]}", SYNCED) <= link.known
             ),
+            lambda n: self._beneath(link, key, hub, n[2:]) if mine else {},
+            self.home,
         )
         want = _must(canon(from_units(merged), self.home))
         got = hub.series

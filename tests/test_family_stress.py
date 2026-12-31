@@ -3,6 +3,8 @@
 The big run is `uv run python tools/family_stress.py --seeds 90001-90020 --shards 4`."""
 
 import copy
+import os
+import shutil
 import sys
 from collections.abc import Iterator
 from dataclasses import replace
@@ -23,6 +25,13 @@ import family_stress as stress
 
 KIND = {"filters_uid": "1", "rewrites": "reported"}  # without the faults below that need another answer from a service
 TUESDAYS = {"type": "weekly", "interval": 1, "daysOfWeek": ["tuesday"]}
+
+
+@pytest.fixture(autouse=True)
+def tidy(tmp_path: Path) -> Iterator[None]:
+    """pytest keeps the folders of its last runs, and each of these holds a whole household."""
+    yield
+    shutil.rmtree(tmp_path, ignore_errors=True)
 
 
 @pytest.mark.parametrize("seed", [1, 2, 3])
@@ -2242,6 +2251,144 @@ def test_a_day_that_became_another_date() -> None:
     assert not other({"time": ours[:1]}, "2027-06-10", [edit])  # it was not moved
     assert not other({"time": ours[1:]}, "2027-06-10", [edit])  # it had that day until then
     assert not other({"time": ours}, "2027-06-10", [replace(edit, n=4)])  # named when it was that date
+
+
+def at_our_write(h: stress.House, service: str, key: bytes, act: Any, read: bool) -> list[int]:
+    """`act` when our first write with `key` is on its way to the series. `read`: we had read the event after that."""
+    way, done = h.ways[service], []
+    p, e = there(h, service)
+    give = way.give
+
+    def amid(q: httpx.Request) -> httpx.Response:
+        if q.method == "PATCH" and key in q.content and q.url.path.endswith(e.id) and not done:
+            done.append(1)
+            p.told([e.id], lambda: act(p, e))
+            if read:
+                way.seen[e.id] = h.oracle.n
+        return give(q)
+
+    way.give = amid  # type: ignore[method-assign]
+    return done
+
+
+@pytest.mark.parametrize("said", ["title", "time", "cancel", "back"])
+@pytest.mark.parametrize("near", ["", "read before", "other part", "other date", "other rewrites"])
+def test_a_date_in_google_in_the_instant_of_our_move(tmp_path: Path, said: str, near: str) -> None:
+    """The accepted limit L2, and what is next to it: an edit that we had read before we moved the series, another part
+    of that date, another date, and a Google that keeps what dates have when their series is moved."""
+    fixed = {**KIND, "rewrites": "kept" if near == "other rewrites" else "reported", "amid": "0", "stamps": "later"}
+    h = stress.House(tmp_path, 1, stress.Options(fixed, services=("google",)))
+    h.trouble, h.quiet = 0.0, True
+    day, other = "2027-05-18", "2027-05-25"
+    say(h, "1", "wall.1", set={"title": "#1 Dinner", "rrule": "FREQ=WEEKLY;COUNT=8", **DINNER})
+    dates(h, "2", day, set={"cancelled": True} if said == "back" else {"location": "Hall"})
+    if said != "back" or near == "other date":  # 2172419 cancels it when the first is put back just then: a fault
+        dates(h, "3", other, set={"title": "#1 Other"})
+    h.settle()
+    h.check()
+
+    def act(p: Any, e: Any) -> None:
+        if said == "cancel":
+            p.cancel(e, day)
+            return
+        if said == "back":
+            p.uncancel(e, day)
+            return
+        own = {"start": f"{day}T21:00", "end": f"{day}T22:00"} if said == "time" else {"title": "#1 Match"}
+        p.change_date(e, day, (e.dates.get(day) or stress.on_that(e, day)) | own)
+
+    done = at_our_write(h, "google", b"dateTime", act, near == "read before")
+    say(h, "4", "wall.1", set={"start": "2027-05-04T19:00", "end": "2027-05-04T20:00"})
+    h.settle()
+    assert done
+    if near == "other rewrites":  # nothing is lost by itself there: a fault of ours
+        by_nobody(h, "overrides", f"wall.1@{day}", delete=True)
+        if said == "back":
+            by_nobody(h, "overrides", f"wall.1@{day}", set={"cancelled": True})
+    if near == "other date" and said != "back":
+        by_nobody(h, "overrides", f"wall.1@{other}", delete=True)
+    if near == "other part":
+        if said in ("back", "cancel"):
+            by_nobody(h, "overrides", f"wall.1@{day}", delete=True)
+            by_nobody(h, "overrides", f"wall.1@{day}", set={"notes": "nobody said so"})
+        else:
+            by_nobody(h, "overrides", f"wall.1@{day}", delete=True)
+    h.settle()
+    wrong = verdict(h)
+    assert bool(wrong) == bool(near), wrong
+    assert h.oracle.limits == ({} if near else {stress.INSTANT_MOVE: 1})
+
+
+@pytest.mark.parametrize("near", ["", "read before", "other part", "it looks"])
+def test_a_series_in_outlook_without_if_match_in_the_instant_of_our_write(tmp_path: Path, near: str) -> None:
+    """An Outlook that does not look at If-Match takes our new start for a series that somebody has just given another
+    start and rule: their rule and our start, on a day that nobody named. Accepted only there, only for the time, and
+    only in that instant."""
+    fixed = {**KIND, "if_match": "1" if near == "it looks" else "0", "amid": "0"}
+    h = stress.House(tmp_path, 1, stress.Options(fixed, services=("outlook",)))
+    h.trouble, h.quiet = 0.0, True
+    say(h, "1", "wall.1", set={"title": "#1 Dinner", "location": "Hall", "rrule": "FREQ=WEEKLY;COUNT=8", **DINNER})
+    h.settle()
+    h.check()
+
+    def act(p: Any, e: Any) -> None:
+        when = p.body({"start": "2027-06-27T09:00", "end": "2027-06-27T10:00"}, e.tz)
+        last = {"type": "relativeMonthly", "interval": 1, "daysOfWeek": ["sunday"], "index": "last"}
+        until = {"type": "endDate", "startDate": "2027-06-27", "endDate": "2027-11-30"}
+        p.o.person_edits(e.id, **when, recurrence={"pattern": last, "range": until})
+
+    done = at_our_write(h, "outlook", b"dateTime", act, near == "read before")
+    say(h, "2", "wall.1", set={"start": "2027-05-04T19:00", "end": "2027-05-04T21:30"})
+    h.settle()
+    assert done
+    if near == "other part":
+        by_nobody(h, "events", "wall.1", set={"location": ""})
+        h.settle()
+    wrong = verdict(h)
+    assert bool(wrong) == (near in ("read before", "other part"))
+    assert h.oracle.limits == ({stress.INSTANT_BLIND: 1} if not near else {})
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_put_back_and_cancelled_again(moved: bool) -> None:
+    """Who puts a cancelled date back wants it, also when two do. Who moves the series does not say so: the service then
+    brings back all its dates by itself."""
+    weeks, day = "FREQ=WEEKLY;COUNT=5", "2027-05-25"
+    old = ev(rule=weeks, dates={day: None})
+    there_, late = ev(rule=weeks), {"start": "2027-05-04T19:00", "end": "2027-05-04T20:00"} if moved else {}
+    o = stress.Oracle()
+    o.agreed = {"#1": old}
+    for side in ("google", "apple"):
+        o.note(side, {"1": old}, {"1": replace(there_, **late)})
+    assert not list(o._parts("#1", replace(there_, **late)))
+    again = [kind for kind, *_ in o._parts("#1", replace(old, **late))]
+    assert again == ([] if moved else ["cancelled again"])
+
+
+def test_the_accepted_limits_are_told_with_how_many_are_fine() -> None:
+    def one(seed: int, wrong: Any = (), instant: Any = ()) -> dict[str, Any]:
+        return {"seed": seed, "wrong": wrong, "instant": instant, "raced edits": 100, "asked": 9, "seconds": 1.0}
+
+    lost = [["#1", "2027-05-18 title", "it is None", stress.INSTANT_MOVE]]
+    out = stress.summary([one(1), one(2), one(3, instant=lost * 2), one(4, [["double", "#1", "2 times"]], lost)])
+    assert out["fine, and nothing lost in an accepted limit"] == 2
+    assert out["fine, but something lost in an accepted limit"] == [3]
+    limits = out["accepted limits, parts lost: how many, and for each 1,000 of those edits"]
+    assert limits[stress.INSTANT_MOVE] == [3, 7.5] == limits["all of them"] and limits[stress.INSTANT_BLIND] == [0, 0.0]
+    assert "3 of 4 households fine, 1 of these with something lost" in stress.in_short(out)
+    assert "3, 7.5 per 1,000: what a person gave one date in Google" in stress.in_short(out)
+
+
+def test_no_folder_is_left(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A household takes its folder away, also when it breaks; one whose process was killed is taken by the next."""
+    monkeypatch.setattr(stress.tempfile, "tempdir", str(tmp_path))
+    (tmp_path / "family-stress-999999999-abc").mkdir()
+    mine = tmp_path / f"family-stress-{os.getpid()}-abc"
+    mine.mkdir()
+    assert not stress.family(1, 30, stress.Options({}), lambda _: None)["wrong"]
+    monkeypatch.setattr(stress.House, "round", lambda *_: 1 / 0)
+    assert stress.family(1, 30, stress.Options({}), lambda _: None)["wrong"]
+    assert list(tmp_path.iterdir()) == [mine]
 
 
 def test_the_two_verdicts() -> None:

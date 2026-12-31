@@ -203,7 +203,7 @@ service is merged with the hub, never with another service.
 - **Never doubled.** The event's key travels with it (Google: the event id and `extendedProperties.private`; Graph: `transactionId` and an extended property;
   CalDAV: the UID and file name). A create whose answer was lost finds itself again. An event that was deleted there is remembered for 400 days (`sync_past`): put back, it is the same event here,
   and one we made in its place goes. Events with the same iCalendar UID are one.
-- **Never lost.** Every write is conditional (`If-Match`); on 412 it reads, merges and tries again. A delete on one side against an edit on the other: the edit wins.
+- **Never lost.** Every write is conditional (`If-Match`); on 412 it reads, merges and tries again. A delete on one side against an edit on the other: the edit wins. Another zone with the same moments is no such edit, on either side. An edit that arrives in an event that somebody has just deleted there (Outlook changes one in Deleted Items) has not been seen by that person, so it wins too.
 - **A lost sync token** (410) reads everything again and compares with the shadow. It never takes an empty answer for "all deleted" without the service saying so.
 - What a service cannot hold (`people`, or a rule Outlook has no form for) stays in the hub, and the account's `problem` says so in words.
 
@@ -268,6 +268,21 @@ Details that matter when changing `sync.py`:
   The same with two attempts, one right after the other: only the attempt that was shown not to act is forgotten. While the one before it has no answer, it may have been done, whatever the second one was told, and so an event that is there again may be one that a person put back: it stays.
   Put back here while our delete there has no answer: for 15 minutes (`LATE_SECONDS`) that delete can still come, as long as the event has the version we asked to be deleted. When it is gone within that time it was us, and it is made again; so is one that a person deletes there just then.
   And what we knew before a delete says nothing of that delete. Only a reading asked for after it does, in this round or in a list.
+- **Whose change is it?** A date of a series can look different because a person changed it, or only because its series, a copy that a service made, or we ourselves did. That is asked in one place, `whose.py`, for every service and for the hub.
+  What is compared is what the date *shows*, part by part (title; start and end; place; notes), never what it has "of its own": that only says how it differs from its series, and changes when the series does.
+  | the date shows | whose change |
+  |---|---|
+  | what it showed when we last agreed | nobody's |
+  | what we wrote | ours |
+  | what its series says now, which said something else then | the series' |
+  | anything else | a person's |
+
+  Times are compared as moments, whatever zone they are written in; notes without their empty lines. Being cancelled, or put back, is a person's act, and what they give a date as they put it back is one too.
+  Only a person's change counts when both sides differ: an edit beats a cancel, but a date that Google gave the new title of its series, or that lost its old one, is no edit, and stays cancelled. When an edit does put a date back, it has the edit, and of what people here gave it before they cancelled it what the other side had not heard of.
+  When our change of a series has arrived and its dates have not, what the hub had is moved on for those that only went along with their series (`_partly`), or they would look like edits of a person here in the next round. Such a date is still to be written: as long as the change is under way (`pending`), it is not taken for the service's own way of writing ours (`_agree`). tests/test_family_whose.py has a table of every combination.
+- **No date is cancelled anywhere unless a reading shows that a person cancelled exactly that date.** What a service cancels or drops with a move of the series, what we took out ourselves, and what cannot be told, stays or comes back.
+- **Another zone for a single event that still begins and ends when it did** is no new time: it does not keep an event that somebody deletes, and it does not beat a move of it (`only_zone`).
+- **A cancel that comes to the other half of a split** (it was said of the series as it was before) does not take away what a person gave that date after what the calendar had seen (`knew` in the store).
 - **A change of a series that arrived without its dates.** What a date has of its own is said against the series, so a date nobody touched can look as if it had the old text for its own. It is no edit when all it shows is what it showed before
   or was to show, and the series shows only our change. When someone else has changed the series meanwhile, what a date keeps is news. A date saved again in Outlook that only lost an empty line of its notes is no edit either. So it undoes neither that the date was cancelled here nor new notes that it got here.
   A date whose own times are those that Outlook shows for it anyway (a series 02:00–03:00 in the night that skips 02:00 shows 03:00–03:00 there) is written there all the same, so that they are its own. Should Outlook not take that for a change, what was said is remembered in our state on the event, or it would look as if someone took it away.

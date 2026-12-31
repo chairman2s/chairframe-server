@@ -112,6 +112,13 @@ if it is a single event after that, a person made it one. Dates that we were to 
 - **A person moves the series while its dates wait to be written again.** They had lost what they had by our write, not by that person's: it is still reported, for the dates that the series has now, and written again. Whether
   some had been written already, and were dropped by that person's move, cannot be told: those are kept too.
 - **A date in Outlook can hold a copy of a text that the series had.** With each write of the series the marker says which texts of a date were only the series' (as marks, not as text), so a copy that stayed behind is nobody's edit.
+- **A date that somebody saved just before our change of its series** becomes an exception with the old texts and times of the series, and Outlook does not give it the new ones. Each part that shows only what the series said before our write follows the series (`_saved_only`); what that person gave it stays.
+- **What our own marker says of dropped dates outlives a second change.** Not only a move makes Outlook forget the single dates, so does the moment as a single event (`_dropped`). When somebody changes a text of the series before we are done, the new marker still says so.
+- **A cancelled date that is to come back** is noted before anything of it is done. When somebody gives the series another pattern right then, Outlook still shows the date cancelled: that is the old cancel, not a new one, and the date still comes back.
+- **A length that Outlook cannot hold.** Somebody may make the event longer in the moment that it is a single one, longer than the time to the next date of its rule. Outlook then refuses the rule. The edit is kept in ChairFrame and in the other calendars, and Outlook shows the first date only, until the event gets shorter. The account then says that this event is not up to date there, and why (`partly` in what the adapter reports). So it does for a date that Outlook refuses while we do the rest of a change that was cut off.
+- **A date that a person changes in the instant before our move, or our shorter rule, arrives** is dropped by Outlook with all the other exceptions, and where the change does not give the series another version, nothing refuses our write and nothing shows it afterwards. That is an accepted limit; it is the same as with a move in Google.
+- **Notes that differ by empty lines only** are the same notes, for a date as well as for its marks: Outlook's apps drop one when they save a date again.
+- **What a date had, and was dropped by our own write, counts as its own** when something else has to be decided meanwhile (`Service.recall`): the adapter asks the sync for what the date was known to have before it writes the rest.
 - **Our properties go with a copy that a person makes.** What is still to be done (`todo`, `kept`) names the event it is about (`of`), so a copy made just then is what Outlook shows, and does not take over the dates of the original.
 - **Bringing back one cancelled date** makes the event a single one for a moment. Graph has no other way, and nothing says that another rule would do it, so that moment cannot be avoided. A person who moves the event in it moves the series: its rule stays, and it goes on from there.
 - **Each part of a date for itself**: title, place, notes, and the times together. What a date shows only as its series does was dropped by us, not by the person who has just changed something else in it: it is still written. What it has of its own is the person's.
@@ -127,7 +134,9 @@ if it is a single event after that, a person made it one. Dates that we were to 
 To try with a real Outlook.com account **and** a Microsoft 365 account, in this order. The fake has a switch for those marked ⇄, and the tests run both ways.
 
 1. **Is `If-Match` honoured for events?** ⇄ Microsoft's page for updating events does not mention it; only the general list of errors has 412. If not, a person's edit of
-   the *same field* in the fraction of a second between our reading and writing is lost.
+   the *same field* in the fraction of a second between our reading and writing is lost. We do not lean on it alone:
+   the adapter remembers the version that any answer had last for an event, a list that asks for ids only too, and does not write against an older one; it reads again and merges. What is left is an accepted limit, of a server that ignores the condition only:
+   an edit that comes after the last answer that showed this event's version, and before our write. Where the condition is honoured, that write is refused (412).
 2. **How large may an extended property be?** The marker holds all single-date changes of a series. If a very long one is refused, nothing has been written, and the
    account says so.
 3. **Which changes make Outlook forget single dates?** ⇄ Documented for Exchange ActiveSync only (times or rule). Dates that survive are handled.

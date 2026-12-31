@@ -43,12 +43,12 @@ from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from itertools import islice, pairwise
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 from zoneinfo import ZoneInfo
 
 import httpx
 
-from . import recur
+from . import recur, whose
 from .model import Changed, Changes, Denied, Remote, Series, ServiceDown, may_have_acted, undone
 from .series import on_the_clock
 from .winzones import TO_IANA, TO_WINDOWS
@@ -688,6 +688,10 @@ class _View:
     zone: str = ""  # of the series, also when it is all day
     kept: dict[str, dict[str, Any]] = field(default_factory=dict)  # dates reported as they were, not as they are
 
+    def unseen(self) -> tuple[str, ...]:
+        """Dates that are reported as they were meant, without anything there that says so."""
+        return tuple(d for d in self.series.overrides if d not in self.seen)
+
 
 def _first(s: Series, rule: Rule | None) -> tuple[str, str]:
     """The first occurrence: a start outside the pattern gives no occurrence of its own in Outlook."""
@@ -811,7 +815,9 @@ class OutlookCalendar:
         self.seen: Callable[[Remote], None] | None = None
         self.found: Callable[[str, dict[str, Any], str, float], None] | None = None
         self.asleep: Callable[[str], dict[str, dict[str, Any]]] | None = None
+        self.recall: Callable[[str, Series, tuple[str, ...]], Series] | None = None
         self._given: set[str] = set()  # ids of the events we made
+        self._versions: dict[str, str] = {}  # event → the version that the last answer with it had, whatever was asked
         self._server_time = 0.0  # as the last answer had it
         self._ahead = 0.0  # how far our clock is ahead of Outlook's
         self._refused: dict[str, str] = {}  # what it did not accept, and its words: not asked for again
@@ -835,6 +841,9 @@ class OutlookCalendar:
             url += ("&" if "?" in url else "?") + "&".join(f"{k}={quote(v, safe='')}" for k, v in params.items())
         headers = {"Prefer": ", ".join(filter(None, ('IdType="ImmutableId"', 'outlook.timezone="UTC"', prefer)))}
         if etag:
+            seen = self._versions.get(unquote(urlsplit(url).path.rpartition("/")[2]), etag)
+            if seen != etag:  # a server that does not look at If-Match would write over what somebody did
+                raise _Conflict("Outlook has shown another version since")
             headers["If-Match"] = etag
         refused, waits = None, 0
         while True:
@@ -860,7 +869,12 @@ class OutlookCalendar:
             if abs(ahead - self._ahead) > 2:
                 self._ahead = float(ahead)
         self._server_time = there or self._now()
-        return self._answer(r, method)
+        answer = self._answer(r, method)
+        rows = answer.get("value")
+        for row in rows if isinstance(rows, list) else [answer]:
+            if isinstance(row, dict) and isinstance(row.get("id"), str) and row.get("@odata.etag"):
+                self._versions[row["id"]] = row["@odata.etag"]
+        return answer
 
     def _answer(self, r: httpx.Response, method: str) -> dict[str, Any]:
         try:
@@ -1092,7 +1106,7 @@ class OutlookCalendar:
     def _exception(self, e: dict[str, Any], s: Series, day: str, zone: str) -> _Seen:
         own: dict[str, Any] = {}
         for f, v in zip(_TEXTS, self._texts(e), strict=True):
-            if v != _PLAIN[f](getattr(s, f)):
+            if not _alike(f, v, _PLAIN[f](getattr(s, f))):
                 own[f] = v
         when = self._when_of(e, s, day, zone)
         if when != _shift(s.start, s.end, day):
@@ -1135,8 +1149,17 @@ class OutlookCalendar:
         if view.real != _when_key(meant, rule):
             written = {}
             alone = via and via != "over"  # it may still be the single event that we made it for a moment
-            if not alone and not (view.rule and (via or todo.get("moved", True))):
-                return  # a person has made it a single event, or moved it when we had not touched when it is
+            if not alone and not (view.rule and _dropped(todo)):
+                # A person has made it a single event, or moved it when we had not touched when it is. A date that was
+                # cancelled then and is to come back was not cancelled by that
+                for d, was in todo["old"].items() if view.rule else ():
+                    own = meant.overrides.get(d) or {}
+                    still = d in view.seen and not view.seen[d].raw
+                    if still and was["own"].get("cancelled") and not own.get("cancelled"):
+                        s.overrides.pop(d, None)
+                        s.overrides |= {d: dict(own)} if own else {}
+                        view.unfinished = True
+                return
             if view.rule:
                 # A person moved the series afterwards: its dates had lost what they had by us, not by that
                 own = {d: o for d, o in meant.overrides.items() if _has(view.rule, s.start, d)}
@@ -1200,18 +1223,17 @@ class OutlookCalendar:
         for part in (("title",), ("location",), ("notes",), ("start", "end", "second")):
             now = {f: x.own[f] for f in part if f in x.own}
             meant = {f: to_be[f] for f in part if f in to_be}
-            if part[0] == "notes" and now and now["notes"].split() == _PLAIN["notes"](s.notes).split() != []:
-                now = {}  # as in the series: Outlook's apps leave out an empty line when they save a date
             if part[0] == "start":
-                ours = x.when == to_be_at or x.when in times
+                its = whose.whose(x.when, to_be_at, wrote=times)
             else:
                 f = part[0]
-                ours = now == _plain(meant) or (before is not None and _same_text(x, before, f))
+                was = now if before is not None and _same_text(x, before, f) else None
+                its = whose.whose(now, was, wrote=(_plain(meant),))
                 if meant and not now and _plain(meant)[f] == _PLAIN[f](getattr(s, f)):
                     continue  # the series has the same by now
             if not now and meant:
                 reset.append(part)
-            elif now and ours:  # nothing at all, no place or no notes, is what a person may give it too
+            elif now and its != whose.PERSON:  # nothing at all, no place or no notes, is what a person may give it too
                 had = had or any(now.values())
             elif now:
                 own = {f: v for f, v in own.items() if f not in part} | now
@@ -1233,10 +1255,12 @@ class OutlookCalendar:
                 "read_only": _read_only(raw),
                 "meeting": _meeting(raw),
                 "extras": {n: raw[n] for n in _EXTRAS if raw.get(n) is not None},
+                # What was given up, or cannot be finished, is reported all the same: then the family has to be told
+                "partly": bool(view.kept or view.unfinished),
             },
             born="" if copy else _prop(raw, BORN_PROP) or "",
             mark="" if copy else _prop(raw, BORN_PROP) or "",
-            unseen=tuple(d for d in view.series.overrides if d not in view.seen),
+            unseen=view.unseen(),
         )
 
     def get(self, remote_id: str) -> Remote | None:
@@ -1365,9 +1389,10 @@ class OutlookCalendar:
 
     def _finish(self, raw: dict[str, Any], view: _View) -> dict[str, Any]:
         """Does the rest of a change that was cut off."""
+        meant = self.recall(raw["id"], view.series, unseen) if self.recall and (unseen := view.unseen()) else None
         try:
             try:
-                return self._write(raw, view.series)
+                return self._write(raw, meant or view.series)
             except Refused:
                 return self._give_up(raw["id"]) or raw
         except (Changed, ServiceDown):
@@ -1380,7 +1405,7 @@ class OutlookCalendar:
         todo = (view := self._view(raw)).state.get("todo") if raw else None
         if not raw or not todo or (view.unfinished and view.rule is None):
             return raw
-        kept = _kept(todo["old"], view, todo["old"].keys(), todo.get("moved", True)) if view.unfinished else {}
+        kept = _kept(todo["old"], view, todo["old"].keys(), _dropped(todo)) if view.unfinished else {}
         state = self._state(view.state.get("ours") or {}, kept=kept, of=raw["id"])
         return self._patch_master(raw, {"singleValueExtendedProperties": [state]})
 
@@ -1574,7 +1599,7 @@ class OutlookCalendar:
         old |= view.kept
         if marked and view.unfinished:  # what it was before the change that was cut off
             before = view.state["todo"]
-            old |= _kept(before["old"], view, before["old"].keys(), before.get("moved", True))
+            old |= _kept(before["old"], view, before["old"].keys(), _dropped(before))
         if moved and rule:  # should Outlook leave a date at its time: that time as it is read in the series to come
             for d in old.keys() & view.seen.keys():
                 if view.seen[d].raw:
@@ -1582,8 +1607,8 @@ class OutlookCalendar:
                     old[d] = {**old[d], "then": then}
         todo = None
         if need:
-            before_that = marked and view.unfinished and view.state["todo"].get("moved", True)
-            texts = {f: _mark(_PLAIN[f](getattr(want, f))) for f in _TEXTS}
+            before_that = marked and view.unfinished and _dropped(view.state["todo"])
+            texts = {f: _mark_of(f, getattr(want, f)) for f in _TEXTS}
             todo = {"series": _as_json(want), "old": old, "moved": bool(moved or before_that), "texts": texts}
         elif meant and rule:
             todo = view.state["todo"]  # stays until the rest is done
@@ -1609,6 +1634,10 @@ class OutlookCalendar:
         if patch:
             raw, before = self._again(raw), view
             view = self._view(raw)
+            for d in sorted(view.seen.keys() - before.seen.keys()):
+                # Somebody saved a date just before our write, so Outlook left it as it was, new in it or not
+                if as_it_was := self._saved_only(view.seen[d], before.series, want, d):
+                    self._follow(raw["id"], d, as_it_was, before.series)
             if self._touched(before, view, want, old, moved):
                 raise Changed("A date was changed in Outlook meanwhile")
 
@@ -1652,6 +1681,15 @@ class OutlookCalendar:
         if refused:
             raise Refused(refused[min(refused)])
         return raw
+
+    @staticmethod
+    def _saved_only(x: _Seen, was: Series, now: Series, day: str) -> set[str]:
+        """What a date shows only because its series had it before our change: nobody gave it that."""
+        if not x.raw:
+            return set()
+        shown = {f: x.own.get(f, getattr(now, f)) for f in _TEXTS}
+        same = {f for f, v in shown.items() if _alike(f, _PLAIN[f](v), _PLAIN[f](getattr(was, f)))}
+        return same | ({"start"} if x.when == _shift(was.start, was.end, day) else set())
 
     @staticmethod
     def _touched(before: _View, view: _View, want: Series, old: dict[str, dict[str, Any]], moved: bool) -> bool:
@@ -1750,14 +1788,23 @@ class OutlookCalendar:
         if after is None:
             raise Changed("It was deleted in Outlook", gone=True)
         new = self._view(after)
+        behind = {}
+        for d, x in new.seen.items():
+            if (
+                d not in refused
+                and x.raw
+                and (late := {f for f in copied.get(d, ()) if self._late(x, new.series, want, f)})
+            ):
+                behind[d] = late
+        for d, late in sorted(behind.items()):
+            # It had to be as in the series, and somebody gave that another text just before our write arrived
+            self._follow(raw["id"], d, late, want)
+        if behind:
+            raise Changed("The series was changed in Outlook meanwhile")
         for d in want.overrides.keys() | new.seen.keys():
             x, ok = new.seen.get(d), True
             if d in refused:
                 continue
-            if x and x.raw and (late := {f for f in copied.get(d, ()) if self._late(x, new.series, want, f)}):
-                # It had to be as in the series, and somebody gave that another text just before our write arrived
-                self._follow(raw["id"], d, late, want)
-                raise Changed("The series was changed in Outlook meanwhile")
             if d in again and x is None:
                 silently[d] = again[d]
                 continue
@@ -1778,28 +1825,30 @@ class OutlookCalendar:
         return after
 
     def _follow(self, event: str, day: str, texts: Collection[str], want: Series) -> None:
-        """Gives a date the texts that its series has now, while it still shows those of `want`."""
+        """Gives a date the texts, and the times ("start"), that its series has now, while it still shows those of
+        `want`: what we meant the series to have, or what it had before. And looks again: the series may have got
+        yet another text just before this arrived."""
         for _ in range(4):
             raw = self._read(event)
             view = self._view(raw) if raw else None
             x = view.seen.get(day) if view else None
-            if (
-                not view
-                or not x
-                or not x.raw
-                or not (late := {f for f in texts if self._late(x, view.series, want, f)})
-            ):
+            if not view or not x or not x.raw:
+                return
+            late = {f for f in _TEXTS if f in texts and self._late(x, view.series, want, f)}
+            if "start" in texts and x.when == _shift(want.start, want.end, day) and "start" in x.own:
+                late |= {"start", "end", "second"}
+            if not late:
                 return
             own = {n: v for n, v in x.own.items() if n not in late}
             with contextlib.suppress(_Conflict):
                 self._one_date("PATCH", x.raw, self._date_patch(x.raw, view.series, day, own, view.zone))
-                return
+                want = view.series
 
     @staticmethod
     def _late(x: _Seen, now: Series, want: Series, f: str) -> bool:
         """Whether a date shows what we meant the series to have, and the series does not have that."""
         plain, meant = _PLAIN[f], getattr(want, f)
-        return f in x.own and plain(x.own[f]) == plain(meant) != plain(getattr(now, f))
+        return f in x.own and _alike(f, plain(x.own[f]), plain(meant)) and plain(meant) != plain(getattr(now, f))
 
     def _one_date(self, method: str, now: dict[str, Any], body: dict[str, Any] | None = None) -> dict[str, Any]:
         path = f"/me/events/{quote(now['id'], safe='')}"
@@ -2081,13 +2130,32 @@ def _version(row: dict[str, Any]) -> str:
 
 def _as_it_is(x: _Seen, s: Series) -> dict[str, Any]:
     """To compare with later. `copy`: marks of the texts that it has from the series."""
-    copy = {f: _mark(_PLAIN[f](getattr(s, f))) for f in _TEXTS if f not in x.own} if x.raw else {}
+    copy = {f: _mark_of(f, getattr(s, f)) for f in _TEXTS if f not in x.own} if x.raw else {}
     return {"own": x.own, "when": x.when, "copy": copy}
 
 
 def _same_text(x: _Seen, before: dict[str, Any], f: str) -> bool:
     now, copy = x.own.get(f), before.get("copy") or {}
-    return now == before["own"].get(f) or (now is not None and f in copy and copy[f] == _mark(now))
+    had = before["own"].get(f)
+    if now is None or had is None:
+        return now == had or (now is not None and f in copy and copy[f] == _mark_of(f, now))
+    return _alike(f, now, had)
+
+
+def _alike(f: str, a: str, b: str) -> bool:
+    return whose.same_notes(a, b) if f == "notes" else a == b
+
+
+def _mark_of(f: str, text: str) -> str:
+    """The same for notes that differ by an empty line only."""
+    text = _PLAIN[f](text)
+    return _mark("\n".join(text.split()) if f == "notes" else text)
+
+
+def _dropped(todo: dict[str, Any]) -> bool:
+    """Whether Outlook may have dropped the single dates by what we did: we moved the series, or made it a single event
+    for a moment."""
+    return bool(todo.get("moved", True) or todo.get("via"))
 
 
 def _as_before(x: _Seen, before: dict[str, Any], pattern: tuple[str, str] | None) -> bool:
