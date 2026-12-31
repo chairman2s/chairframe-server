@@ -754,6 +754,57 @@ def test_a_series_that_begins_on_a_cancelled_date_in_google(fault: str) -> None:
     assert bool(o.verdict({}, set())) == bool(fault)
 
 
+@pytest.mark.parametrize("last", ["outlook", "google", "hub"])
+def test_a_new_exception_keeps_the_text_that_outlook_gave_it(last: str) -> None:
+    """A date gets a time of its own between two changes of the text of its series, and has the first of them."""
+    rule, own = "FREQ=WEEKLY;COUNT=5", {"start": "2027-05-11T09:00", "end": "2027-05-11T10:00", "notes": ""}
+    old, new, newest = (ev(x, rule=rule) for x in ("", "Hall", "Pool"))
+    moved, late = ({"2027-05-11": {"title": "#1 Dinner", "location": x, **own}} for x in ("", "Hall"))
+    o = stress.Oracle()
+    o.agreed = {"#1": old}
+    o.note("hub", {"1": old}, {"1": new})
+    o.note("outlook", {"1": old}, {"1": replace(old, dates=moved)})
+    o.note(last, {"1": replace(new, dates=moved)}, {"1": replace(newest, dates=moved)})
+    found = list(o._unsaid("#1", replace(newest, dates=late)))
+    assert [kind for kind, *_ in found] == ([] if last == "outlook" else ["changed by nobody"])
+    late["2027-05-11"]["location"] = "Club"
+    assert [kind for kind, *_ in o._unsaid("#1", replace(newest, dates=late))] == ["changed by nobody"]
+
+
+@pytest.mark.parametrize("what", ["kept", "lost", "taken back", "later dates"])
+def test_what_a_date_had_is_back_when_a_longer_series_wins(what: str) -> None:
+    """Here the series is cut short before a cancelled date, and in Apple it is made longer at the same moment."""
+    five, two, six = (f"FREQ=WEEKLY;COUNT={n}" for n in (5, 2, 6))
+    had: dict[str, Any] = {"2027-05-25": None}
+    old, long = ev(rule=five, dates=had), ev(rule=six, dates=had)
+    o = stress.Oracle()
+    o.agreed = {"#1": old}
+    o.note("hub", {"1": old}, {"1": ev(rule=two)})
+    o.note("apple", {"1": old}, {"1": long})
+    if what == "taken back":
+        o.note("apple", {"1": long}, {"1": ev(rule=six)})
+    if what == "later dates":
+        o.stepped.add("#1")
+    found = [kind for kind, *_ in o._parts("#1", long if what == "kept" else ev(rule=six))]
+    assert found == (["edit lost"] if what == "lost" else [])
+
+
+@pytest.mark.parametrize("got, right", [("both", True), ("no rule", False), ("the old time", False)])
+def test_moved_while_outlook_had_no_rule_in_between(got: str, right: bool) -> None:
+    """We take the rule off and set it again, to give cancelled dates back. In between a person moves the event."""
+    old = ev(rule="FREQ=WEEKLY;COUNT=5")
+    half, moved = ev(), ev(start="2027-06-02")
+    o = stress.Oracle()
+    o.agreed = {"#1": old}
+    o.note("outlook", {"1": half}, {"1": moved})
+    now = {"both": replace(moved, rule=old.rule), "no rule": moved, "the old time": old}[got]
+    assert [kind for kind, *_ in o._parts("#1", now)] == ([] if right else ["edit lost"])
+    o = stress.Oracle()  # but who takes the rule away means it
+    o.agreed = {"#1": old}
+    o.note("outlook", {"1": old}, {"1": moved})
+    assert not list(o._parts("#1", moved)) and list(o._parts("#1", replace(moved, rule=old.rule)))
+
+
 def killed_at_a_delete(h: stress.House, monkeypatch: pytest.MonkeyPatch) -> None:
     """The program asks Apple to delete it, and is killed while the request is on its way out."""
     say(h, "1", "wall.1", set={"title": "#1 Dinner", **DINNER})
@@ -934,7 +985,7 @@ def test_changed_by_nobody(house: stress.House, what: str) -> None:
     house.settle()
     if not fault:
         house.check()
-        assert house.oracle.silent
+        assert sum(house.oracle.silent.values())
         return
     with pytest.raises(stress.Different) as e:
         house.check()
@@ -1009,3 +1060,695 @@ def test_back_after_it_was_killed_before_it_saved_a_delete(house: stress.House) 
     assert house.here() == set()
     say(house, "9", "wall.9", note=False, set={"title": "#1 Dinner", **DINNER})
     assert "no write of ours without an answer explains it" in back(house)
+
+
+# -- what the check was silent about -----------------------------------------------------------------------------------
+
+
+def verdict(h: stress.House) -> list[tuple[str, str]]:
+    """What the look finds, as (kind, words)."""
+    try:
+        h.check()
+    except stress.Different as e:
+        return [(kind, words) for kind, _, words in e.wrong]
+    return []
+
+
+def there(h: stress.House, service: str) -> tuple[Any, Any]:
+    p = h.people[service]
+    ((_, e),) = p.all().items()
+    return p, e
+
+
+def by_nobody(h: stress.House, coll: str, key: str, **op: Any) -> None:
+    """What a fault in the program would do."""
+    (answer,) = h.store.apply("x", [{"id": f"x{h.store.rev}", "coll": coll, "key": key, **op}], tz="Europe/Oslo")
+    assert "error" not in answer, answer
+
+
+@pytest.mark.parametrize("fault", [False, True])
+@pytest.mark.parametrize("service", stress.SERVICES)
+def test_put_back_what_we_had_deleted_there(house: stress.House, service: str, fault: bool) -> None:
+    """Deleted here, so by us in the service too, and there a person puts it back: it stays."""
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", **DINNER})
+    house.settle()
+    house.check()
+    say(house, "2", "wall.1", delete=True)
+    house.settle()
+    p = house.people[service]
+    ((i, was),) = p.trash
+    assert list(p.ours) == [i]
+    p.told([i], lambda: p.restore(i, was))
+    assert house.oracle.put_back.keys() == {"#1"} and not p.ours
+    if fault:
+        p.remove(p.one(i))
+    house.settle()
+    assert [kind for kind, _ in verdict(house)] == ["lost"] * fault
+
+
+@pytest.mark.parametrize("other", ["", "wall", "outlook"])
+def test_put_back_before_we_had_read_that_it_was_gone(house: stress.House, other: str) -> None:
+    """It may go again only if it had been deleted elsewhere too, and that is counted."""
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", **DINNER})
+    house.settle()
+    house.check()
+    p, e = there(house, "apple")
+    p.told([e.id], lambda: p.remove(e))
+    if other == "wall":
+        say(house, "2", "wall.1", delete=True)
+    elif other:
+        q, x = there(house, other)
+        q.told([x.id], lambda: q.remove(x))
+    i, was = p.trash.pop()
+    p.told([i], lambda: p.restore(i, was))
+    assert "#1" in house.oracle.early and not house.oracle.put_back
+    p.remove(p.one(i))  # the fault, or not: what was deleted elsewhere is deleted here too
+    house.settle()
+    assert [kind for kind, _ in verdict(house)] == ([] if other else ["lost"])
+    where = {"": {}, "wall": {"in apple, deleted here too": 1}, "outlook": {"in apple, deleted in outlook too": 1}}
+    assert house.oracle.again == where[other]
+
+
+@pytest.mark.parametrize("stamps", ["earlier", "same", "later"])
+def test_when_google_says_a_series_and_its_dates_were_changed(tmp_path: Path, stamps: str) -> None:
+    h = stress.House(tmp_path, 1, stress.Options({**KIND, "rewrites": "local", "stamps": stamps}))
+    h.trouble, h.quiet = 0.0, True
+    say(h, "1", "wall.1", set={"title": "#1 Dinner", **DINNER, **DAILY})
+    by_nobody(h, "overrides", "wall.1@2027-05-06", set={"title": "#1 Party"})
+    h.settle()
+    p, e = there(h, "google")
+    p.told(
+        [e.id],
+        lambda: p.change(e, {"start": "2027-05-04T20:00", "end": "2027-05-04T21:00", "tz": e.tz, "rule": e.rule}),
+    )
+    (date,), (series,) = (
+        [x["updated"] for x in h.google.calendars["primary"].events.values() if ("recurringEventId" in x) == one]
+        for one in (True, False)
+    )
+    assert (series < date, series == date, series > date) == tuple(stamps == x for x in ("earlier", "same", "later"))
+    assert h.setting["stamps"] == stamps and h.google.rewrites == "local"
+    h.store.close()
+
+
+def test_a_date_nobody_spoke_of_in_the_round_its_series_is_made(house: stress.House) -> None:
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", **DINNER, **DAILY})
+    by_nobody(house, "overrides", "wall.1@2027-05-06", set={"location": "Club"})
+    house.settle()
+    ((kind, words),) = verdict(house)
+    assert kind == "changed by nobody" and "2027-05-06 location" in words and "; made;" in words
+
+
+@pytest.mark.parametrize("fault", [False, True])
+def test_a_date_of_a_series_that_is_moved(house: stress.House, fault: bool) -> None:
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", **DINNER, **DAILY})
+    by_nobody(house, "overrides", "wall.1@2027-05-06", set={"location": "Club"})
+    house.settle()
+    house.oracle.new_round()
+    house.oracle.agreed = {"#1": stress.read_hub(house.store, "wall.1")}  # type: ignore[dict-item]
+    house.oracle.exists = {"#1"}
+    say(house, "2", "wall.1", set={"start": "2027-05-04T20:00", "end": "2027-05-04T21:00"})
+    if fault:
+        by_nobody(house, "overrides", "wall.1@2027-05-06", delete=True)
+    house.settle()
+    found = verdict(house)
+    assert [kind for kind, _ in found] == ["changed by nobody"] * fault
+    assert house.oracle.silent["of a series that was moved"] or fault
+
+
+def two_say(h: stress.House, here: dict[str, Any], in_google: dict[str, Any], day: str = "") -> None:
+    say(h, "1", "wall.1", set={"title": "#1 Dinner", **DINNER, **DAILY})
+    h.settle()
+    h.check()
+    coll, key = ("overrides", f"wall.1@{day}") if day else ("events", "wall.1")
+    assert "error" not in h.said_here("wall", {"id": "2", "coll": coll, "key": key, "set": here})
+    p, e = there(h, "google")
+    if day:
+        p.told([e.id], lambda: p.change_date(e, day, stress.on_that(e, day) | in_google))
+    else:
+        p.told([e.id], lambda: p.change(e, in_google))
+    h.settle()
+
+
+@pytest.mark.parametrize("day", ["", "2027-05-06"])
+@pytest.mark.parametrize("part", ["title", "location", "notes", "time"])
+def test_two_say_another_thing_and_it_is_a_third(house: stress.House, part: str, day: str) -> None:
+    """Which of the two holds is not for this check, but it is one of them."""
+
+    def value(k: int) -> dict[str, Any]:
+        if part != "time":
+            return {part: f"#1 number {k}"}
+        d = day or "2027-05-04"
+        return {"start": f"{d}T1{k}:00", "end": f"{d}T1{k}:30"}
+
+    more = {"tz": "Europe/Oslo", "rule": "FREQ=DAILY;COUNT=5"} if part == "time" and not day else {}
+    two_say(house, value(1), value(2) | more, day)
+    assert not verdict(house) and house.oracle.judged
+    house.oracle.said, house.oracle.exists = house.last_said, {"#1"}  # the same round once more, with a third
+    by_nobody(house, "overrides" if day else "events", f"wall.1@{day}" if day else "wall.1", set=value(3))
+    house.settle()
+    assert "nobody's value" in {kind for kind, _ in verdict(house)}
+
+
+def test_two_change_a_series_and_it_has_something_of_both(house: stress.House) -> None:
+    """The time from one and the rule from the other: nobody said both, and it is right."""
+    google = {"start": "2027-05-04T17:00", "end": "2027-05-04T18:00", "tz": "Europe/Oslo", "rule": "FREQ=DAILY;COUNT=3"}
+    two_say(house, {"start": "2027-05-04T20:00", "end": "2027-05-04T21:00"}, google)
+    e = stress.read_hub(house.store, "wall.1")
+    assert e and (e.start, len(e.spans())) == ("2027-05-04T20:00", 3)
+    assert not verdict(house) and house.oracle.judged["time"] == 1
+
+
+@pytest.mark.parametrize("service", stress.SERVICES)
+def test_what_is_no_part_of_a_calendar_here_stays(house: stress.House, service: str) -> None:
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", **DINNER})
+    house.settle()
+    house.check()
+    p, e = there(house, service)
+    bare = p.more(e.id)
+    p.dress(e.id)
+    p.worn[e.id] = worn = p.more(e.id)
+    assert worn != bare
+    say(house, "2", "wall.1", set={"title": "#1 Party"})
+    house.settle()
+    assert not verdict(house) and p.more(e.id) == worn
+    for _ in range(9):  # something else than that
+        p.dress(e.id)
+        if p.more(e.id) != worn:
+            break
+    house.settle()
+    assert [kind for kind, _ in verdict(house)] == ["taken away"]
+
+
+@pytest.mark.parametrize("fault", [False, True])
+def test_whose_an_event_is(house: stress.House, fault: bool) -> None:
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", "people": ["ada"], **DINNER})
+    house.settle()
+    p, e = there(house, "google")
+    p.told([e.id], lambda: p.change(e, {"title": "#1 Party"}))
+    if fault:
+        by_nobody(house, "events", "wall.1", set={"people": []})
+    house.settle()
+    assert [kind for kind, _ in verdict(house)] == ["taken away"] * fault
+
+
+@pytest.mark.parametrize(
+    "rule, right", [("", False), ("FREQ=DAILY;COUNT=5", False), ("FREQ=MONTHLY;BYMONTHDAY=4,9", True)]
+)
+def test_the_program_says_that_it_does_not_fit(house: stress.House, rule: str, right: bool) -> None:
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", "rrule": rule, **DINNER})
+    house.settle()
+    if not right:
+        with house.store.transaction() as db:
+            db.execute("UPDATE sync_links SET why='no' WHERE account=?", (house.accounts["outlook"],))
+    hub = [stress.read_hub(house.store, "wall.1")]
+    with house.store.transaction() as db:
+        rows = db.execute("SELECT key, remote_id, why FROM sync_links WHERE why != ''").fetchall()
+    assert rows
+    found = house.set_aside([(k, "outlook", i, why) for k, i, why in rows], hub)
+    assert [kind for kind, *_ in found] == ([] if right else ["set aside"])
+
+
+@pytest.mark.parametrize("put", [{"notes": "one two"}, {"tz": "Europe/Berlin"}])
+def test_the_same_but_not_to_the_letter(house: stress.House, put: dict[str, str]) -> None:
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", "notes": "one\ntwo", "tz": "Europe/Oslo", **DINNER})
+    house.settle()
+    house.check()
+    by_nobody(house, "events", "wall.1", set=put)
+    house.settle()
+    ((kind, words),) = verdict(house)
+    assert kind == "changed by nobody" and "to the letter" in words
+
+
+def test_an_invitation_that_is_nowhere_any_more(house: stress.House) -> None:
+    house.invite()
+    house.settle()
+    house.check()
+    (key,) = house.store.all("events")
+    by_nobody(house, "events", key, delete=True)
+    house.settle()
+    assert "lost" in {kind for kind, _ in verdict(house)}
+
+
+def test_an_edit_here_that_did_nothing(house: stress.House, monkeypatch: pytest.MonkeyPatch) -> None:
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", **DINNER})
+    apply = house.store.apply
+
+    def forgets(who: str, ops: list[Any], **more: Any) -> Any:
+        ops[0]["set"].pop("location", None)
+        return apply(who, ops, **more)
+
+    monkeypatch.setattr(house.store, "apply", forgets)
+    with pytest.raises(stress.Broken, match="not done"):
+        say(house, "2", "wall.1", set={"title": "#1 Party", "location": "Club"})
+
+
+def test_a_series_at_another_hour_than_said(house: stress.House) -> None:
+    """As long as said and on the same dates. That was taken for a series whose first dates were cancelled."""
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", **DINNER, **DAILY})
+    house.settle()
+    house.check()
+    say(house, "2", "wall.1", set={"start": "2027-05-04T20:00", "end": "2027-05-04T21:00"})
+    by_nobody(house, "events", "wall.1", set={"start": "2027-05-04T22:00", "end": "2027-05-04T23:00"})
+    house.settle()
+    assert [kind for kind, _ in verdict(house)] == ["edit lost"]
+
+
+@pytest.mark.parametrize("day", ["", "2027-05-06"])
+@pytest.mark.parametrize("wait", [60, 7200])
+def test_the_newer_of_two_edits_holds(house: stress.House, day: str, wait: int) -> None:
+    """Not judged when they are so near each other that the clocks of the two may say another order."""
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", "location": "Home", **DINNER, **DAILY})
+    house.settle()
+    house.check()
+    coll, key = ("overrides", f"wall.1@{day}") if day else ("events", "wall.1")
+    assert "error" not in house.said_here("wall", {"id": "2", "coll": coll, "key": key, "set": {"location": "Club"}})
+    house.now += wait
+    p, e = there(house, "google")
+    if day:
+        p.told([e.id], lambda: p.change_date(e, day, stress.on_that(e, day) | {"location": "Pool"}))
+    else:
+        p.told([e.id], lambda: p.change(e, {"location": "Pool"}))
+    house.settle()
+    assert not verdict(house)
+    house.oracle.said, house.oracle.exists = house.last_said, {"#1"}
+    by_nobody(house, coll, key, set={"location": "Club"})
+    house.settle()
+    assert [kind for kind, _ in verdict(house)] == ["an older one won"] * (wait > 900)
+
+
+@pytest.mark.parametrize("fault", [False, True])
+def test_a_date_that_its_series_reaches_again(house: stress.House, fault: bool) -> None:
+    """What was said of it before may come back with it. That it is cancelled may not, if nobody ever said that."""
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", **DINNER, **DAILY})
+    house.settle()
+    house.check()
+    say(house, "2", "wall.1", set={"rrule": "FREQ=DAILY;COUNT=2"})
+    house.settle()
+    house.check()
+    say(house, "3", "wall.1", set={**DINNER, "start": "2027-05-04T16:00", **DAILY})
+    if fault:
+        by_nobody(house, "overrides", "wall.1@2027-05-07", set={"cancelled": True})
+    house.settle()
+    assert [kind for kind, _ in verdict(house)] == ["changed by nobody"] * fault
+
+
+@pytest.mark.parametrize("fault", [False, True])
+def test_a_series_gets_another_zone_and_a_date_keeps_its_time(house: stress.House, fault: bool) -> None:
+    """The date had a time of its own. Whether it stays at that moment or at that hour is for the one who says it."""
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", **DINNER, **DAILY})
+    at = {"start": "2027-05-06T07:30", "end": "2027-05-06T08:30"}
+    by_nobody(house, "overrides", "wall.1@2027-05-06", set=at)
+    house.settle()
+    house.oracle.new_round()
+    house.oracle.agreed = {"#1": stress.read_hub(house.store, "wall.1")}  # type: ignore[dict-item]
+    house.oracle.exists = {"#1"}
+    say(house, "2", "wall.1", set={"start": "2027-05-04T20:00", "end": "2027-05-04T21:00"})
+    if fault:  # 07:30 in Oslo, as London has it
+        by_nobody(house, "overrides", "wall.1@2027-05-06", set={"start": "2027-05-06T06:30", "end": "2027-05-06T07:30"})
+    house.settle()
+    assert [kind for kind, _ in verdict(house)] == ["changed by nobody"] * fault
+
+
+@pytest.mark.parametrize("follows", ["0", "1"])
+def test_outlook_says_when_a_date_was_changed(tmp_path: Path, follows: str) -> None:
+    """Also when the series has no new version from it. Else the older of two edits holds."""
+    h = stress.House(tmp_path, 1, stress.Options({**KIND, "master_follows": follows}))
+    h.trouble, h.quiet, day = 0.0, True, "2027-05-06"
+    say(h, "1", "wall.1", set={"title": "#1 Dinner", **DINNER, **DAILY})
+    h.settle()
+    h.check()
+    h.now += 7200
+    op = {"id": "2", "coll": "overrides", "key": f"wall.1@{day}", "set": {"title": "#1 Older"}}
+    assert "error" not in h.said_here("wall", op)
+    h.now += 7200
+    p, e = there(h, "outlook")
+    p.told([e.id], lambda: p.change_date(e, day, stress.on_that(e, day) | {"title": "#1 Newer"}))
+    h.settle()
+    assert not verdict(h)
+    assert stress.read_hub(h.store, "wall.1").dates[day]["title"] == "#1 Newer"  # type: ignore[index, union-attr]
+    h.store.close()
+
+
+@pytest.mark.parametrize("service", stress.SERVICES)
+def test_somebody_saves_the_event_that_our_write_is_on_its_way_to(tmp_path: Path, service: str) -> None:
+    """And if our writes did not say which version they are of, it is seen. Google keeps what a PATCH leaves out."""
+    seen = set()
+    for guarded in (True, False):
+        h = stress.House(tmp_path / f"{guarded}", 1, stress.Options({**KIND, "if_match": "1", "amid": "0"}))
+        h.trouble, h.quiet = 0.0, True
+        say(h, "1", "wall.1", set={"title": "#1 Dinner", "location": "Home", **DINNER})
+        h.settle()
+        h.check()
+        say(h, "2", "wall.1", set={"title": "#1 Party"})
+        way, p = h.ways[service], h.people[service]
+        old = way.pass_on
+
+        def bare(q: Any, old: Any = old) -> Any:
+            if q.method == "PUT":
+                q.headers.pop("If-Match", None)
+            return old(q)
+
+        if not guarded:
+            way.pass_on = bare  # type: ignore[method-assign]
+        h.quiet, h.amid, act = False, 1.0, p.act
+        h.meanwhile = lambda name: None  # type: ignore[method-assign]
+
+        def once(e: Any, x: float, n: int, h: Any = h, p: Any = p) -> None:
+            h.amid = 0.0
+            p.told(
+                [e.id],
+                lambda: p.change(e, {"notes": "theirs", "start": e.start, "end": e.end, "tz": e.tz, "rule": ""}),
+            )
+
+        p.act = once  # type: ignore[method-assign]
+        h.step(service)
+        p.act, h.quiet = act, True
+        h.settle()
+        assert h.counts["edits of the very event that a write of ours was on its way to"] == 1
+        if verdict(h):
+            seen.add(guarded)
+        h.store.close()
+    assert seen == ({False} if service == "apple" else set())
+
+
+@pytest.mark.parametrize("fault", [False, True])
+def test_a_date_that_one_cancels_and_another_edits_later_stays(house: stress.House, fault: bool) -> None:
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", **DINNER, **DAILY})
+    house.settle()
+    house.check()
+    day = "2027-05-06"
+    op = {"id": "2", "coll": "overrides", "key": f"wall.1@{day}", "set": {"cancelled": True}}
+    assert "error" not in house.said_here("wall", op)
+    p, e = there(house, "google")
+    p.told([e.id], lambda: p.change_date(e, day, stress.on_that(e, day) | {"title": "#1 Party"}))
+    house.settle()
+    if fault:
+        by_nobody(house, "overrides", f"wall.1@{day}", set={"cancelled": True})
+        house.settle()
+    assert [kind for kind, _ in verdict(house)] == ["cancelled over an edit"] * fault
+
+
+def test_a_last_day_said_another_way_with_the_same_dates(house: stress.House) -> None:
+    """No date is another for it, but a person did say it."""
+    rule = "FREQ=WEEKLY;BYDAY=TU;UNTIL=202705{}T215959Z"
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", "rrule": rule.format(19), **DINNER})
+    house.settle()
+    house.check()
+    p, e = there(house, "apple")
+    p.told([e.id], lambda: p.change(e, {"start": e.start, "end": e.end, "tz": e.tz, "rule": rule.format(20)}))
+    house.settle()
+    assert not verdict(house)
+
+
+def test_a_date_loses_its_place_and_a_person_then_moves_it(house: stress.House) -> None:
+    """A write of ours that stops halfway leaves the date bare, and a person gives it another time as it is: nobody took
+    its place away."""
+    day, key = "2027-05-06", "wall.1@2027-05-06"
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", "location": "Home", **DINNER, **DAILY})
+    op = {"id": "2", "coll": "overrides", "key": key, "set": {"location": "Club"}}
+    assert "error" not in house.said_here("wall", op)
+    house.settle()
+    house.check()
+    p, e = there(house, "outlook")
+    p.o.events[e.id].singles.clear()
+    (e,) = p.all().values()
+    at = {"start": f"{day}T07:00", "end": f"{day}T07:30"}
+    p.told([e.id], lambda: p.change_date(e, day, stress.on_that(e, day) | at))
+    house.settle()
+    assert "changed by nobody" in {kind for kind, _ in verdict(house)}
+
+
+@pytest.mark.parametrize("fault", [False, True])
+@pytest.mark.parametrize("how", ["write after", "write crash after"])
+def test_put_back_after_a_delete_that_got_no_answer(house: stress.House, how: str, fault: bool) -> None:
+    """Our delete was done, and the program has no word of it. What a person puts back then has to stay."""
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", **DINNER})
+    house.settle()
+    house.check()
+    say(house, "2", "wall.1", delete=True)
+    way, p = house.ways["apple"], house.people["apple"]
+    way.plan = lambda q: how.partition(" ")[2] if q.method == "DELETE" and p.all() else ""
+    house.safely(house.step, "apple")
+    way.plan = None
+    ((i, was),) = p.trash
+    p.told([i], lambda: p.restore(i, was))
+    assert "#1" in house.oracle.put_back
+    if fault:
+        p.remove(p.one(i))
+        say(house, "3", "wall.1", note=False, delete=True)
+    house.settle()
+    assert [kind for kind, _ in verdict(house)] == ["lost"] * fault
+
+
+def test_a_delete_that_came_late_is_no_such_case(house: stress.House) -> None:
+    """The program had seen it there after it asked: then another version may be an edit of one that was there."""
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", **DINNER})
+    house.settle()
+    house.check()
+    say(house, "2", "wall.1", delete=True)
+    way = house.ways["apple"]
+    way.plan = lambda q: "before" if q.method == "DELETE" else ""
+    house.safely(house.step, "apple")
+    (i,) = way.asked
+    assert way.unheard(i, house.oracle.deleted["#1"], {})
+    house.expire_lists("apple")
+    house.now += 3600
+    sent, heard = way.sent, []
+
+    def asks_again(q: httpx.Request) -> Any:
+        if q.method == "DELETE":
+            heard.append(way.unheard(i, house.oracle.deleted["#1"], {}))
+        return sent(q)
+
+    way.sent = asks_again  # type: ignore[method-assign]
+    house.safely(house.step, "apple")
+    assert heard and not any(heard[:1])
+
+
+WEEKS = "FREQ=WEEKLY;UNTIL=20270{}T215959Z"
+
+
+def cut_short(h: stress.House, **own: Any) -> str:
+    """One date has something of its own, and then the series ends before it. All at rest."""
+    say(h, "1", "wall.1", set={"title": "#1 Dinner", "rrule": WEEKS.format("630"), **DINNER})
+    op = {"id": "2", "coll": "overrides", "key": "wall.1@2027-06-01", "set": own}
+    assert "error" not in h.said_here("wall", op)
+    h.settle()
+    h.check()
+    say(h, "3", "wall.1", set={"rrule": WEEKS.format("520")})
+    h.settle()
+    h.check()
+    return "wall.1@2027-06-01"
+
+
+@pytest.mark.parametrize("own", [{"title": "#1 Party"}, {"cancelled": True}])
+@pytest.mark.parametrize("fault", [False, True])
+def test_what_a_date_had_is_there_when_the_series_goes_on(house: stress.House, own: Any, fault: bool) -> None:
+    key = cut_short(house, **own)
+    assert house.oracle.asleep.keys() == {("#1", "2027-06-01")}
+    if fault:
+        by_nobody(house, "overrides", key, delete=True)
+    say(house, "4", "wall.1", set={"rrule": WEEKS.format("630")})
+    house.settle()
+    assert [kind for kind, _ in verdict(house)] == ["changed by nobody"] * fault
+
+
+def test_a_date_that_comes_back_cancelled_was_not_cancelled_by_who_let_the_series_go_on(house: stress.House) -> None:
+    key = cut_short(house, title="#1 Party")
+    by_nobody(house, "overrides", key, set={"title": "#1 Party", "cancelled": True})
+    say(house, "4", "wall.1", set={"rrule": WEEKS.format("630")})
+    house.settle()
+    assert [kind for kind, _ in verdict(house)] == ["changed by nobody"]
+
+
+@pytest.mark.parametrize("fault", [False, True])
+def test_an_edit_of_a_date_that_the_series_has_left_out_is_kept(house: stress.House, fault: bool) -> None:
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", "rrule": WEEKS.format("630"), **DINNER})
+    house.settle()
+    house.check()
+    say(house, "2", "wall.1", set={"rrule": WEEKS.format("520")})
+    p, e = there(house, "apple")
+    day = "2027-06-01"
+    p.told([e.id], lambda: p.change_date(e, day, stress.on_that(e, day) | {"title": "#1 Party"}))
+    house.settle()
+    if fault:
+        by_nobody(house, "overrides", f"wall.1@{day}", delete=True)
+    house.oracle.stored = {"#1": house.store.overrides("wall.1")}
+    assert [kind for kind, _ in verdict(house)] == ["edit lost"] * fault
+
+
+@pytest.mark.parametrize("service", stress.SERVICES)
+def test_only_another_last_day(house: stress.House, service: str) -> None:
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", "rrule": WEEKS.format("630"), **DINNER})
+    house.settle()
+    house.check()
+    for last, n in (("2027-05-18", 3), ("", 9)):
+        p, e = there(house, service)
+        rule = "FREQ=WEEKLY" + (f";UNTIL={last.replace('-', '')}T" if last else "")
+        put = {"start": e.start, "end": e.end, "tz": e.tz, "rule": rule, "until": last}
+        p.told([e.id], lambda p=p, e=e, put=put: p.change(e, put))
+        house.settle()
+        house.check()
+        (now,) = house.people["apple"].all().values()
+        assert len(now.spans()) == n if last else len(now.spans()) > n
+
+
+def test_an_end_beyond_the_years_looked_at_is_an_edit(house: stress.House) -> None:
+    """The wall deletes a yearly event, and in Google somebody lets it go on for good: the edit wins."""
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", "rrule": "FREQ=YEARLY;COUNT=30", **DINNER})
+    house.settle()
+    house.check()
+    p, e = there(house, "google")
+    put = {"start": e.start, "end": e.end, "tz": e.tz, "rule": "FREQ=YEARLY", "until": ""}
+    p.told([e.id], lambda: p.change(e, put))
+    assert house.oracle.unshown == {"#1": {"google"}}
+    say(house, "2", "wall.1", delete=True)
+    house.settle()
+    assert "#1" in house.here() and not verdict(house)
+
+
+def test_a_text_of_an_event_in_two_calendars_that_nobody_wrote(house: stress.House) -> None:
+    e = stress.Ev("", "#1 Invitation", "School", "", "2027-05-04T17:00", "2027-05-04T18:00", "Europe/Oslo")
+    house.oracle.shared.add("#1")
+    house.land("google", e, "1@example.org")
+    house.settle()
+    assert not verdict(house)
+    (key,) = house.store.all("events")
+    by_nobody(house, "events", key, set={"location": "Elsewhere"})
+    assert "nobody's value" in {kind for kind, _ in verdict(house)}
+
+
+def carry(p: Any, old: Any, new: str) -> None:
+    """What a program would do that takes the alarm along: the same is in the new event, and no person put it there."""
+    if p.name == "google":
+        p.g.person.edit(new, **{k: v for k, v in old.items() if v is not None})
+    elif p.name == "outlook":
+        p.o.events[new].data.update(old)
+    else:
+        text = p.h.apple.events()[new][1]
+        p.h.apple.put(text.replace("END:VEVENT", "\r\n".join([*old.elements(), "END:VEVENT"]), 1), new)
+
+
+@pytest.mark.parametrize("how", ["lost", "carried", "counted", "just before"])
+@pytest.mark.parametrize("act", ["undo", "undone later", "edit elsewhere", "later dates"])
+@pytest.mark.parametrize("service", stress.SERVICES)
+def test_made_again_without_its_alarm(tmp_path: Path, service: str, act: str, how: str) -> None:
+    fixed = {**KIND, "if_match": "0"} | ({"dressed": "0"} if how == "counted" else {})
+    h = stress.House(tmp_path, 1, stress.Options(fixed))
+    h.trouble, h.quiet = 0.0, True
+    say(h, "1", "wall.1", set={"title": "#1 Dinner", "rrule": "FREQ=WEEKLY;COUNT=8", **DINNER})
+    h.settle()
+    h.check()
+    p, e = there(h, service)
+    bare = p.more(e.id)
+    while p.more(e.id) == bare:
+        p.dress(e.id)
+    p.worn[e.id] = had = p.more(e.id)
+    h.settle()
+    if how != "just before":
+        h.check()
+    if act == "edit elsewhere":
+        q, f = there(h, next(x for x in stress.SERVICES if x != service))
+        q.told([f.id], lambda: q.change(f, {"location": "Club"}))
+    if act == "later dates":
+        say(h, "2", "wall.1", split="2027-05-18", to="wall.2", set={"title": "#2 Cup"})
+    else:
+        say(h, "2", "wall.1", delete=True)
+        h.step(service)
+        assert not p.all()
+        if act == "undone later":
+            h.settle()
+            h.check()
+        if act.startswith("undo"):
+            say(h, "3", "wall.1", set={"title": "#1 Dinner"})
+    h.settle()
+    (new,) = [x.id for x in p.all().values() if x.mark == ("#2" if act == "later dates" else "#1")]
+    if how == "carried":
+        carry(p, had, new)
+        h.settle()
+        assert p.more(new) == had
+    # In Outlook without If-Match, and with a split, the program may not have read what was given a moment before
+    unread = how == "just before" and (act == "later dates" or service == "outlook")
+    faults = [w for _, w in verdict(h)]
+    if how in ("carried", "counted") or unread:
+        assert not faults
+    else:
+        assert len(faults) == 1 and "made " in faults[0]
+    lost = sum(n for k, n in h.counts.items() if "WITHOUT the alarm" in k)
+    assert lost == (how != "carried" and not unread)
+    assert sum("not judged" in k for k, n in h.counts.items() if k.startswith("made") and n) == unread
+
+
+def test_another_alarm_after_the_split_is_not_judged(house: stress.House) -> None:
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", "rrule": "FREQ=WEEKLY;COUNT=8", **DINNER})
+    house.settle()
+    house.check()
+    p, e = there(house, "google")
+    for color in ("3", "4"):
+        p.told([e.id], lambda c=color: p.g.person.edit(e.id, colorId=c))
+        if color == "3":
+            house.settle()
+            house.check()
+            say(house, "2", "wall.1", split="2027-05-18", to="wall.2", set={"title": "#2 Cup"})
+            assert p.passed.keys() == {"#2"}
+    assert not p.passed
+
+
+@pytest.mark.parametrize("held", ["a service", "here", "nobody"])
+def test_cancelled_again_when_the_series_goes_on(house: stress.House, held: str) -> None:
+    """All in one round: a date is cancelled, the series is cut short before it, and goes on."""
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", "rrule": WEEKS.format("630"), **DINNER})
+    house.settle()
+    house.check()
+    key = "wall.1@2027-06-01"
+    house.said_here("wall", {"id": "2", "coll": "overrides", "key": key, "set": {"cancelled": True}})
+    house.settle()
+    if held == "here":
+        say(house, "3", "wall.1", set={"rrule": WEEKS.format("520")})
+    else:
+        say(house, "3", "wall.1", split="2027-05-25", delete=True)
+    if held != "a service":
+        house.settle()
+        assert not {d for x, ds in house.holds("#1").items() if x not in ("google", "hub") for d in ds}
+    if held == "nobody":  # and Google does not have it any more
+        events = house.google.calendars["primary"].events
+        for i in [i for i, x in events.items() if x.get("recurringEventId")]:
+            del events[i]
+        assert not any(house.holds("#1").values())
+    say(house, "4", "wall.1", set={"rrule": WEEKS.format("630")})
+    by_nobody(house, "overrides", key, set={"cancelled": True})
+    house.settle()
+    found = verdict(house)
+    if held == "nobody":
+        assert [k for k, _ in found] == ["edit lost"] and "2027-06-01 gone" in found[0][1]
+    else:
+        assert not found
+    asked = [k for k, n in house.oracle.unjudged.items() if n and "cancelled again" in k]
+    assert bool(asked) == (held == "a service") and all("google" in k for k in asked)
+
+
+def test_some_households_have_one_service_and_many_races() -> None:
+    plain = stress.Options()
+    kinds = [stress.alone(seed, plain) for seed in range(40)]
+    assert [k.services for k in kinds if k is not plain] == [("outlook",), ("google",), ("outlook",), ("apple",)] * 2
+    assert all(k.fixed == {"amid": "0.6", "if_match": "1"} for k in kinds if k is not plain)
+    assert stress.alone(3, stress.Options({"if_match": "0"})).fixed["if_match"] == "0"
+    for other in (stress.Options({"solo": "0"}), stress.Options({"amid": "0"}), stress.Options(services=("google",))):
+        assert stress.alone(3, other) is other
+
+
+def test_what_is_asleep_goes_along_with_a_split_and_wakes_there(house: stress.House) -> None:
+    cut_short(house, title="#1 Party")
+    first = DINNER["start"][:10]
+    say(house, "4", "wall.1", split=first, to="wall.2", set={"title": "#2 Ours"})
+    house.settle()
+    house.check()
+    say(house, "5", "wall.2", set={"rrule": WEEKS.format("630")})
+    oracle, e = house.oracle, stress.read_hub(house.store, "wall.2")
+    assert e.dates["2027-06-01"]["title"] == "#1 Party"  # it came along, and is there again
+    oracle.said.clear()
+    oracle.made["#2"] = (0, stress.replace(e, dates={}))
+    assert not list(oracle._of_either("#2", e))
+    for day, title in (("2027-06-01", "#1 Nobody's"), ("2027-06-08", "#1 Party")):  # no other text, and no other date
+        dates = {day: {**e.dates["2027-06-01"], "title": title}}
+        assert [w[0] for w in oracle._of_either("#2", stress.replace(e, dates=dates))] == ["nobody's value"]

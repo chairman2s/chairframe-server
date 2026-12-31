@@ -6,6 +6,7 @@ import json
 import re
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -17,7 +18,7 @@ from chairframe.family import ical
 from chairframe.family.model import Series
 from chairframe.family.series import canon
 from chairframe.family.store import Store
-from chairframe.family.sync import Report, Syncer
+from chairframe.family.sync import Report, Syncer, merge, units
 
 HOME = "Europe/Oslo"
 T0 = 1_798_466_400.0
@@ -1573,3 +1574,33 @@ def test_a_copy_is_still_a_copy_when_the_calendar_is_linked_anew(house: House) -
     rounds()
     assert sorted(s.title for s in house.hub().values()) == ["Copy", "Football"]
     assert sorted(s.title for s in there.series().values()) == ["Copy", "Football"]
+
+
+def test_the_end_said_another_way_does_not_hold_for_a_series_that_moved(house: House) -> None:
+    """The wall moves "2 times" to another day; a calendar writes "until the 8th", which is the same two dates there."""
+    base = Series(title="x", start="2027-05-01T03:00", end="2027-05-01T04:00", tz=HOME, rrule="FREQ=WEEKLY;COUNT=2")
+    moved = replace(base, start="2027-05-02T07:30", end="2027-05-02T08:00")
+    for end, kept in (("20270508", True), ("20270514", True), ("20270515", False), ("20270502", False)):
+        rule = f"FREQ=WEEKLY;UNTIL={end}"
+        said, was = canon(replace(base, rrule=rule), HOME), canon(base, HOME)
+        assert said and was
+        for hub, there in ((moved, said), (said, moved)):
+            for now, updated in ((1.0, 2.0), (2.0, 1.0)):
+                # What is as it was here was not said here either
+                at = lambda f, _, now=now, hub=hub, was=was: now if units(hub).get(f) != units(was).get(f) else 0.0  # noqa: E731
+                got = merge(hub, there, units(was), units(was), at, updated)
+                assert got["when"] == units(moved)["when"]
+                assert got["rrule"] == (base.rrule if kept else rule)
+
+
+@pytest.mark.parametrize("swapped", [False, True])
+def test_a_series_is_all_day_now_and_its_date_has_a_time_on_both_sides(swapped: bool) -> None:
+    base = Series(title="x", start="2027-05-01T03:00", end="2027-05-01T04:00", tz=HOME, rrule="FREQ=WEEKLY")
+    timed = {"start": "2027-05-08T12:00", "end": "2027-05-08T13:00"}
+    whole = replace(base, start="2027-05-01", end="2027-05-02", tz="", all_day=True)
+    theirs = replace(whole, overrides={"2027-05-08": {"start": "2027-05-08T03:00", "end": "2027-05-08T04:00"}})
+    ours = replace(base, overrides={"2027-05-08": timed})
+    hub, there = (theirs, ours) if swapped else (ours, theirs)
+    got = merge(hub, there, units(base), units(base), lambda *_: 1.0, 2.0)
+    assert got["when"] == units(whole)["when"]
+    assert got["o:2027-05-08"]["start"] in ("2027-05-08T12:00", "2027-05-08T03:00")

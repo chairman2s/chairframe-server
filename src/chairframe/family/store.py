@@ -24,6 +24,7 @@ import logging
 import sqlite3
 import threading
 import time
+import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -58,8 +59,10 @@ CREATE TABLE IF NOT EXISTS records (
 CREATE INDEX IF NOT EXISTS records_rev ON records (rev);
 CREATE TABLE IF NOT EXISTS answers (id TEXT PRIMARY KEY, at REAL NOT NULL, answer TEXT NOT NULL) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS answers_at ON answers (at);
-CREATE TABLE IF NOT EXISTS splits (event TEXT NOT NULL, day TEXT NOT NULL, dest TEXT NOT NULL, PRIMARY KEY (event, day))
-WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS splits ( -- `back`: the revision since which the event has had dates there again
+    event TEXT NOT NULL, day TEXT NOT NULL, dest TEXT NOT NULL, rev INTEGER NOT NULL, client TEXT NOT NULL,
+    back INTEGER NOT NULL DEFAULT 0, back_client TEXT NOT NULL DEFAULT '', PRIMARY KEY (event, day, rev)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS became (event TEXT PRIMARY KEY, dest TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS aside (
     coll, key, fields, times, rev, at, client, other, gone, created, why TEXT, PRIMARY KEY (coll, key)
@@ -75,6 +78,10 @@ CREATE TABLE history (
 ) WITHOUT ROWID;
 CREATE INDEX history_first ON history (rev) WHERE n = 0;
 """
+
+
+def _reads(value: Any) -> Any:
+    return unicodedata.normalize("NFC", value) if isinstance(value, str) else value or ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,7 +123,17 @@ class Store:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute(f"PRAGMA synchronous={'FULL' if durable else 'OFF'}")
             old = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            before = db.execute("SELECT sql FROM sqlite_master WHERE name = 'splits'").fetchone()
+            if before and "rev" not in before[0]:  # from when each date of an event was known for one split
+                db.executescript(
+                    "BEGIN; DROP TABLE IF EXISTS splits_old; ALTER TABLE splits RENAME TO splits_old; COMMIT"
+                )
             db.executescript(_SCHEMA)
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'splits_old'").fetchone():
+                db.executescript(
+                    "BEGIN; INSERT OR IGNORE INTO splits (event, day, dest, rev, client)"
+                    " SELECT event, day, dest, 0, '' FROM splits_old; DROP TABLE splits_old; COMMIT"
+                )
             if "splits" in old and "became" not in old:  # it was not written down then: only the date says it
                 db.execute(
                     "INSERT OR REPLACE INTO became SELECT s.event, s.dest FROM splits s JOIN records r"
@@ -139,9 +156,20 @@ class Store:
                     " UNION ALL SELECT MAX(rev) FROM aside UNION ALL SELECT MAX(rev) FROM history"
                 )
             )
-            self._splits: dict[str, dict[str, str]] = {}
-            for event, day, dest in db.execute("SELECT event, day, dest FROM splits"):
-                self._splits.setdefault(event, {})[day] = dest
+            # event -> (day, revision) -> what it gave its dates from that day on to, and who did it. `_back`: since
+            # when, and by whom, it has had dates from that day on once more
+            self._splits: dict[str, dict[tuple[str, int], str]] = {}
+            self._split_by: dict[tuple[str, str, int], str] = {}
+            self._back: dict[tuple[str, str, int], tuple[int, str]] = {}
+            for event, day, dest, rev, client, back, by in db.execute(
+                "SELECT event, day, dest, rev, client, back, back_client FROM splits ORDER BY rev"
+            ):
+                self._splits.setdefault(event, {})[day, rev] = dest
+                self._split_by[event, day, rev] = client
+                if back:
+                    self._back[event, day, rev] = back, by
+            for event in self._splits:
+                self._has_again(event, self._rev, "")  # from before that was written down
             self._became: dict[str, str] = dict(db.execute("SELECT event, dest FROM became"))
             rows, size = db.execute("SELECT COUNT(*), COALESCE(SUM(size), 0) FROM history").fetchone()
             self._history: tuple[int, int] = (rows, size)
@@ -265,6 +293,11 @@ class Store:
         r = self._data[coll].get(key)
         return {name: at for name, (at, _) in r.times.items()} if r else {}
 
+    def field_rev(self, coll: str, key: str, names: Iterable[str]) -> int:
+        """The revision that last changed one of these fields. 0: none did."""
+        r = self._data[coll].get(key)
+        return max((r.times[n][1] for n in names if n in r.times), default=0) if r else 0
+
     def all(self, coll: str) -> dict[str, dict[str, Any]]:
         with self._lock:
             return {key: r.fields for key, r in self._data[coll].items() if not r.gone}
@@ -329,7 +362,7 @@ class Store:
                 self._undo, self._doomed = [], False
                 self._before = (self._rev, dict(self._changed), self._history)
                 splits = {event: dict(days) for event, days in self._splits.items()}
-                became = dict(self._became)
+                became, back, by = dict(self._became), dict(self._back), dict(self._split_by)
             self._depth += 1
             try:
                 yield self._db
@@ -347,7 +380,7 @@ class Store:
                     for coll, key, was in reversed(self._undo):
                         self._put(coll, key, was)
                     self._rev, self._changed, self._history = self._before
-                    self._splits, self._became = splits, became
+                    self._splits, self._became, self._back, self._split_by = splits, became, back, by
                 raise
             finally:
                 self._depth -= 1
@@ -455,9 +488,16 @@ class Store:
                 self._undo.append((coll, key, self._data[coll].get(key)))
                 self._put(coll, key, r)
                 self._changed[coll] = work.rev
+        for coll, key in work.new:
+            if coll == "events" and key in self._splits:
+                self._has_again(key, work.rev, work.client)
         for event, day, dest in work.splits:
-            self._db.execute("INSERT OR REPLACE INTO splits VALUES (?, ?, ?)", (event, day, dest))
-            self._splits.setdefault(event, {})[day] = dest
+            self._db.execute(
+                "INSERT INTO splits (event, day, dest, rev, client) VALUES (?, ?, ?, ?, ?)",
+                (event, day, dest, work.rev, work.client),
+            )
+            self._splits.setdefault(event, {})[day, work.rev] = dest
+            self._split_by[event, day, work.rev] = work.client
         for (coll, key), r in work.new.items():
             if coll == "events" and not r.gone and key in self._became:  # it is there again, as itself
                 self._db.execute("DELETE FROM became WHERE event = ?", (key,))
@@ -466,11 +506,52 @@ class Store:
             self.became(event, dest)
         return self._rev
 
+    def _has_again(self, event: str, rev: int, client: str) -> None:
+        """Writes down when an event has dates again where a split once took them away."""
+        r = self._data["events"].get(event)
+        if r is None or r.gone:
+            return
+        for day, at in self._splits[event]:
+            if (event, day, at) in self._back:
+                continue
+            try:
+                rule = recur.rule_of(r.fields)
+                there = rule.next(date.fromisoformat(day)) if rule else r.fields["start"][:10] >= day
+            except (ValueError, KeyError):
+                continue
+            if there:
+                self._back[event, day, at] = rev, client
+                self._db.execute(
+                    "UPDATE splits SET back = ?, back_client = ? WHERE event = ? AND day = ? AND rev = ?",
+                    (rev, client, event, day, at),
+                )
+
+    def given(self, event: str, on: date, knows: Callable[[int, str], bool]) -> str:
+        """The event that a split gave this date to, for someone who `knows` some of the edits (revision, client). The
+        first split that one has not heard of took the date they mean. Empty: the event has had a date there of its own
+        since, and they know that: they mean that one, and never spoke of the other event."""
+        for (day, rev), dest in self._splits.get(event, {}).items():
+            back, by = self._back.get((event, day, rev), (0, ""))
+            known = knows(rev, self._split_by[event, day, rev]) and back > 0 and knows(back, by)
+            if day <= on.isoformat() and not known:
+                return dest
+        return ""
+
     def became(self, event: str, dest: str) -> None:
         """A deleted event goes on as `dest`: edits of it go there from now on, putting it back too."""
         with self.transaction() as db:
             db.execute("INSERT OR REPLACE INTO became VALUES (?, ?)", (event, dest))
             self._became[event] = dest
+
+    def origins(self, event: str) -> list[str]:
+        """The events it comes from, the nearest first: those that were split, or went on, as it."""
+        with self._lock:
+            out = [event]
+            for there in out:  # it grows
+                before = [e for e, dest in self._became.items() if dest == there]
+                before += [e for e, days in self._splits.items() if there in days.values()]
+                out += [e for e in dict.fromkeys(before) if e not in out]
+            return out[1:]
 
     def heir(self, event: str) -> str:
         """The event a deleted one goes on as. Empty: it was only deleted, or that one is gone as well. This is written
@@ -686,12 +767,13 @@ class _Work:
         if day is not None:
             self.split(key, f._named("split", f.day, day), op.get("to"), new, bool(delete), base)
         elif delete:
-            self.delete(coll, self.follow(coll, key), base)
+            self.delete(coll, self.follow(coll, key, self.knows(base)), base)
         elif whole is not None:
             on = date.fromisoformat(f._named("occurrence", f.day, whole))
-            self.set_all(self.follow_day(key, on), on, new, base)
+            self.set_all(self.follow_day(key, on, self.knows(base)), on, new, base)
         else:
-            self.set(coll, self.follow(coll, key), new, base)
+            knew = op.get("knew") if self.merging else None
+            self.set(coll, self.follow(coll, key, self.knows(base if knew is None else knew)), new, base)
 
     # ---- one record ----
 
@@ -704,6 +786,8 @@ class _Work:
         times = dict(old.times) if old else {}
         was = old.fields if old else {}
         for name in was.keys() | fields.keys():
+            if old and coll == "events" and _reads(was.get(name)) == _reads(fields.get(name)):
+                continue  # none to an event without a place, or an "é" made of other signs: nobody has said anything
             if not f.same(was.get(name), fields.get(name)):
                 times[name] = (self.now, self.rev)
         if old is None:
@@ -899,30 +983,36 @@ class _Work:
             assert old
         return old
 
-    def follow(self, coll: str, key: str) -> str:
-        """What a split has given to another event since: one date, or, when it was from the first date, all of it."""
+    def knows(self, base: int | None) -> Callable[[int, str], bool]:
+        """Whether whoever makes this edit had heard of another one. One knows one's own."""
+        return lambda rev, client: base is None or rev <= base or client == self.client
+
+    def follow(self, coll: str, key: str, knows: Callable[[int, str], bool], itself: bool = False) -> str:
+        """What a split has given to another event since: one date, or, when it was from the first date, all of it.
+        `itself`: the very record that was meant, although its series has another of that date now."""
         if coll == "events" and key in self.store._became:
             return self.store._heir(key, self.find) or key
         if coll != "overrides":
             return key
-        event = self.follow_day(key[:-11], date.fromisoformat(key[-10:]))
+        event = self.follow_day(key[:-11], date.fromisoformat(key[-10:]), knows, itself)
         to = f"{event}@{key[-10:]}"
         return to if f.KEY.fullmatch(to) else key
 
-    def follow_day(self, event: str, on: date) -> str:
+    def follow_day(self, event: str, on: date, knows: Callable[[int, str], bool], itself: bool = False) -> str:
+        store, there = self.store, event
         for _ in range(100):
-            r = self.find("events", event)
-            if r and r.gone and event in self.store._became:
-                there = self.store._heir(event, self.find)
-            else:
-                days = [d for d in self.store._splits.get(event, ()) if d <= on.isoformat()]
-                if not r or not days or recur.occurs_on(r.fields, on):  # its own date, though it was deleted
-                    break
-                there = self.store._splits[event][max(days)]
             r = self.find("events", there)
-            if r is None or r.gone:
+            if r is None:
                 break
-            event = there
+            if not r.gone:
+                event = there
+            on_as = store._became.get(there, "") if r.gone else ""
+            if not on_as and not itself and recur.occurs_on(r.fields, on):  # its own date, though it was deleted
+                break
+            if on_as and on_as not in store._splits.get(there, {}).values():  # not by a split: all of it
+                there = on_as
+            else:
+                there = store.given(there, on, knows) or on_as
         return event
 
     def split(self, key: str, day: str, to: Any, new: dict[str, Any], delete: bool, base: int | None) -> None:
@@ -931,7 +1021,7 @@ class _Work:
             f.check("events", to)
             if self.find("events", to):
                 raise Bad("to: there is one already", "there_already", field="to")
-        key = self.follow_day(key, on)
+        key = self.follow_day(key, on, self.knows(base))
         if delete and ((r := self.find("events", key)) is None or r.gone):
             return
         old = self.live(key, base).fields

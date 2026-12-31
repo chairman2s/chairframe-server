@@ -71,6 +71,18 @@ test('unticking a chore takes back the stars it gave, not those it gives now', (
   G.apply(v, { coll: 'done', key: 'c@2026-12-28', delete: true }, {});
   assert.equal(v.people[0].stars, 0);
 });
+test('a date that a series gave away, had again and lost once more is not that of the other event', () => {
+  const v = view(), memo = {};
+  const ops = [
+    { set: { title: 'Run', start: '2026-12-28T17:00', end: '2026-12-28T18:00', rrule: 'FREQ=DAILY;COUNT=6' } },
+    { split: '2026-12-30', to: 'n', set: { title: 'Swim' } }, { set: { rrule: 'FREQ=DAILY;COUNT=5' } }, { set: { rrule: 'FREQ=DAILY;COUNT=2' } }
+  ];
+  ops.forEach((o, i) => G.apply(v, Object.assign({ id: 'o' + i, coll: 'events', key: 'e' }, o), memo));
+  const was = JSON.stringify(v.events);
+  assert.match(was, /Swim/);
+  G.apply(v, { id: 'p', coll: 'overrides', key: 'e@2026-12-31', set: { title: 'Race' } }, memo);
+  assert.doesNotMatch(JSON.stringify(v.events), /Race/);
+});
 test('an edit the page does not know what to make of does no harm', () => {
   for (const op of [{ coll: 'pets', key: 'x', set: { a: 1 } }, { coll: 'events', key: 'gone', set: { title: 'x' } }, { coll: 'events', key: 'gone', split: '2026-12-30', to: 'y', set: {} }, { coll: 'done', key: 'no@2026-12-30', set: { person: 'p' } }, { coll: 'items', key: 'i', set: { list: 'none', text: 'x' } }, { coll: 'overrides', key: 'e@2026-12-30', set: { title: 'x' } }, { coll: 'chores', key: 'c', delete: true }]) {
     const v = view(), was = JSON.stringify(v.people);

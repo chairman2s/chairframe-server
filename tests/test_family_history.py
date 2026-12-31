@@ -150,6 +150,17 @@ def test_a_divided_series_is_whole_again(home, day):
     assert home.store.get("events", "e")["title"] == "Football"
 
 
+def test_an_old_change_of_a_date_that_its_event_has_once_more(home):
+    """The series ran on again after the split, so there are two of that date. The change was of the one that went."""
+    weekly(home)
+    rev = home.do("overrides", "e@2026-12-22", set={"title": "Match"})
+    home.do("events", "e", split="2026-12-15", to="e2", set={"location": "Hall"})
+    home.do("events", "e", set={"rrule": "FREQ=WEEKLY"})
+    home.do("overrides", "e@2026-12-22", set={"title": "Cup"})
+    home.restore(rev)
+    assert {k: o["title"] for k, o in home.store.all("overrides").items()} == {"e@2026-12-22": "Cup"}
+
+
 def test_an_old_change_of_a_date_that_belongs_to_another_event_now(home):
     weekly(home)
     rev = home.do("overrides", "e@2026-12-22", set={"title": "Match"})

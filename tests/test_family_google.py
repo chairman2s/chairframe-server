@@ -28,6 +28,8 @@ from chairframe.family.model import Changed, Denied, Series, ServiceDown
 from chairframe.family.series import canon, outward
 
 MODES = ("reported", "kept", "moved", "local")
+STAMPS = ("earlier", "equal", "later")
+MOVED_BY = [(m, "earlier") for m in MODES] + [("moved", "equal")] + [(m, "later") for m in MODES if m != "kept"]
 ROUNDS = int(os.environ.get("ROUNDS", 4))
 
 
@@ -657,6 +659,19 @@ def test_exdate_and_rdate(one):
     assert same(cal.get(i).series, s) and see(one) == shown(s)
 
 
+def test_exdate_for_another_time_than_the_series_has(one):
+    """It leaves out nothing, and would again as soon as the series gets that time."""
+    cal = link(one)
+    lines = ["RRULE:FREQ=WEEKLY;COUNT=8", "EXDATE;TZID=Europe/Oslo:20270112T020000"]
+    i = one.person.add("Choir", "2027-01-05T17:00", "2027-01-05T18:00", recurrence=lines)
+    r = cal.get(i)
+    s = r.series
+    assert not s.overrides
+    s.start, s.end = "2027-01-05T02:00", "2027-01-05T03:00"
+    r = cal.update(r, s)
+    assert same(r.series, s) and same(cal.get(i).series, s) and see(one) == shown(s)
+
+
 def test_events_that_are_not_ours_to_change(one):
     cal = link(one)
     p = one.person
@@ -762,15 +777,16 @@ def test_cut_off_anywhere(kind, after):
 
 @pytest.mark.parametrize("own", DATES)
 @pytest.mark.parametrize("move", MOVES)
-@pytest.mark.parametrize("mode", MODES)
-def test_a_series_moved_here_keeps_its_dates_where_they_are(mode, move, own):
+@pytest.mark.parametrize(("mode", "stamps"), MOVED_BY)
+def test_a_series_moved_here_keeps_its_dates_where_they_are(stamps, mode, move, own):
     """Whatever Google does with the exceptions, also when it goes by the date in UTC and that is another one now; and
     whichever of our requests goes wrong."""
     tz, at, to_tz, to = MOVES[move]
     want = daily(to_tz, to, DATES[own])
-    faults = itertools.product(range(12), ("timeout_before", "timeout_after")) if "side" in own or "both" in own else ()
+    some = "side" in own or "both" in own if stamps == "earlier" else own == "both, side by side"
+    faults = itertools.product(range(12), ("timeout_before", "timeout_after")) if some else ()
     for broken, kind in ((99, ""), *faults):
-        fake = FakeGoogle(rewrites=mode)
+        fake = FakeGoogle(rewrites=mode, stamps=stamps)
         made = link(fake).create("e1", daily(tz, at, DATES[own]))
         fake.fail("", broken)
         fake.fail(kind or "timeout_before")
@@ -806,8 +822,8 @@ DAYS_TOO = {  # moved to another weekday as well: start and end before, after, a
 @pytest.mark.parametrize("more", [{}, {"title": "Cup"}])
 @pytest.mark.parametrize("every", [1, 2])
 @pytest.mark.parametrize("move", DAYS_TOO)
-@pytest.mark.parametrize("mode", MODES)
-def test_a_series_moved_to_another_weekday_loses_its_dates(mode, move, every, more):
+@pytest.mark.parametrize(("mode", "stamps"), MOVED_BY)
+def test_a_series_moved_to_another_weekday_loses_its_dates(stamps, mode, move, every, more):
     """None of its old dates is one of the new series. In UTC they can be the same day all the same."""
     start, end, tz, *new = DAYS_TOO[move]
     one = date.fromisoformat(start[:10])
@@ -816,7 +832,7 @@ def test_a_series_moved_to_another_weekday_loses_its_dates(mode, move, every, mo
     old = Series("Football", start, end, not tz, tz, rrule="FREQ=WEEKLY;COUNT=20", overrides=dates)
     want = Series("Football", *new[:2], not new[2], new[2], rrule=f"FREQ=WEEKLY;INTERVAL={every};COUNT=10")
     for broken, kind in ((99, ""), *itertools.product(range(12), ("timeout_before", "timeout_after"))):
-        fake = FakeGoogle(rewrites=mode)
+        fake = FakeGoogle(rewrites=mode, stamps=stamps)
         made = link(fake).create("e1", old)
         fake.fail("", broken)
         fake.fail(kind or "timeout_before")
@@ -830,14 +846,14 @@ def test_a_series_moved_to_another_weekday_loses_its_dates(mode, move, every, mo
         assert same(r.series, want) and see(fake) == shown(want), (broken, kind)
 
 
-@pytest.mark.parametrize("mode", MODES)
-def test_the_old_time_of_a_date_is_the_new_time_of_the_next(mode):
+@pytest.mark.parametrize(("mode", "stamps"), MOVED_BY)
+def test_the_old_time_of_a_date_is_the_new_time_of_the_next(stamps, mode):
     """23:00 in Oslo is 06:00 the day after in Tokyo."""
     dates = {"2027-07-01": OFF} | {f"2027-{d}": {"title": "Final"} for d in ("06-04", "06-28", "07-13")}
     rule = "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,TU,TH"
     old = event(start="2027-06-04T23:00", end="2027-06-04T23:30", rrule=rule, overrides=dates)
     want = event(start="2027-06-04T06:00", end="2027-06-04T06:30", tz=TOKYO, rrule=rule, overrides=dates)
-    fake = FakeGoogle(rewrites=mode)
+    fake = FakeGoogle(rewrites=mode, stamps=stamps)
     made = link(fake).create("e1", old)
     assert eq(link(fake).update(made, want).series, want)
 
@@ -862,10 +878,23 @@ def unclear(mode, move, own, day):
     return None
 
 
+def may_be_kept(stamps, mode, move, own, day, early):
+    """Whether it was the person who cancelled what is cancelled now, or Google that put it on the date beside its own,
+    shows only by the time: by an exception that Google took along, has not been touched since, and is not later than
+    the series. With none, no date is cancelled."""
+    if lands(day, move) == day or mode in ("kept", "local"):
+        return False
+    pattern = {(date(2027, 5, 30) + timedelta(days=n)).isoformat() for n in range(20)}
+    if mode == "reported":  # with one left behind at its old time, or one missing where it would be, it took none along
+        return all(o == OFF for o in own.values()) and {lands(d, move) for d in own} & pattern <= {day}
+    took = {lands(d, move) for d in (*own, *([day] if early else []))} & pattern - (set() if early else {day})
+    return stamps == "later" or not took
+
+
 @pytest.mark.parametrize("own", DATES)
 @pytest.mark.parametrize("move", MOVES)
-@pytest.mark.parametrize("mode", MODES)
-def test_a_date_that_a_person_cancels_while_we_move_the_series(mode, move, own):
+@pytest.mark.parametrize(("mode", "stamps"), MOVED_BY)
+def test_a_date_that_a_person_cancels_while_we_move_the_series(stamps, mode, move, own):
     """Right before our change of the series arrives, or right after. Google itself brings back what was cancelled
     before in "reported", and tells nobody."""
     tz, at, to_tz, to = MOVES[move]
@@ -873,7 +902,7 @@ def test_a_date_that_a_person_cancels_while_we_move_the_series(mode, move, own):
     for day, early in itertools.product(("2027-06-01", "2027-06-02", "2027-06-03", "2027-06-04"), (True, False)):
         if DATES[own].get(day) == OFF or (early and mode == "reported"):
             continue
-        fake = FakeGoogle(rewrites=mode)
+        fake = FakeGoogle(rewrites=mode, stamps=stamps)
         cal = link(fake)
         made = cal.create("e1", daily(tz, at, DATES[own]))
         real, done = cal._call, []
@@ -899,7 +928,132 @@ def test_a_date_that_a_person_cancels_while_we_move_the_series(mode, move, own):
         meant = replace(want, overrides={**want.overrides, day: OFF}) if len(done) == 1 else want
         if early and (known := unclear(mode, move, DATES[own], day)) is not None:
             meant = replace(want, overrides=known)
-        assert eq(there, meant), (day, early, there.overrides)
+        kept = may_be_kept(stamps, mode, move, DATES[own], day, early) and eq(there, want)
+        assert kept or eq(there, meant), (day, early, there.overrides)
+
+
+@pytest.mark.parametrize("how", ["cancel", "title"])
+@pytest.mark.parametrize("own", ["cancelled", "changed", "both", "both, the other way", "three"])
+@pytest.mark.parametrize("move", ["New York, back", "Oslo, on", "Oslo to all day"])
+@pytest.mark.parametrize("stamps", STAMPS)
+def test_a_person_before_our_move_and_then_we_are_cut_off(stamps, move, own, how):
+    """Where the exceptions went is found out before the first of them is written, and holds from then on: wherever it
+    stops, it ends as it does when nothing goes wrong."""
+    tz, at, to_tz, to = MOVES[move]
+    want, day = daily(to_tz, to, DATES[own]), "2027-06-09"
+    for mode in ("moved", "local"):
+        ends = []
+        for broken, kind in ((99, ""), *itertools.product(range(1, 14), ("timeout_before", "timeout_after"))):
+            fake = FakeGoogle(rewrites=mode, stamps=stamps)
+            made = link(fake).create("e1", daily(tz, at, DATES[own]))
+            n = len(fake.requests)
+
+            def fault(method, _, fake=fake, n=n, broken=broken, kind=kind, i=made.remote_id, done=[]):  # noqa: B006
+                if method == "PATCH" and n not in done:
+                    done.append(n)
+                    if how == "cancel":
+                        fake.person.delete_date(i, day)
+                    else:
+                        fake.person.edit_date(i, day, summary="Theirs")
+                return kind if broken < 99 and len(fake.requests) - n > broken else None
+
+            fake.fault = fault
+            with contextlib.suppress(ServiceDown, Changed):
+                link(fake).update(made, want)
+            fake.fault = None
+            there = link(fake).get(made.remote_id).series
+            if there.start != want.start:
+                continue  # ours did not arrive
+            ends.append((there.overrides, broken, kind))
+        assert len(ends) > 10
+        for end, broken, kind in ends:
+            assert end == ends[0][0], (mode, broken, kind)
+        theirs = OFF if how == "cancel" else {"title": "Theirs"}
+        if mode == "local" or how == "title" or (stamps != "later"):
+            assert {d: _bare(o) for d, o in ends[0][0].items()} == {**DATES[own], day: theirs}, mode
+
+
+@pytest.mark.parametrize("own", ["changed", "both"])
+@pytest.mark.parametrize("move", ["New York, back", "Oslo, on"])
+@pytest.mark.parametrize("stamps", STAMPS)
+def test_a_person_before_our_move_and_once_more_when_we_are_cut_off(stamps, move, own):
+    """Their first edit is written into the journal. It must not come back over the second."""
+    tz, at, to_tz, to = MOVES[move]
+    want, day = daily(to_tz, to, DATES[own]), "2027-06-09"
+    seen = 0
+    for broken in range(1, 14):
+        fake = FakeGoogle(rewrites="moved", stamps=stamps)
+        made = link(fake).create("e1", daily(tz, at, DATES[own]))
+        n = len(fake.requests)
+
+        def fault(method, _, fake=fake, n=n, broken=broken, i=made.remote_id, done=[]):  # noqa: B006
+            if method == "PATCH" and n not in done:
+                done.append(n)
+                fake.person.edit_date(i, day, summary="Theirs")
+            return "timeout_before" if len(fake.requests) - n > broken else None
+
+        fake.fault = fault
+        with contextlib.suppress(ServiceDown, Changed):
+            link(fake).update(made, want)
+        fake.fault = None
+        master = fake.person.cal.events[made.remote_id]
+        journal = g._Group(master, {}, OSLO).journal()
+        if not journal or not journal.get("since"):
+            continue
+        try:
+            fake.person.edit_date(made.remote_id, day, summary="Once more")
+        except KeyError:  # not there yet: the cancelled one beside it has gone there
+            continue
+        seen += 1
+        there = link(fake).get(made.remote_id).series
+        assert {d: _bare(o) for d, o in there.overrides.items()} == {**DATES[own], day: {"title": "Once more"}}, broken
+    assert seen
+
+
+@pytest.mark.parametrize("own", DATES)
+@pytest.mark.parametrize(("mode", "stamps"), MOVED_BY)
+def test_the_same_moment_on_another_date(mode, stamps, own):
+    """23:00 in Oslo is 06:00 in Tokyo on the date after: by the moment, each exception fits the next date."""
+    old = daily(OSLO, "T23:00", DATES[own])
+    want = daily(TOKYO, "T06:00", DATES[own])
+    fake = FakeGoogle(rewrites=mode, stamps=stamps)
+    made = link(fake).create("e1", old)
+    link(fake).update(made, want)
+    assert same(link(fake).get(made.remote_id).series, want)
+
+
+def _bare(o):
+    return {k: v for k, v in o.items() if k not in ("start", "end")}
+
+
+@pytest.mark.parametrize("stamps", STAMPS)
+def test_a_person_cancels_a_date_long_after_we_were_cut_off(stamps):
+    """What is later than the series by minutes is not what Google wrote together with it."""
+    now = [1_800_000_000.0]
+    tz, at, to_tz, to = MOVES["New York, back"]
+    for mode, day in itertools.product(MODES, ("2027-06-01", "2027-06-03", "2027-06-04")):
+        fake = FakeGoogle(rewrites=mode, stamps=stamps, clock=lambda: now[0])
+        made = link(fake).create("e1", daily(tz, at, DATES["cancelled"]))
+        done = []
+
+        def fault(method, _, done=done):
+            if method == "PATCH" and not done:
+                done.append(method)
+                return "timeout_after"
+            return "timeout_before" if done else None
+
+        fake.fault = fault
+        want = daily(to_tz, to, DATES["cancelled"])
+        with pytest.raises(ServiceDown):
+            link(fake).update(made, want)
+        fake.fault = None
+        now[0] += 300
+        try:
+            fake.person.delete_date(made.remote_id, day)
+        except KeyError:  # Google has put another one's there
+            continue
+        there = link(fake).get(made.remote_id).series
+        assert there == replace(want, overrides={"2027-06-02": OFF, day: OFF}), (mode, day)
 
 
 @pytest.mark.parametrize("moves", [False, True])

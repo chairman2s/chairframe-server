@@ -126,6 +126,14 @@ def test_nothing_changed_changes_no_times_nor_the_sequence() -> None:
     assert [x for x in flat(text).splitlines() if not x.startswith(("DTSTAMP", "LAST-MOD"))] == keep
 
 
+def test_a_place_with_loose_accents_keeps_apples_map_point() -> None:
+    there = APPLE.replace("LOCATION:Pitch 2\\nBehind the school", "LOCATION:Kafe\u0301")
+    s = read(there)
+    assert s.location == "Kaf\u00e9"
+    _, text = back(replace(s, title="Football"), there)
+    assert "STRUCTURED-LOCATION" in text and "LOCATION:Kafe\u0301" in text
+
+
 def test_a_new_place_drops_apples_map_point_and_a_new_time_moves_the_single_dates_marks() -> None:
     s = read(APPLE)
     s = replace(s, location="Hall", start="2027-01-05T18:00", end="2027-01-05T19:00")

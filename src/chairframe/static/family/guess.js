@@ -368,6 +368,8 @@
       if (T.all) merge(T.f, s);
       else { put(T.f, s); if (T.bare) T.unsure = true; }
     }
+    // Dates there of its own again: from now on they are what is meant, not those it once gave away
+    if (!T.gone) for (x in T.split) if (T.f.rrule ? pattern(T, x, add(x, FAR)).length : day(T.f.start) >= x) delete T.split[x];
     place(v, key);
     count(v, key);
   }

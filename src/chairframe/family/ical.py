@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import re
 import time
+import unicodedata
 from collections.abc import Collection
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
@@ -474,7 +475,8 @@ def _cancelled(c: Component) -> bool:
 
 
 def _clean(text: str) -> str:
-    return text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    """The two ways to write é are the same text: else the place is rewritten and loses its point on the map."""
+    return unicodedata.normalize("NFC", text.replace("\r\n", "\n").replace("\r", "\n")).strip()
 
 
 def read(text: str, home: str = "UTC") -> Resource:
@@ -548,6 +550,27 @@ def _single(reader: _Reader, c: Component, s: Series, d: str, home: str) -> dict
             if second:
                 own["second"] = second
     return own
+
+
+def like(raw: str, uid: str, mark: str, now: float) -> str | None:
+    """`raw` for a new event that is to have its alarms, colours and the like: under another name, and without what ties
+    it to the old one or to other people. None: it cannot be."""
+    try:
+        calendar = parse(raw)
+        master = _events(calendar)[0]
+    except BadCalendar:
+        return None
+    if master is None or master.get("RECURRENCE-ID"):
+        return None
+    at = datetime.fromtimestamp(now, UTC).strftime("%Y%m%dT%H%M%SZ")
+    calendar.drop("METHOD")
+    for c in calendar.children:
+        if c.name == "VEVENT":
+            c.drop("ORGANIZER", "ATTENDEE", "REQUEST-STATUS", "RELATED-TO", "SEQUENCE", "STATUS", MARK)
+            c.put("UID", escape(uid))
+            c.put("CREATED", at)
+    master.put(MARK, mark)
+    return serialise(calendar)
 
 
 def write(

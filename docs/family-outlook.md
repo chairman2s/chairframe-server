@@ -73,7 +73,7 @@ the person logs in again.
 | Time zones | Windows names [11]. `Europe/Oslo` and `Europe/Berlin` are the same zone in Outlook, so the event also remembers ours |
 | A date Outlook refuses | the other dates are written, `update` raises `Refused` with Outlook's words, and `fits` repeats them. It is not asked for again until the event changes or the server restarts. Until then it is reported as it was before, not as done and not as taken away |
 | A copy a person made | carries all our properties. `ChairFrameBorn` is another random value each time we make an event, so of those with the same one the first is ours and the others are copies. Which one was the first is remembered in the sync token, also when it is gone: a copy of a copy is no event of ours either. |
-| A series that starts in the hour the clocks skip | read in UTC, 02:30 looks like 03:30 on that date, so the time of day is taken from another date of the series |
+| A series that starts in the hour the clocks skip | read in UTC, 02:30 looks like 03:30 on that date, so the time of day is taken from another date of the series; from a changed one only when it comes to the same as the first date shows. When no other date shows it, the time that we knew stands, as long as the first date shows what the clocks make of it. What we write into such a series says its times in our state too, so they are known when all its other dates have been changed or cancelled |
 | Cut off in the middle | the marker described at the top of `outlook.py` |
 
 Not touched by us: guests, reminders, categories, colours, attachments, how free or busy it shows.
@@ -104,6 +104,24 @@ Titles and places are cut at 255 characters in Outlook [15]; the whole text stay
 - Moving a whole series in Outlook makes Outlook forget its single-date changes. We report that as it is.
 - "This and all later dates" in Outlook ends one series and starts another. The new one is an event of its own here.
 
+### A person edits a date while a change of ours waits
+
+A rewrite of a series takes several requests, and we can be cut off after each of them: a state on the event says what is still to be written (`todo`). To bring a cancelled date back the event is a single one for a moment (`via` in the state), and the request that gives it its rule again says so too (`via: over`):
+if it is a single event after that, a person made it one. Dates that we were to write and certainly have not are remembered until they are written, so what a person gives such a date is merged with what it was to have. This is known only in the running process. Notes that are those of the series but for an empty line are the app's copy, and take nothing away. Outlook empties the single dates when the time or the rule is written.
+
+- **A person moves the series while its dates wait to be written again.** They had lost what they had by our write, not by that person's: it is still reported, for the dates that the series has now, and written again. Whether
+  some had been written already, and were dropped by that person's move, cannot be told: those are kept too.
+- **A date in Outlook can hold a copy of a text that the series had.** With each write of the series the marker says which texts of a date were only the series' (as marks, not as text), so a copy that stayed behind is nobody's edit.
+- **Our properties go with a copy that a person makes.** What is still to be done (`todo`, `kept`) names the event it is about (`of`), so a copy made just then is what Outlook shows, and does not take over the dates of the original.
+- **Bringing back one cancelled date** makes the event a single one for a moment. Graph has no other way, and nothing says that another rule would do it, so that moment cannot be avoided. A person who moves the event in it moves the series: its rule stays, and it goes on from there.
+- **Each part of a date for itself**: title, place, notes, and the times together. What a date shows only as its series does was dropped by us, not by the person who has just changed something else in it: it is still written. What it has of its own is the person's.
+- The dates are written in a fixed order, the cancelled ones first. So a date that is as it is to be shows that those before it have been written: a part that is missing in one of those was taken away by a person, and stays away.
+- An edit of a date that we were about to cancel wins, with what that date had.
+  This is also so for a date that was cancelled long ago, and that Outlook shows again for a moment because our write gave the series another rule: who changes it in that moment sees it there and wants it.
+- **A date gets the old text of its series** when somebody renames the series just before we write that date. It is read again after the write and gets the new text.
+- **An event kept in UTC** is written in UTC, and the state says which of its times is the second one of the night the clocks go back.
+- **Not to be told**: we are cut off right after a date was written and before the next, and just then a person takes one part of that date away, so that it is as in the series, and changes another part too. The part that they took away is written again.
+
 ## Not certain
 
 To try with a real Outlook.com account **and** a Microsoft 365 account, in this order. The fake has a switch for those marked ⇄, and the tests run both ways.
@@ -115,7 +133,7 @@ To try with a real Outlook.com account **and** a Microsoft 365 account, in this 
 3. **Which changes make Outlook forget single dates?** ⇄ Documented for Exchange ActiveSync only (times or rule). Dates that survive are handled.
 4. **Does a cancelled date come back** when the series is made a single event (`recurrence: null`) and then a series again in the next request? Graph has
    no other way. If not, we say so in words and the date stays cancelled there.
-5. **Does the master get a new `changeKey` when one date changes?** ⇄ If not, and the calendar has no delta either, such a change is seen at the next daily reading.
+5. **Does the master get a new `changeKey` when one date changes?** ⇄ If not, and the calendar has no delta either, such a change is seen at the next daily reading. And a write of the series is then not refused when a person has just changed a date. We read the dates again after our write and merge what is new there. Only when the write gives the series new times or another rule has Outlook dropped the date before anybody could read it: an edit made in the fraction of a second between our reading and that write is lost.
 6. **Can exceptions and extended properties be read in one request?** ⇄ If refused, two are used.
 7. **Does an event in Deleted Items still answer to its immutable id?** ⇄ Assumed yes; we check that it is in the calendar by its `iCalUId` ⇄. If that filter is
    refused, the calendar's ids are listed, twice, before anything counts as deleted.

@@ -33,6 +33,7 @@ import json
 import re
 import threading
 import time
+import unicodedata
 import uuid
 import zlib
 from collections.abc import Callable, Collection, Iterable, Iterator
@@ -47,7 +48,8 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from .model import Changed, Changes, Denied, Remote, Series, ServiceDown, undone
+from . import recur
+from .model import Changed, Changes, Denied, Remote, Series, ServiceDown, may_have_acted, undone
 from .series import on_the_clock
 from .winzones import TO_IANA, TO_WINDOWS
 
@@ -63,8 +65,11 @@ BORN_PROP = f"String {_SET} Name ChairFrameBorn"  # another one for each time we
 _PROPS = f"singleValueExtendedProperties($filter=id eq '{KEY_PROP}' or id eq '{STATE_PROP}' or id eq '{BORN_PROP}')"
 _FIELDS = (
     "id,subject,body,start,end,isAllDay,location,recurrence,originalStartTimeZone,originalStart,type,seriesMasterId,"
-    "iCalUId,createdDateTime,lastModifiedDateTime,changeKey,isOrganizer,isOnlineMeeting,attendees"
+    "iCalUId,createdDateTime,lastModifiedDateTime,changeKey,isOrganizer,isOnlineMeeting,attendees,"
+    "categories,isReminderOn,reminderMinutesBeforeStart,showAs,importance,sensitivity"
 )
+# What a person can give an event in Outlook that is no part of ours, and that a new one can be made with
+_EXTRAS = ("categories", "isReminderOn", "reminderMinutesBeforeStart", "showAs", "importance", "sensitivity")
 _FULL = _FIELDS + ",occurrenceId,cancelledOccurrences,exceptionOccurrences"
 
 FULL_EVERY = 86400.0  # read everything once a day, whatever the change lists say
@@ -622,8 +627,15 @@ def text_of(body: dict[str, Any] | None) -> str:
 
 
 def _norm(text: str) -> str:
-    """What Outlook keeps of a text: not the spaces at the ends of lines, nor empty lines at the ends."""
-    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\xa0", " ").replace("\t", " ")
+    """What Outlook keeps of a text: not the spaces at the ends of lines, nor empty lines at the ends. The two ways to
+    write é are the same text: else it would be written with every change, over what a person has just made of it."""
+    text = (
+        unicodedata.normalize("NFC", text)
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .replace("\xa0", " ")
+        .replace("\t", " ")
+    )
     text = "\n".join(re.sub(" +", " ", x).strip() for x in text.split("\n"))
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
@@ -646,13 +658,14 @@ def _keep_meeting(old: str, notes: str) -> str:
 
 def _short(text: str) -> str:
     """A subject or a place as Exchange keeps it: one line, a subject of at most 255 characters."""
-    return re.sub(r"\s+", " ", text).strip()[:255].strip()
+    return re.sub(r"\s+", " ", unicodedata.normalize("NFC", text)).strip()[:255].strip()
 
 
 # -- one event as Graph has it -----------------------------------------------------------------------------------------
 
 _TEXTS = ("title", "location", "notes")
 _PLAIN = {"title": _short, "location": _short, "notes": _norm}
+_GRAPH = {"title": "subject", "location": "location", "notes": "body"}
 
 
 @dataclass(slots=True)
@@ -787,15 +800,22 @@ class OutlookCalendar:
         self.made: Callable[[str, str], None] | None = None  # see Service
         self.used: Callable[[str], None] | None = None
         self.deletes: Callable[[], None] | None = None
+        self.acted = False
+        self.arrived: dict[str, Any] = {}
+        self._written: tuple[str, dict[str, Any]] = "", {}  # the last event that we changed, and `arrived` of that
+        self._unwritten: dict[str, set[str]] = {}  # event → its dates that we were to write, and certainly have not
+        self.extra: Any = None
         self.creates: Callable[[str, str], None] | None = None
         self.doubted: dict[str, Remote] = {}
         self.still: Callable[[str], None] | None = None
         self.seen: Callable[[Remote], None] | None = None
+        self.found: Callable[[str, dict[str, Any], str, float], None] | None = None
+        self.asleep: Callable[[str], dict[str, dict[str, Any]]] | None = None
         self._given: set[str] = set()  # ids of the events we made
         self._server_time = 0.0  # as the last answer had it
         self._ahead = 0.0  # how far our clock is ahead of Outlook's
         self._refused: dict[str, str] = {}  # what it did not accept, and its words: not asked for again
-        self._clocks: dict[str, tuple[str, tuple[str, str] | None]] = {}  # _clock's answers
+        self._clocks: dict[str, tuple[str, tuple[str, str] | None, tuple[str, str] | None]] = {}  # what _clock found
 
     # -- HTTP
 
@@ -820,10 +840,12 @@ class OutlookCalendar:
         while True:
             token = self._tokens.access(refused)
             headers["Authorization"] = f"Bearer {token}"
+            before, self.acted = self.acted, self.acted or may_have_acted(method)
             try:
                 r = self._client.request(method, url, json=body, headers=headers)
             except httpx.TransportError as e:
                 raise ServiceDown(f"No contact with Outlook: {type(e).__name__}", undone=undone(method)) from e
+            self.acted = before or may_have_acted(method, r.status_code)
             if r.status_code == 401 and refused is None:
                 refused = token
                 continue
@@ -927,6 +949,9 @@ class OutlookCalendar:
         except ValueError:
             state = {}
         state = state if isinstance(state, dict) else {}
+        if state.get("of", "" if raw["id"] in self._copies else _mark(raw["id"])) != _mark(raw["id"]):
+            for n in ("todo", "kept"):  # of the event that it is a copy of; the copy is as Outlook shows it
+                state.pop(n, None)
         ours = state.get("ours") or {}
         recurrence = raw.get("recurrence")
         span = (recurrence or {}).get("range") or {}
@@ -965,14 +990,15 @@ class OutlookCalendar:
         if rule and state.get("kept") and ours.get("rrule") and not state.get("todo"):
             mine = replace(s, start=ours["start"], end=ours["end"], rrule=ours["rrule"])
             if _when_key(mine, self._rule(mine)) == view.real:  # else a person changed the series since
-                view.kept = {
-                    d: b
-                    for d, b in state["kept"].items()
-                    if d not in seen or _as_before(seen[d], b, _shift(s.start, s.end, d))
-                }
-                s.overrides |= {d: dict(b["own"]) for d, b in view.kept.items()}
+                for d, b in state["kept"].items():
+                    pattern = _shift(s.start, s.end, d)
+                    if d not in seen or _as_before(seen[d], b, pattern):
+                        view.kept[d] = b
+                        s.overrides[d] = dict(b["own"])
+                    else:
+                        s.overrides[d] = self._with_edit(seen[d], b["own"], b, s, d, zone, None)
                 s.overrides = {d: o for d, o in s.overrides.items() if o}
-        self._unfinished(view)
+        self._unfinished(view, raw)
         return view
 
     def _times(self, raw: dict[str, Any], zone: str, s: Series | None = None) -> _When:
@@ -984,30 +1010,34 @@ class OutlookCalendar:
 
     def _clock(self, raw: dict[str, Any], s: Series, zone: str, ours: dict[str, Any]) -> tuple[str, str]:
         """The times of a series whose first date starts or ends in the hour that the clocks skip, or right after it:
-        read in UTC the two are the same. Its other dates tell (event: List instances)."""
-        version, found = self._clocks.get(raw["id"], ("", None))
+        read in UTC the two are the same. Its other dates tell (event: List instances). One that has been changed is
+        asked last, after what we wrote, and only believed when it comes to what the first date shows."""
+        version, found, changed = self._clocks.get(raw["id"], ("", None, None))
         if not version or version != raw.get("changeKey"):
-            found, first = None, date.fromisoformat(s.start[:10])
+            found, changed, first = None, None, date.fromisoformat(s.start[:10])
             days = (d for d in rule_from_graph(raw["recurrence"], first).dates(first) if d > first)
             for d in islice(days, 5):
                 for e in self._day_of(raw["id"], d):
                     when = self._times(e, zone)[:2]
-                    if e.get("type") != "occurrence" or when[0][:10] != d.isoformat():
+                    if when[0][:10] != d.isoformat() or any(_after_gap(t, zone) for t in when):
                         continue
-                    if not any(_after_gap(t, zone) for t in when):
-                        found = _shift(*when, s.start[:10])
+                    there = _shift(*when, s.start[:10])
+                    if e.get("type") == "occurrence":
+                        found = there
+                    elif not changed and self._comes_to(there, (s.start, s.end), zone):
+                        changed = there
                 if found:
                     break
             if found and not self._comes_to(found, (s.start, s.end), zone):
                 found = None  # someone has moved the series since we read it: those are the dates of another version
-            self._clocks[raw["id"]] = raw.get("changeKey") or "", found
+            self._clocks[raw["id"]] = raw.get("changeKey") or "", found, changed
         if found:
             return found
-        # No other date: ours, if it comes to the same
+        # No other date that is as the series: ours, if it comes to the same
         mine = tuple(str(ours.get(k) or "") for k in ("start", "end"))
         if all(len(t) == 16 and _exists(t, zone) == x for t, x in zip(mine, (s.start, s.end), strict=True)):
             return mine[0], mine[1]
-        return s.start, s.end
+        return changed or (s.start, s.end)
 
     def _comes_to(self, said: tuple[str, str], shown: tuple[str, str], zone: str) -> bool:
         """Whether that is what the clocks make of it, with the end by itself or as long as on the other dates."""
@@ -1089,28 +1119,105 @@ class OutlookCalendar:
         start, end, names = on_the_clock(start, end, tz, second)
         return (start, end, *names)
 
-    def _unfinished(self, view: _View) -> None:
+    def _unfinished(self, view: _View, raw: dict[str, Any]) -> None:
         """Reports what was meant where a change was cut off."""
         todo = view.state.get("todo")
         if not todo:
             return
         s = view.series
         meant = Series(**todo["series"])
+        for was in todo["old"].values():
+            # Of a text that we did not change: should a date still show it, then somebody else gave the series another
+            same = {f for f, x in (was.get("copy") or {}).items() if x == (todo.get("texts") or {}).get(f)}
+            was["copy"] = {f: x for f, x in (was.get("copy") or {}).items() if f not in same}
         rule = self._rule(meant)
+        via, written = todo.get("via"), self._written[1] if self._written[0] == raw["id"] else {}
         if view.real != _when_key(meant, rule):
-            if not todo.get("via") or view.real != _when_key(meant, None):
-                return  # a person changed the series afterwards
-            s.start, s.end, s.rrule = meant.start, meant.end, meant.rrule
+            written = {}
+            alone = via and via != "over"  # it may still be the single event that we made it for a moment
+            if not alone and not (view.rule and (via or todo.get("moved", True))):
+                return  # a person has made it a single event, or moved it when we had not touched when it is
+            if view.rule:
+                # A person moved the series afterwards: its dates had lost what they had by us, not by that
+                own = {d: o for d, o in meant.overrides.items() if _has(view.rule, s.start, d)}
+                if meant.all_day != s.all_day:
+                    own = {
+                        d: {f: v for f, v in o.items() if f not in ("start", "end", "second")} for d, o in own.items()
+                    }
+                meant = replace(s, overrides={d: o for d, o in own.items() if o})
+                rule = view.rule
+            elif view.real == _when_key(meant, None):
+                s.start, s.end, s.rrule = meant.start, meant.end, meant.rrule
+            else:  # moved while it was a single event for a moment: that is no word about its other dates
+                s.rrule = _moved_rule(meant, s)
         view.unfinished = True
         old, out = todo["old"], {d: dict(o) for d, o in meant.overrides.items()}
+        # The dates are written in this order: where one is missing, those after it have not been written, and where one
+        # is as it is to be, those before it have
+        order = sorted(out, key=lambda d: (not out[d].get("cancelled"), d))
+        done = [n for n, d in enumerate(order) if d in view.seen and _plain(view.seen[d].own) == _plain(out[d])]
+        there: dict[str, bool | None] = {
+            d: True if done and n < done[-1] else None if all(e in view.seen for e in order[:n]) else False
+            for n, d in enumerate(order)
+        } | dict.fromkeys(written, True)
+        there |= dict.fromkeys(self._unwritten.get(raw["id"], ()), False)
+        out = {d: o for d, o in out.items() if d not in written or d in view.seen}
         for d, x in view.seen.items():
-            same = d in old and _as_before(x, old[d], _shift(s.start, s.end, d))
-            if not same:
-                if x.own:
-                    out[d] = dict(x.own)
-                else:
-                    out.pop(d, None)
+            # A single event has no dates, so none is as it was
+            before = None if via or d in written else old.get(d)
+            pattern = _shift(s.start, s.end, d)
+            if before and _as_before(x, before, pattern if todo.get("moved", True) else None):
+                continue
+            to_be = out.get(d) or {}
+            if to_be.get("cancelled"):  # an edit wins: with what the date had
+                to_be = (old.get(d) or {}).get("own") or {}
+            if own := self._with_edit(x, to_be, before, s, d, view.zone, there.get(d, False)):
+                out[d] = own
+            else:
+                out.pop(d, None)
         s.overrides = out
+
+    def _with_edit(
+        self,
+        x: _Seen,
+        to_be: dict[str, Any],
+        before: dict[str, Any] | None,
+        s: Series,
+        day: str,
+        zone: str,
+        written: bool | None,
+    ) -> dict[str, Any]:
+        """What a date has after a person changed it while we were at it. Outlook drops what single dates have when we
+        rewrite their series, so a part that is only as in the series was not taken away by that person: it is still
+        `to_be`. Unless it was `written` before that (None: perhaps), or the date shows that it had what is its own.
+        A text that is still a copy of what the series had is nobody's edit either."""
+        if not x.raw or to_be.get("cancelled"):
+            return dict(x.own)
+        pattern = _shift(s.start, s.end, day)
+        times = [tuple(before[n]) for n in ("when", "then") if before.get(n)] if before else []
+        to_be_at = self._on_the_clock(*_span(to_be, pattern), zone, to_be.get("second") or ())
+        own, reset, had = dict(to_be), [], False
+        for part in (("title",), ("location",), ("notes",), ("start", "end", "second")):
+            now = {f: x.own[f] for f in part if f in x.own}
+            meant = {f: to_be[f] for f in part if f in to_be}
+            if part[0] == "notes" and now and now["notes"].split() == _PLAIN["notes"](s.notes).split() != []:
+                now = {}  # as in the series: Outlook's apps leave out an empty line when they save a date
+            if part[0] == "start":
+                ours = x.when == to_be_at or x.when in times
+            else:
+                f = part[0]
+                ours = now == _plain(meant) or (before is not None and _same_text(x, before, f))
+                if meant and not now and _plain(meant)[f] == _PLAIN[f](getattr(s, f)):
+                    continue  # the series has the same by now
+            if not now and meant:
+                reset.append(part)
+            elif now and ours:  # nothing at all, no place or no notes, is what a person may give it too
+                had = had or any(now.values())
+            elif now:
+                own = {f: v for f, v in own.items() if f not in part} | now
+        if reset and (written or ((written is None or before) and (had or not x.own))):
+            own = {f: v for f, v in own.items() if not any(f in part for part in reset)}
+        return own
 
     def _remote(self, raw: dict[str, Any]) -> Remote:
         view = self._view(raw)
@@ -1122,9 +1229,14 @@ class OutlookCalendar:
             uid=_uid(raw),
             updated=_stamp(raw) + self._ahead,
             series=view.series,
-            raw={"read_only": _read_only(raw), "meeting": _meeting(raw)},
+            raw={
+                "read_only": _read_only(raw),
+                "meeting": _meeting(raw),
+                "extras": {n: raw[n] for n in _EXTRAS if raw.get(n) is not None},
+            },
             born="" if copy else _prop(raw, BORN_PROP) or "",
             mark="" if copy else _prop(raw, BORN_PROP) or "",
+            unseen=tuple(d for d in view.series.overrides if d not in view.seen),
         )
 
     def get(self, remote_id: str) -> Remote | None:
@@ -1268,13 +1380,14 @@ class OutlookCalendar:
         todo = (view := self._view(raw)).state.get("todo") if raw else None
         if not raw or not todo or (view.unfinished and view.rule is None):
             return raw
-        kept = _kept(todo["old"], view, todo["old"].keys()) if view.unfinished else {}
-        state = self._state(view.state.get("ours") or {}, kept=kept)
+        kept = _kept(todo["old"], view, todo["old"].keys(), todo.get("moved", True)) if view.unfinished else {}
+        state = self._state(view.state.get("ours") or {}, kept=kept, of=raw["id"])
         return self._patch_master(raw, {"singleValueExtendedProperties": [state]})
 
     # -- writing
 
     def create(self, key: str, series: Series) -> Remote:
+        self.arrived = {}
         if raw := self._find(key):
             view = self._view(raw)
             return self._remote(self._finish(raw, view) if view.state.get("todo") else raw)
@@ -1291,6 +1404,7 @@ class OutlookCalendar:
                 {"id": BORN_PROP, "value": ""},  # see _post
             ],
         }
+        body |= self.extra or {}
         if rule is None:
             del body["recurrence"]
         asked = self._server_time  # when it was not there yet
@@ -1387,6 +1501,7 @@ class OutlookCalendar:
         return None
 
     def update(self, remote: Remote, series: Series) -> Remote:
+        self.arrived = {}
         raw = self._read(remote.remote_id)
         if raw is None or not self._here(raw):
             raise Changed("It is no longer in Outlook", gone=True)
@@ -1436,6 +1551,8 @@ class OutlookCalendar:
         Refused: a date was not accepted, and all the rest is done."""
         if _read_only(raw):
             return raw
+        self._written = raw["id"], self.arrived
+        self._unwritten.pop(raw["id"], None)
         want, rule = self._normal(series)
         view = self._view(raw)
         patch, moved = self._differences(raw, view, want, rule)
@@ -1448,13 +1565,16 @@ class OutlookCalendar:
         need = bool(rule) and (
             (moved and bool(want.overrides or view.seen))
             or bool(back)
-            or bool(view.kept)
+            or bool(view.state.get("kept"))
             or meant not in (None, _as_json(want))
+            # It may keep a copy of the text that the series had, which must not look like an edit later
+            or any(x.raw and f not in x.own for x in view.seen.values() for f, n in _GRAPH.items() if n in patch)
         )
-        old = {d: {"own": x.own, "when": x.when} for d, x in view.seen.items()}
+        old = {d: _as_it_is(x, view.series) for d, x in view.seen.items()}
         old |= view.kept
         if marked and view.unfinished:  # what it was before the change that was cut off
-            old |= _kept(before := view.state["todo"]["old"], view, before.keys())
+            before = view.state["todo"]
+            old |= _kept(before["old"], view, before["old"].keys(), before.get("moved", True))
         if moved and rule:  # should Outlook leave a date at its time: that time as it is read in the series to come
             for d in old.keys() & view.seen.keys():
                 if view.seen[d].raw:
@@ -1462,20 +1582,34 @@ class OutlookCalendar:
                     old[d] = {**old[d], "then": then}
         todo = None
         if need:
-            todo = {"series": _as_json(want), "old": old}
+            before_that = marked and view.unfinished and view.state["todo"].get("moved", True)
+            texts = {f: _mark(_PLAIN[f](getattr(want, f))) for f in _TEXTS}
+            todo = {"series": _as_json(want), "old": old, "moved": bool(moved or before_that), "texts": texts}
         elif meant and rule:
             todo = view.state["todo"]  # stays until the rest is done
         silent = _ours(want) != _ours(view.series)  # the same to Outlook, but not to us
+        if (
+            rule
+            and not want.all_day
+            and any(_exists(t, view.zone) != t or _after_gap(t, view.zone) for t in (want.start, want.end))
+        ):
+            # Its other dates tell whether Outlook shows another time than it has: not when all of them are changed
+            said = view.state.get("ours") or {}
+            silent = silent or any(said.get(f) != getattr(want, f) for f in ("start", "end"))
         if patch or need or (silent and not _meeting(raw)):
-            patch["singleValueExtendedProperties"] = [self._state(_ours(want), todo)]
+            ours, said = _ours(want), view.state.get("ours") or {}
+            if not rule and "start" not in patch and said.get("second") and said.get("tz") == want.tz:
+                ours.setdefault("second", said["second"])  # it stays in UTC, whatever a person has moved it to since
+            patch["singleValueExtendedProperties"] = [self._state(ours, todo, of=raw["id"])]
             raw = self._patch_master(raw, patch)
+            self.arrived[""] = True
             marked = todo is not None
         if rule is None:
             return {**raw, "exceptionOccurrences": [], "cancelledOccurrences": []}
         if patch:
-            raw, before = self._again(raw), view.seen.keys()
+            raw, before = self._again(raw), view
             view = self._view(raw)
-            if view.seen.keys() - before:  # a write of the series makes none of these
+            if self._touched(before, view, want, old, moved):
                 raise Changed("A date was changed in Outlook meanwhile")
 
         refused: dict[str, str] = {}
@@ -1485,9 +1619,12 @@ class OutlookCalendar:
             # dates to remember, and then a series again
             assert todo is not None
             todo["via"] = True
-            body = {"recurrence": None, "singleValueExtendedProperties": [self._state(_ours(want), todo)]}
+            body = {"recurrence": None, "singleValueExtendedProperties": [self._state(_ours(want), todo, of=raw["id"])]}
             raw = self._patch_master(raw, body)
-            raw = self._patch_master(raw, {"recurrence": self._when(want, rule)["recurrence"]})
+            todo["via"] = "over"
+            state = self._state(_ours(want), todo, of=raw["id"])
+            back_again = {"recurrence": self._when(want, rule)["recurrence"], "singleValueExtendedProperties": [state]}
+            raw = self._patch_master(raw, back_again)
             raw = self._again(raw)
             view = self._view(raw)
             for d, x in view.seen.items():  # it has forgotten them all, so what a date has now is a person's
@@ -1507,12 +1644,43 @@ class OutlookCalendar:
         if steps:
             raw = self._single_dates(raw, view, want, rule, steps, refused, silently)
         # What was refused and went with the old times is still reported: else it looks as if a person took it away
-        kept = silently | (_kept(old, self._view(raw), refused.keys()) if refused else {})
+        kept = silently | (_kept(old, self._view(raw), refused.keys(), moved) if refused else {})
         if marked or kept:
-            raw = self._patch_master(raw, {"singleValueExtendedProperties": [self._state(_ours(want), kept=kept)]})
+            raw = self._patch_master(
+                raw, {"singleValueExtendedProperties": [self._state(_ours(want), kept=kept, of=raw["id"])]}
+            )
         if refused:
             raise Refused(refused[min(refused)])
         return raw
+
+    @staticmethod
+    def _touched(before: _View, view: _View, want: Series, old: dict[str, dict[str, Any]], moved: bool) -> bool:
+        """Whether a date shows something that is neither from before our write of the series, nor meant, nor what the
+        write makes of it. The version of the series says nothing of it: it may stay the same when a date is changed."""
+        if view.seen.keys() - before.seen.keys():  # a write of the series makes none of these
+            return True
+        for d, was in before.seen.items():
+            x, own = view.seen.get(d), want.overrides.get(d, {})
+            if not was.raw:  # what becomes of a cancelled one shows by itself
+                continue
+            if goes := bool(own.get("cancelled")):
+                own = was.own  # nothing of it is meant, so only what was there before is no news
+            if x is None or not x.raw:  # as in the series now, or cancelled
+                if (x is not None and not goes) or (x is None and was.own and not moved):
+                    return True
+                continue
+            pattern = _shift(want.start, want.end, d)
+            times = [tuple(old[d][n]) for n in ("when", "then") if n in old[d]] if d in old else [was.when]
+            if x.when not in (*times, _span(own, pattern), *((pattern,) if moved else ())):
+                return True
+            for f in _TEXTS:
+                now, plain = x.own.get(f, getattr(view.series, f)), _PLAIN[f]
+                may = [was.own.get(f, getattr(before.series, f)), own.get(f, getattr(want, f))]
+                if moved or f not in was.own:
+                    may.append(getattr(want, f))
+                if plain(now) not in map(plain, may):
+                    return True
+        return False
 
     def _single_dates(
         self,
@@ -1532,7 +1700,9 @@ class OutlookCalendar:
         wrote: dict[str, dict[str, Any]] = {}
         nothing: set[str] = set()  # to Outlook it is so already
         again: dict[str, dict[str, Any]] = {}  # and these are written all the same
+        copied: dict[str, list[str]] = {}  # the texts that a date got from us because the series has them
         todo = sorted(steps, key=lambda d: (not steps[d].get("cancelled"), d))
+        unwritten = self._unwritten[raw["id"]] = set(steps)
         while todo:
             left = []
             for d in todo:
@@ -1541,8 +1711,11 @@ class OutlookCalendar:
                     if steps[d].get("cancelled"):
                         self._one_date("DELETE", now)
                         wrote[d] = {}
+                        self.arrived[d] = steps[d]
                     elif body := self._date_patch(now, want, d, steps[d], zone):
+                        copied[d] = [f for f in _TEXTS if _GRAPH[f] in body and f not in steps[d]]
                         wrote[d] = {**now, **self._one_date("PATCH", now, body)}
+                        self.arrived[d] = steps[d]
                     elif "start" in steps[d] and now.get("type") == "occurrence":
                         when = self._times(now, zone, want)
                         again[d] = {"own": steps[d], "when": when}
@@ -1551,6 +1724,7 @@ class OutlookCalendar:
                         wrote[d] = {**now, **self._one_date("PATCH", now, body)}
                     else:
                         nothing.add(d)
+                    unwritten.discard(d)
                 except _Gone:
                     raise Changed("The date is gone in Outlook") from None
                 except Refused as e:
@@ -1558,11 +1732,18 @@ class OutlookCalendar:
                         left.append(d)  # its neighbour may have to move first
                     else:
                         refused[d] = str(e)
+                except ServiceDown as e:
+                    if not e.undone:
+                        unwritten.discard(d)
+                    raise
             if len(left) == len(todo):
                 for d in left:
                     refused[d] = f"Outlook does not let one date of “{want.title}” ({d}) come to or past the next one"
                 break
             todo = left
+
+        if not unwritten:
+            self._unwritten.pop(raw["id"], None)
 
         # Whatever is not as we left it was changed by a person in the meantime: that has to be merged first
         after = self._read(raw["id"])
@@ -1573,6 +1754,10 @@ class OutlookCalendar:
             x, ok = new.seen.get(d), True
             if d in refused:
                 continue
+            if x and x.raw and (late := {f for f in copied.get(d, ()) if self._late(x, new.series, want, f)}):
+                # It had to be as in the series, and somebody gave that another text just before our write arrived
+                self._follow(raw["id"], d, late, want)
+                raise Changed("The series was changed in Outlook meanwhile")
             if d in again and x is None:
                 silently[d] = again[d]
                 continue
@@ -1591,6 +1776,30 @@ class OutlookCalendar:
         ):
             raise Changed("It was changed in Outlook meanwhile")
         return after
+
+    def _follow(self, event: str, day: str, texts: Collection[str], want: Series) -> None:
+        """Gives a date the texts that its series has now, while it still shows those of `want`."""
+        for _ in range(4):
+            raw = self._read(event)
+            view = self._view(raw) if raw else None
+            x = view.seen.get(day) if view else None
+            if (
+                not view
+                or not x
+                or not x.raw
+                or not (late := {f for f in texts if self._late(x, view.series, want, f)})
+            ):
+                return
+            own = {n: v for n, v in x.own.items() if n not in late}
+            with contextlib.suppress(_Conflict):
+                self._one_date("PATCH", x.raw, self._date_patch(x.raw, view.series, day, own, view.zone))
+                return
+
+    @staticmethod
+    def _late(x: _Seen, now: Series, want: Series, f: str) -> bool:
+        """Whether a date shows what we meant the series to have, and the series does not have that."""
+        plain, meant = _PLAIN[f], getattr(want, f)
+        return f in x.own and plain(x.own[f]) == plain(meant) != plain(getattr(now, f))
 
     def _one_date(self, method: str, now: dict[str, Any], body: dict[str, Any] | None = None) -> dict[str, Any]:
         path = f"/me/events/{quote(now['id'], safe='')}"
@@ -1705,9 +1914,12 @@ class OutlookCalendar:
 
     @staticmethod
     def _state(
-        ours: dict[str, Any], todo: dict[str, Any] | None = None, kept: dict[str, Any] | None = None
+        ours: dict[str, Any], todo: dict[str, Any] | None = None, kept: dict[str, Any] | None = None, of: str = ""
     ) -> dict[str, str]:
+        """`of`: the id of the event that `todo` and `kept` are about, as a copy of it gets them too."""
         state: dict[str, Any] = {"ours": ours}
+        if of and (todo or kept):
+            state["of"] = _mark(of)
         if todo:
             state["todo"] = todo
         if kept:
@@ -1744,6 +1956,9 @@ class OutlookCalendar:
             if own:
                 s.overrides[d] = own
         return s, rule
+
+    def extras(self, raw: Any) -> Any:
+        return {n: v for n, v in ((raw or {}).get("extras") or {}).items() if v != "unknown"} or None
 
     def fits(self, series: Series) -> str | None:
         """Also what Outlook refused before: it is asked for again when the event is another, or after a restart."""
@@ -1835,6 +2050,13 @@ def _ours(s: Series) -> dict[str, Any]:
     return out
 
 
+def _moved_rule(old: Series, new: Series) -> str:
+    """The rule of a series whose first date was moved, as the store does it."""
+    first, day = (date.fromisoformat(s.start[:10]) for s in (old, new))
+    rrule = recur.moved(old.rrule, first, first, day).rrule
+    return recur.refit(rrule, old.start, old.tz, new.start, new.tz, (day - first).days)
+
+
 def _what(s: Series) -> str:
     texts = {f: _PLAIN[f](getattr(s, f)) for f in _TEXTS}
     dates = {d: _plain(o) for d, o in s.overrides.items()}
@@ -1857,23 +2079,35 @@ def _version(row: dict[str, Any]) -> str:
     return hashlib.sha256((row.get("changeKey") or row.get("@odata.etag") or "").encode()).hexdigest()[:12]
 
 
-def _as_before(x: _Seen, before: dict[str, Any], pattern: tuple[str, str]) -> bool:
-    """Whether a date is still as it was before we changed the series, which may have moved it along."""
+def _as_it_is(x: _Seen, s: Series) -> dict[str, Any]:
+    """To compare with later. `copy`: marks of the texts that it has from the series."""
+    copy = {f: _mark(_PLAIN[f](getattr(s, f))) for f in _TEXTS if f not in x.own} if x.raw else {}
+    return {"own": x.own, "when": x.when, "copy": copy}
+
+
+def _same_text(x: _Seen, before: dict[str, Any], f: str) -> bool:
+    now, copy = x.own.get(f), before.get("copy") or {}
+    return now == before["own"].get(f) or (now is not None and f in copy and copy[f] == _mark(now))
+
+
+def _as_before(x: _Seen, before: dict[str, Any], pattern: tuple[str, str] | None) -> bool:
+    """Whether a date is still as it was before we changed the series, which may have moved it along: to the `pattern`,
+    if that was a change of its time or rule. After any other change a date at that time was put there."""
     was = before["own"]
     return (
         bool(was.get("cancelled")) == (not x.raw)
-        and all(was.get(f) == x.own.get(f) for f in _TEXTS)
+        and all(_same_text(x, before, f) for f in _TEXTS)
         and (not x.raw or x.when in (tuple(before["when"]), tuple(before.get("then") or ()), pattern))
     )
 
 
-def _kept(old: dict[str, Any], view: _View, days: Iterable[str]) -> dict[str, Any]:
+def _kept(old: dict[str, Any], view: _View, days: Iterable[str], moved: bool) -> dict[str, Any]:
     """Those of the days that nobody but us changed: Outlook dropped them, or left them at the old time."""
     out = {}
     for d in days:
         if (before := old.get(d)) is None:
             continue
-        x, pattern = view.seen.get(d), _shift(view.series.start, view.series.end, d)
+        x, pattern = view.seen.get(d), _shift(view.series.start, view.series.end, d) if moved else None
         if (x is None and before["own"]) or (x and x.own != before["own"] and _as_before(x, before, pattern)):
             out[d] = before
     return out

@@ -46,6 +46,9 @@ class Plain:
         self.doubted: dict[str, Remote] = {}
         self.still: Any = None
         self.seen: Any = None
+        self.found: Any = None
+        self.asleep: Any = None
+        self.arrived: dict[str, Any] = {}
         self.events: dict[str, Remote] = {}
         self.bin: dict[str, Remote] = {}
         self.n = self.asked = 0
@@ -113,6 +116,7 @@ class Plain:
     def _write(self, do: Any, make: bool = False) -> Any:
         """What we ask for can arrive when we have looked again already: a create can, when it was slow there. A change
         or a delete is taken to be there before that."""
+        self.acted = True
         if self.net == "late":
             (self.later if make else self.soon).append(do)
             raise ServiceDown("no answer")
@@ -186,6 +190,9 @@ class Plain:
         if there is None or there.etag != remote.etag:
             raise Changed("changed", gone=there is None)
         return there
+
+    def extras(self, raw: Any) -> Any:
+        return None
 
     def update(self, remote: Remote, series: Series) -> Remote:
         self._up()

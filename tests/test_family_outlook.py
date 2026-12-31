@@ -449,7 +449,7 @@ def test_cut_off_at_every_request(what, after, drops):
 
 
 def test_a_person_moves_the_series_while_it_is_half_written(fake):
-    """Then Outlook has forgotten the dates for them, as it always does, and that is what we report."""
+    """Its dates had nothing of their own any more then, by us. That is no reason to lose what they had."""
     o = link(fake)
     made = o.create("e1", replace(WEEKLY, overrides=OWN))
     fake.faults = [Fault("503", method="DELETE")]
@@ -462,7 +462,7 @@ def test_a_person_moves_the_series_while_it_is_half_written(fake):
         end={"dateTime": "2027-01-05T09:00:00", "timeZone": w},
     )
     s = o.get(made.remote_id).series
-    assert (s.start, s.overrides) == ("2027-01-05T08:00", {})
+    assert (s.start, s.overrides) == ("2027-01-05T08:00", OWN)
     [r] = o.changes(None).items
     assert r.series == s
 
@@ -753,7 +753,7 @@ def test_meetings(fake):
 
     mine = fake.person_makes(subject="Mine", attendees=guests, **when)
     r = o.get(mine.id)
-    assert r.raw == {"read_only": "", "meeting": True}
+    assert r.raw["read_only"] == "" and r.raw["meeting"] is True
     o.update(r, replace(r.series, title="Mine "))  # no change to Outlook: nothing is sent, nobody gets mail
     assert not fake.mails
     r = o.update(r, replace(r.series, title="Ours"))
@@ -1017,6 +1017,62 @@ def test_a_series_that_starts_or_ends_in_a_skipped_hour(fake, start, end, ours):
     late = {"dateTime": "2027-03-28T03:30:00", "timeZone": zone}
     fake.person_edits(i, start=late, end={**late, "dateTime": "2027-03-28T04:30:00"})
     assert (o.get(i).series.start, o.get(i).series.end) == ("2027-03-28T03:30", "2027-03-28T04:30")
+
+
+@pytest.mark.parametrize(("start", "end"), SKIPPED)
+@pytest.mark.parametrize("own", [{"title": "Away"}, {"start": "2027-04-04T12:00", "end": "2027-04-04T13:00"}, OFF])
+@pytest.mark.parametrize("ours", [True, False])
+def test_the_only_date_that_tells_the_time_is_changed(fake, start, end, own, ours):
+    """The first date shows an hour that nobody said. With the other date changed nothing else tells what they said."""
+    zone = "W. Europe Standard Time"
+    rule = {"type": "weekly", "interval": 1, "daysOfWeek": ["sunday"]}
+    i = fake.person_makes(
+        subject="Football",
+        start={"dateTime": f"{start}:00", "timeZone": zone},
+        end={"dateTime": f"{end}:00", "timeZone": zone},
+        recurrence={"pattern": rule, "range": {"type": "numbered", "startDate": start[:10], "numberOfOccurrences": 2}},
+    ).id
+    o = link(fake)
+    r = o.get(i)
+    if ours:
+        got = o.update(r, replace(r.series, overrides={"2027-04-04": own}))
+        assert got.series.overrides == {"2027-04-04": own}
+    elif "title" in own:
+        fake.person_edits(i, "2027-04-04", subject="Away")
+    else:
+        return  # then it is as Outlook shows it: nobody knows better
+    for r in (o.get(i), link(fake).get(i)):
+        assert (r.series.start, r.series.end, r.series.overrides) == (start, end, {"2027-04-04": own})
+    r = o.update(r, r.series)  # said once, not again and again
+    fake.requests.clear()
+    assert o.update(r, r.series).series == r.series
+    assert {m for m, _ in fake.requests} == {"GET"}
+
+
+@pytest.mark.parametrize("made", ["here", "here, and changed", "there"])
+def test_a_date_of_its_own_has_the_time_that_the_clocks_skip(fake, made):
+    """Of a series at 03:15 on the night without a 02:15: on that date 02:15 would look the same."""
+    o = link(fake)
+    own = {"2027-04-04": {"start": "2027-04-04T02:15", "end": "2027-04-04T03:15"}}
+    s = Series("Swim", "2027-03-28T03:15", "2027-03-28T04:15", False, "Europe/Oslo", rrule="FREQ=WEEKLY;COUNT=2")
+    if made == "there":
+        w = "W. Europe Standard Time"
+        i = fake.person_makes(
+            subject="Swim",
+            start={"dateTime": f"{s.start}:00", "timeZone": w},
+            end={"dateTime": f"{s.end}:00", "timeZone": w},
+            recurrence={
+                "pattern": {"type": "weekly", "interval": 1, "daysOfWeek": ["sunday"]},
+                "range": {"type": "numbered", "startDate": s.start[:10], "numberOfOccurrences": 2},
+            },
+        ).id
+        r = o.get(i)
+    else:
+        r = o.create("e1", replace(s, overrides=own) if made == "here" else s)
+    if made != "here":
+        r = o.update(r, replace(r.series, overrides=own))
+    for x in (o.get(r.remote_id), link(fake).get(r.remote_id)):
+        assert (x.series.start, x.series.end, x.series.overrides) == (s.start, s.end, own)
 
 
 def test_a_date_of_its_own_that_ends_an_hour_too_early_in_the_spring(fake):

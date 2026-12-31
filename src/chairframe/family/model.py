@@ -22,6 +22,11 @@ def undone(method: str, status: int = 0) -> bool:
     return method in ("GET", "PROPFIND", "REPORT") or status in (429, 503)
 
 
+def may_have_acted(method: str, status: int = 0) -> bool:
+    """Whether a request changed something there, or may have. `status`: 0 without an answer."""
+    return not undone(method, status) and not (400 <= status < 500 and status != 408)
+
+
 class Denied(Exception):
     """The person must log in again."""
 
@@ -75,6 +80,9 @@ class Remote:
     untouched: bool = False  # the service itself says that nothing was done to it since it was made
     born: str = ""  # which of our creates made it: another one each time, and the same in a copy that a person makes
     mark: str = ""  # which of our creates made it, when we chose that before we sent it (`Service.creates`)
+    # Dates of which the service shows nothing: what `series` has of them is what we meant to write. Who
+    # has read the event since we were cut off, and seen a person's change there, knows better
+    unseen: tuple[str, ...] = ()
     # The revision of the hub when this was asked for (sync.py sets it). None: not a reading of its own
     asked: int | None = field(default=None, compare=False)
 
@@ -94,6 +102,9 @@ class Service(Protocol):
     `made`(id, `Remote.born` or the mark): the service has answered that it made this one now, or that it is there from
     a create before (then without a mark). Called before the next request, as `used` is.
     `used`(id): what was made with that id for this key existed, and somebody has deleted it.
+    `found`(id, dates, zone, when): a person had given these dates of the event something of their own, and a change of
+    ours has just taken the dates from its series. Called before they go there. The dates' own values, as in `Series`.
+    `asleep`(id): what dates have here that the series of the event does not have now, for when it has them again there.
     `deletes`(): what was to be read before a delete has been, and the next request deletes the event.
 
     Set before `changes`:
@@ -102,6 +113,15 @@ class Service(Protocol):
     `seen`(event): it has been read, and what was left to do of a change of ours is done. Called before the next
     request: the answer of `changes` may never come, when another event cannot be read."""
 
+    # Set when a request that changes something was done, or may have been. Who calls `update` clears it before: a
+    # change that was refused as a whole can then be told from what is found there later.
+    acted: bool
+    # What `update` has written for certain, also when it ends with an error: dates with their contents, and "" once the
+    # series is written. Empty when `update` begins. Should one of these be as it was before, a person has put it back.
+    arrived: dict[str, Any]
+    # Set before `create`: what `extras` said of the event that was here in its place, or that it was split from. The
+    # new one gets it too. None: nothing.
+    extra: Any
     made: Callable[[str, str], None] | None
     used: Callable[[str], None] | None
     deletes: Callable[[], None] | None
@@ -109,6 +129,8 @@ class Service(Protocol):
     doubted: dict[str, Remote]
     still: Callable[[str], None] | None
     seen: Callable[[Remote], None] | None
+    found: Callable[[str, dict[str, Any], str, float], None] | None
+    asleep: Callable[[str], dict[str, dict[str, Any]]] | None
 
     def changes(self, token: str | None) -> Changes: ...
 
@@ -124,6 +146,11 @@ class Service(Protocol):
 
     def delete(self, remote: Remote) -> None:
         """Raises Changed like update; gone already is fine."""
+        ...
+
+    def extras(self, raw: Any) -> Any:
+        """What `Remote.raw` has of an event that is no part of a Series: an alarm, a colour, whether one is busy. For
+        JSON; None: nothing."""
         ...
 
     def fits(self, series: Series) -> str | None:

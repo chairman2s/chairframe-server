@@ -20,7 +20,7 @@ from xml.sax.saxutils import escape as xml_escape
 import httpx
 
 from . import ical
-from .model import Changed, Changes, Denied, Remote, Series, ServiceDown, undone
+from .model import Changed, Changes, Denied, Remote, Series, ServiceDown, may_have_acted, undone
 
 log = logging.getLogger(__name__)
 
@@ -320,10 +320,15 @@ class CalDav:
         self.made: Callable[[str, str], None] | None = None  # see Service
         self.used: Callable[[str], None] | None = None
         self.deletes: Callable[[], None] | None = None
+        self.acted = False
+        self.arrived: dict[str, Any] = {}  # always empty: all of an event is one file
+        self.extra: Any = None
         self.creates: Callable[[str, str], None] | None = None
         self.doubted: dict[str, Remote] = {}
         self.still: Callable[[str], None] | None = None
         self.seen: Callable[[Remote], None] | None = None
+        self.found: Callable[[str, dict[str, Any], str, float], None] | None = None
+        self.asleep: Callable[[str], dict[str, dict[str, Any]]] | None = None
 
     def close(self) -> None:
         self._dav.close()
@@ -470,7 +475,17 @@ class CalDav:
     # writing
 
     def _put(self, path: str, data: str, condition: dict[str, str]) -> httpx.Response:
-        return self._dav.request("PUT", path, data, {"Content-Type": "text/calendar; charset=utf-8", **condition})
+        before, self.acted = self.acted, True
+        try:
+            r = self._dav.request("PUT", path, data, {"Content-Type": "text/calendar; charset=utf-8", **condition})
+        except ServiceDown as e:
+            self.acted = before or not e.undone
+            raise
+        except (Denied, Refused):
+            self.acted = before
+            raise
+        self.acted = before or may_have_acted("PUT", r.status_code)
+        return r
 
     def _written(self, path: str, data: str, r: httpx.Response) -> Remote:
         """A strong etag in the answer promises that the text was kept as sent (RFC 4791, 5.3.4). Else read it."""
@@ -491,7 +506,8 @@ class CalDav:
         path = _path(f"{self._self}/{quote(key, safe='')}.ics")
         uid = key + ical.OUR_UID
         mark = secrets.token_hex(16)
-        data = ical.write(series, uid, None, self._home(), self._clock(), mark)
+        like = ical.like(self.extra, uid, mark, self._clock()) if self.extra else None
+        data = ical.write(series, uid, like, self._home(), self._clock(), mark)
         if self.creates:
             self.creates(mark, path)
         r = self._put(path, data, {"If-None-Match": "*"})
@@ -557,6 +573,9 @@ class CalDav:
             raise Changed
         if r.status_code not in (200, 202, 204, 404, 410):
             self._refuse(r)
+
+    def extras(self, raw: Any) -> Any:
+        return raw or None  # the whole file, with what single dates have
 
     def fits(self, series: Series) -> str | None:
         return None

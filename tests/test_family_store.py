@@ -1,8 +1,10 @@
+import copy
 import json
 import random
 import sqlite3
 import threading
 import time
+from datetime import date
 
 import pytest
 
@@ -639,3 +641,174 @@ def test_splits_from_before_it_was_written_down(make, store):
     store.close()
     s = make()
     assert (s.heir("e"), s.heir("other")) == ("new", "")
+
+
+# -- a series that gave its later dates away, and has dates there of its own again
+
+
+def daily(s, count=8, key="e"):
+    when = {"start": "2027-08-24T17:00", "end": "2027-08-24T18:00"}
+    ok(s, "events", key, set={"title": "Run", **when, "rrule": rule(count)})
+
+
+def rule(count):
+    return f"FREQ=DAILY;COUNT={count}"
+
+
+@pytest.mark.parametrize(
+    ("since", "to"), [("before", "n"), ("split", "n"), ("longer", ""), ("shorter", ""), (None, ""), ("own", "")]
+)
+@pytest.mark.parametrize("again", [False, True])
+def test_an_old_split_is_followed_only_by_who_did_not_see_the_date_again(make, store, since, to, again):
+    """`since`: what the phone had seen last. `own`: it was the phone that let the series run on. `again`: all of it was
+    opened anew in between."""
+    daily(store)
+    seen = {"before": store.rev}
+    ok(store, "events", "e", split="2027-08-27", to="n", set={"title": "Swim"})
+    seen["split"] = seen["own"] = store.rev
+    ok(store, "events", "e", client="phone" if since == "own" else "wall", set={"rrule": rule(6)})
+    seen["longer"] = store.rev
+    ok(store, "events", "e", set={"rrule": rule(3)})
+    seen["shorter"] = store.rev
+    if again:
+        store.close()
+        store = make()
+    a = do(store, "overrides", "e@2027-08-27", client="phone", base=seen.get(since), set={"title": "Race"})
+    assert ("error" in a) == (not to)
+    assert ("n@2027-08-27" in store.all("overrides")) == bool(to)
+    if not to:
+        assert a["code"] == "no_date" and not store.all("overrides")
+
+
+def test_a_phone_that_let_it_run_on_without_having_heard_of_the_split(store):
+    """The date that it saw is the one that the split gave away, not the one that its own edit brought and that went."""
+    daily(store)
+    seen = store.rev
+    ok(store, "events", "e", split="2027-08-27", to="n", set={"title": "Swim"})
+    ok(store, "events", "e", client="phone", base=seen, set={"rrule": rule(9)})
+    ok(store, "events", "e", set={"rrule": rule(3)})
+    ok(store, "overrides", "e@2027-08-27", client="phone", base=seen, set={"title": "Race"})
+    assert set(store.all("overrides")) == {"n@2027-08-27"}
+
+
+def test_split_again_on_the_same_date(store):
+    """Each of the three has had the 27th, and who speaks of it means the one that they saw."""
+    daily(store)
+    first = store.rev
+    ok(store, "events", "e", split="2027-08-27", to="n", set={"title": "Swim"})
+    ok(store, "events", "e", set={"rrule": rule(6)})
+    second = store.rev
+    ok(store, "events", "e", split="2027-08-27", to="m", set={"title": "Ride"})
+    ok(store, "overrides", "e@2027-08-27", client="phone", base=first, set={"notes": "to n"})
+    ok(store, "overrides", "e@2027-08-28", client="tablet", base=second, set={"notes": "to m"})
+    assert store.all("overrides") == {"n@2027-08-27": {"notes": "to n"}, "m@2027-08-28": {"notes": "to m"}}
+
+
+def test_splits_from_before_their_revision_was_known(make, store):
+    daily(store)
+    ok(store, "events", "e", split="2027-08-27", to="n", set={"title": "Swim"})
+    daily(store, key="f")
+    ok(store, "events", "f", split="2027-08-27", to="g", set={"title": "Swim"})
+    ok(store, "events", "f", set={"rrule": rule(6)})
+    with store.transaction() as db:
+        db.execute("DROP TABLE splits")
+        db.execute(
+            "CREATE TABLE splits (event TEXT NOT NULL, day TEXT NOT NULL, dest TEXT NOT NULL,"
+            " PRIMARY KEY (event, day)) WITHOUT ROWID"
+        )
+        db.execute("INSERT INTO splits VALUES ('e', '2027-08-27', 'n'), ('f', '2027-08-27', 'g')")
+    store.close()
+    s = make()
+    ok(s, "overrides", "e@2027-08-28", set={"notes": "Cake"})
+    assert s.get("overrides", "n@2027-08-28") == {"notes": "Cake"}
+    base = s.rev
+    ok(s, "events", "f", set={"rrule": rule(3)})
+    assert "error" in do(s, "overrides", "f@2027-08-28", client="phone", base=base, set={"notes": "Cake"})
+    s.close()
+    assert make()._splits == {"e": {("2027-08-27", 0): "n"}, "f": {("2027-08-27", 0): "g"}}
+
+
+def test_a_split_that_is_taken_back_leaves_no_trace(store):
+    daily(store)
+    ok(store, "events", "e", split="2027-08-27", to="n", set={"title": "Swim"})
+    before = [copy.deepcopy(x) for x in (store._splits, store._back, store._split_by)]
+    with pytest.raises(ZeroDivisionError), store.transaction():
+        ok(store, "events", "e", set={"rrule": rule(6)})
+        ok(store, "events", "e", split="2027-08-28", to="m", set={"title": "Ride"})
+        raise ZeroDivisionError
+    assert [store._splits, store._back, store._split_by] == before
+
+
+@pytest.mark.parametrize("seed", range(150))
+def test_an_edit_never_goes_to_an_event_that_nobody_spoke_of(tmp_path, seed):
+    """Each date of each series is followed through all splits. An edit by someone who has not looked for a while goes
+    to an event that had that very date, or to none."""
+    rng, n = random.Random(seed), 0
+    s = Store(tmp_path / "family.sqlite3", durable=False)
+    days = [f"2027-08-{d}" for d in range(24, 32)]
+    daily(s)
+
+    def has():
+        return {(k, d) for k, e in s.all("events").items() for d in days if recur.occurs_on(e, date.fromisoformat(d))}
+
+    def there():
+        return {x: held[x] for x in has()}
+
+    # The events that each date has belonged to. One that its series no longer has sleeps there, and is the same date
+    # when the series runs on again
+    held = {(k, d): [k] for k, d in has()}
+    seen = [(s.rev, there())]
+    for _ in range(14):
+        key = rng.choice(sorted(s.all("events")))
+        e, day = s.get("events", key), rng.choice(sorted(d for k, d in has() if k == key))
+        if rng.random() < 0.45:
+            n += 1
+            ok(s, "events", key, split=day, to=f"n{n}", set={"title": f"n{n}"})
+            for d in days:
+                if d >= day and (path := held.pop((key, d), None)):
+                    path.append(f"n{n}")  # the same list: who saw it before finds it
+                    held[f"n{n}", d] = path
+        else:
+            start = date.fromisoformat(e["start"][:10])
+            ok(s, "events", key, set={"rrule": rule(rng.randint(1, max(1, (date(2027, 8, 31) - start).days + 1)))})
+        for k, d in has():
+            held.setdefault((k, d), [k])
+        seen.append((s.rev, there()))
+        if rng.random() < 0.5:
+            continue
+        base, then = rng.choice(seen)
+        if not then:
+            continue
+        k, d = rng.choice(sorted(then))
+        text = f"{rng.random()}"
+        do(s, "overrides", f"{k}@{d}", client=f"phone{rng.random()}", base=base, set={"notes": text})
+        got = [x[:-11] for x, o in s.all("overrides").items() if o.get("notes") == text]
+        path = then[k, d]
+        due = [x for x in path[path.index(k) :] if (x, d) in has()]
+        assert got == due[:1], (k, d, base, path, due)
+        if got:
+            ok(s, "overrides", f"{got[0]}@{d}", delete=True)
+    s.close()
+
+
+def test_what_reads_the_same_is_no_news(store):
+    """Phones send all of a form. The sync asks when a field was last changed, to see who spoke last."""
+    event = {"title": "F\u00eate", "start": "2027-01-04T10:00"}
+    ok(store, "events", "a", set=event)
+    before = store.field_times("events", "a")
+    ok(store, "events", "a", set={"title": "Fe\u0302te", "location": "", "notes": "at home"})
+    after = store.field_times("events", "a")
+    assert after.get("location") == before.get("location") and after["title"] == before["title"] and after["notes"]
+
+
+def test_a_name_is_no_edit_of_a_time_in_the_night_the_clocks_go_back(store):
+    """02:00 comes twice and this is the second; 03:30 comes once. A new name used to say of the end that it is the
+    second too, and that went over another end from a calendar."""
+    night = {"start": "2027-10-31T02:00", "end": "2027-10-31T03:30", "all_day": False, "tz": "Europe/Oslo"}
+    ok(store, "events", "n", set={"title": "Party", "second": ["start"], **night})
+    before = store.field_rev("events", "n", ("start", "end", "second"))
+    ok(store, "events", "n", client="phone", set={"title": "Ball"})
+    assert (store.get("events", "n")["second"], store.get("events", "n")["title"]) == (["start"], "Ball")
+    assert store.field_rev("events", "n", ("start", "end", "second")) == before
+    ok(store, "events", "n", client="phone", set={"end": "2027-10-31T02:30"})
+    assert store.get("events", "n")["second"] == ["start", "end"]

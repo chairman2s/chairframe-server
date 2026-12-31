@@ -279,7 +279,7 @@ const TESTS = {
     assert.equal(await s.$('[data-k=goback]'), null); // it cannot choose
     await put(p, 'imens'); // kept meanwhile
     await p.click('[data-k=goback]');
-    await p.click('.sheet .act:has-text("1. desember 2026")');
+    await p.locator('.sheet .act', { hasText: /(^|\D)1\. desember 2026/ }).click(); // not the 31st
     assert.match(await p.innerText('.sheet:last-child h2 >> nth=-1'), /Gå tilbake til tirsdag 1\. desember 2026\?/);
     await p.click('.danger');
     await until(async () => (await things()).includes('imens'), 9000);

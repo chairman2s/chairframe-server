@@ -127,7 +127,8 @@ class History:
                         if key[:-11] in whole:
                             continue
                         if key[:-11] not in events:
-                            key = work.follow(coll, key)  # "this and all later dates" has given it to another event
+                            # "This and all later dates" has given it to another event since that change
+                            key = work.follow(coll, key, lambda at, _: at <= rev, itself=True)
                             _put(work, coll, key, fields)
                             _wake(work, "events", key[:-11])
                         else:

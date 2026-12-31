@@ -441,7 +441,7 @@ def _event(old: dict[str, Any], out: dict[str, Any], named: set[str], tz: str) -
     out |= {"start": start, "end": _named("end", moment, recur.show(end, all_day)), "all_day": all_day}
     out["tz"] = zone
     out.pop("second", None)
-    if second:
+    if second and (second := recur.second(start, out["end"], zone, second)):  # an end that comes once is not the second
         out["second"] = second
     if not (rrule := out.get("rrule")):
         return

@@ -172,6 +172,9 @@ class FakeGoogle:
     "kept": exceptions keep all they had, also their old original time, so they show beside the series when it moves.
     "moved": they keep all they had, and get the new original time, on their date in UTC.
     "local": the same, on their date in the zone of the series.
+
+    `stamps` is which `updated` it gives the exceptions that it writes then, compared with that of the series:
+    "earlier", "equal" or "later". Not documented either.
     """
 
     def __init__(
@@ -181,8 +184,12 @@ class FakeGoogle:
         clock: Callable[[], float] = time.time,
         rewrites: str = "reported",
         page: int = 250,
+        stamps: str = "earlier",
     ) -> None:
         assert rewrites in ("reported", "kept", "moved", "local")
+        assert stamps in ("earlier", "equal", "later")
+        self.stamps = stamps
+        self._shift: float | None = None  # while a series is written: of its exceptions
         self.skew, self.clock, self.rewrites, self.page = skew, clock, rewrites, page
         self.calendars = {"primary": Calendar(tz)}
         self.person = Person(self)
@@ -721,7 +728,14 @@ class FakeGoogle:
                 for x in self._exceptions(cal, old):
                     self._cancel(cal, x)
             else:
+                if self.stamps == "earlier":
+                    self._rewrite(cal, old, e, new, moved[0] != moved[1])
+                    return self._store(cal, e)
+                e = self._store(cal, e)
+                self._shift = 0.0 if self.stamps == "equal" else 0.005
                 self._rewrite(cal, old, e, new, moved[0] != moved[1])
+                self._shift = None
+                return e
         return self._store(cal, e)
 
     def _timing(self, cal: Calendar, ends: tuple[Event, Event]) -> Any:
@@ -778,7 +792,10 @@ class FakeGoogle:
 
     def _store(self, cal: Calendar, e: Event) -> Event:
         self.count += 1
-        self._last = round(max(self.now(), self._last + 0.001), 3)  # never the same millisecond twice
+        if self._shift is None:
+            self._last = round(max(self.now(), self._last + 0.001), 3)  # never the same millisecond twice
+        else:
+            self._last, self._shift = round(self._last + self._shift, 3), 0.0
         e["updated"] = datetime.fromtimestamp(self._last, UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
         e["etag"] = f'"{round(self._last * 1000) * 2}{self.count % 10}"'
         cal.before[e["id"]] = cal.events.get(e["id"])
