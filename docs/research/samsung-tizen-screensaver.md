@@ -1,7 +1,7 @@
 # Research: ChairFrame as the screensaver on a Samsung S90F (Tizen 9)
 
 Researched 2027-01-01 for the TV app in [`tizen/`](../../tizen/README.md). What to build from it, for any panel that
-burns in, is in [`oled-panels.md`](../oled-panels.md).
+burns in, is in [`panels.md`](../panels.md#oled).
 
 No public way exists for a third-party or developer-mode web app to *become* the screensaver or Ambient Mode on a 2025 Samsung S90F. Samsung offers no SDK for screensaver, Ambient or Art content. The S90F never got Art Mode. Samsung shut the Ambient service down after 1 August 2026. What you see on the S90F is the OLED panel-protection Screen Saver, which Samsung says "cannot be disabled". The workable design is to make ChairFrame a foreground app that *acts as* the screensaver. Home Assistant brings it to the front when the room or TV is idle, and ChairFrame stops the OLED screensaver from covering it. On the second part, ChairFrame's current approach is the wrong lever. Two independent Tizen photo-app projects report that `setScreenSaver(OFF)` returns success but does not touch the OLED protection timer. One of them, on an S90F, wrote that down when adding its fix. Small content changes do not reset that timer either. The fix both projects adopted is a hidden, muted, looping `<video>` behind the slideshow, because the screensaver stands down during full-screen video playback. Hiding the screensaver makes ChairFrame responsible for burn-in, so the slideshow must keep moving. HA should also turn the TV off when nobody is around.
 

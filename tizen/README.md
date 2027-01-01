@@ -17,7 +17,7 @@ a few pixels every two minutes, too slowly to see, so the panel is never quite s
 display time short under **Devices** (a few minutes).
 
 On the S90F, Samsung's OLED screensaver still comes after about 2 minutes: it protects the panel and ignores the
-app's request. What to do about it is planned in [`docs/oled-panels.md`](../docs/oled-panels.md).
+app's request. What to do about it is planned in [`docs/panels.md`](../docs/panels.md#oled).
 
 ## Building and installing
 
