@@ -8,3 +8,4 @@ __pycache__/
 .coverage
 frame/dist/
 android/build/
+tizen/build/

@@ -1,0 +1,9 @@
+/* in a file of its own: the TV's web runtime ignores <style> in the page */
+html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor: none; }
+iframe { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; border: 0; display: block; }
+#away { position: fixed; top: 0; left: 0; right: 0; bottom: 0; display: none; align-items: center; justify-content: center;
+        flex-direction: column; color: #888; font: 32px sans-serif; text-align: center; }
+#away.on { display: flex; }
+#away img { width: 160px; opacity: .5; margin-bottom: 32px; }
+#away small { font-size: 22px; margin-top: 16px; color: #555; }
+iframe { transition: transform 110s linear; }
