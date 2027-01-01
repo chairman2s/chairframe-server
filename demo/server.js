@@ -42,6 +42,7 @@ var Pretend = (function () {
         if (o && o.cancelled) return;
         x = { id: e.rrule ? key : e.key, event: e.key, date: e.rrule ? d : null, repeats: !!e.rrule, rrule: e.rrule || "", changed: !!o, title: e.title, all_day: !!e.all_day,
           start: e.all_day ? d : d + e.start.slice(10), end: endOf(e, e.start, d), location: e.location || "", notes: e.notes || "", people: e.people || [] };
+        if (e.invited) x.invited = e.invited;
         for (k in o || {}) x[k] = o[k];
         if (x.start.slice(0, 10) < to && (x.end.slice(0, 10) > from || x.end.slice(0, 10) === from && x.end.slice(11) > "00:00" || x.start.slice(0, 10) >= from)) events.push(x);
       });
@@ -67,7 +68,7 @@ var Pretend = (function () {
     var r = coll(op.coll)[op.key], e = r && r.f, s = Object.assign({}, op.set || {}), n, k, o;
     if (op.split && e && op.split > e.start.slice(0, 10)) {
       if (!op["delete"]) {
-        var copy = Object.assign({}, e, { start: op.split + e.start.slice(10), end: endOf(e, e.start, op.split) }, s);
+        var copy = Object.assign({}, e, { start: op.split + e.start.slice(10), end: endOf(e, e.start, op.split), invited: "" }, s);
         write("events", op.to, copy);
         o = coll("overrides");
         for (k in o) if (k.split("@")[0] === op.key && k.split("@")[1] >= op.split && !o[k].gone) { write("overrides", op.to + "@" + k.split("@")[1], o[k].f); write("overrides", k, {}, true); }
@@ -133,7 +134,7 @@ var Pretend = (function () {
     ev(3, "17:00", "18:30", "Football match", ["emil"], { location: "Away" });
     ev(4, "15:30", "16:30", "Haircut", ["jonas"]);
     ev(4, "18:00", "21:00", "Film night", ["ida", "jonas", "mia", "emil"], { rrule: W + "FR" });
-    ev(5, "11:00", "13:00", "Nora's birthday party", ["mia"], { location: "Climbing hall", notes: "Buy a present" });
+    ev(5, "11:00", "13:00", "Nora's birthday party", ["mia"], { location: "Climbing hall", notes: "Buy a present", invited: "google" });
     ev(5, "", 2, "Grandma stays over", ["ida", "jonas", "mia", "emil"]);
     ev(6, "12:00", "15:00", "Ski trip", ["ida", "jonas", "mia", "emil"]);
     [["c1", "Make the bed", "mia", [], 1], ["c2", "Feed the cat", "mia", [], 1], ["c3", "Empty the dishwasher", "emil", [], 2], ["c4", "Homework before screens", "emil", [0, 1, 2, 3], 1], ["c5", "Tidy your room", "mia", [], 2], ["c6", "Set the table", "emil", [], 1], ["c7", "Vacuum downstairs", "jonas", [], 0], ["c8", "Water the plants", "", [], 1]].forEach(function (c, i) { write("chores", c[0], { title: c[1], person: c[2], days: c[3], stars: c[4], order: i }); });

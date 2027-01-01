@@ -25,11 +25,10 @@
         } }, l[1]);
       })))));
   };
-  var SERVICE = { google: "Google", outlook: "Outlook", apple: "Apple", caldav: "CalDAV" };
   function clock(at) { return F.time(F.localOf(at * 1000)); }
   function account(a) {
     return h("button.row.account", { "data-nav": "1", onclick: function () { if (F.account) F.account(a); } },
-      h("i.dot." + (a.state === "ok" ? "ok" : "bad")), h("span", null, a.name, h("small", null, (SERVICE[a.service] || a.service) + " · " + (a.state === "ok" ? t("synced") : a.state === "login" ? t("login_again") : t("trouble")) +
+      h("i.dot." + (a.state === "ok" ? "ok" : "bad")), h("span", null, a.name, h("small", null, F.service(a.service) + " · " + (a.state === "ok" ? t("synced") : a.state === "login" ? t("login_again") : t("trouble")) +
         (a.synced_at ? " · " + t("last_sync", { t: clock(a.synced_at) }) : "")), a.problem ? h("small.wrong", null, F.said(a)) : null));
   }
   F.phoneCode = function () {

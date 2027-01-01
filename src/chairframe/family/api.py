@@ -478,7 +478,8 @@ class Family:
             forecast = weather.Weather(self.store, data_dir / "family-weather.json", clock)
             self.outside = Rounds(self.store, feeds, forecast)
             accounts_now = self.syncer.accounts if self.syncer else lambda: []
-            self.view = View(self.store, clock, accounts_now, feeds, forecast)
+            invited = self.syncer.invited if self.syncer else dict
+            self.view = View(self.store, clock, accounts_now, feeds, forecast, invited)
             self.router = router(self.store, self.access, self.view, phone_host=phone_host)
             if self.syncer and (accounts := _part("accounts_api")):
                 self.router.include_router(accounts.router(self.syncer, self.access.guard))

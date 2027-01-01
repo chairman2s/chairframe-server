@@ -61,6 +61,9 @@
     new_list: ["New list", "Ny liste"], list_name: ["Name of the list", "Navn på lista"], add_item: ["Add to the list", "Legg til på lista"], clear_done: ["Remove ticked", "Fjern avkryssede"],
     nothing: ["Nothing planned", "Ingenting planlagt"], offline: ["The home server does not answer. This is from {t}. Edits are kept here until it is back.", "Hjemmeserveren svarer ikke. Dette er fra {t}. Endringer blir liggende her til den er tilbake."],
     refused: ["Not saved: {e}", "Ikke lagret: {e}"], undo: ["Undo", "Angre"], deleted: ["Deleted: {t}", "Slettet: {t}"], moved: ["{t} moved to {d}", "{t} flyttet til {d}"],
+    invited: ["This is an invitation. Changes made here show on the home's screens, but not in {x}.", "Dette er en invitasjon. Endringer som gjøres her, vises på skjermene hjemme, men ikke i {x}."],
+    deleted_invited: ["Gone from the home's screens: {t}. To decline the invitation, use {x}.", "Borte fra skjermene hjemme: {t}. Vil dere takke nei, må det gjøres i {x}."],
+    moved_invited: ["{t} moved to {d} here, but not in {x}", "{t} flyttet til {d} her, men ikke i {x}"],
     made: ["Made at {t}, {d}", "Laget kl. {t}, {d}"], next_made: ["Next update about {t}", "Neste oppdatering ca. {t}"], n_more: ["+{n} more", "+{n} til"], now: ["Now", "Nå"], next: ["Next", "Neste"], then: ["Later", "Senere"],
     note_help: ["Take a photo of the note. You see every date before anything is saved.", "Ta bilde av lappen. Du ser alle datoene før noe lagres."],
     take_photo: ["Take or choose a photo", "Ta eller velg et bilde"], or_type: ["Or paste the text of the note", "Eller lim inn teksten"], read: ["Find the dates", "Finn datoene"],
@@ -125,6 +128,8 @@
     s.appendChild(p);
     return s;
   };
+  var SERVICE = { google: "Google", outlook: "Outlook", apple: "Apple", caldav: "CalDAV" };
+  F.service = function (kind) { return SERVICE.hasOwnProperty(kind) ? SERVICE[kind] : kind; };
   F.COLORS = ["#cf3a28", "#2461c4", "#1d7848", "#7b46b6", "#b05600", "#bd2f76", "#0b7080", "#4c5563"];
   F.person = function (key) {
     var p = F.view ? F.view.people : [], i;

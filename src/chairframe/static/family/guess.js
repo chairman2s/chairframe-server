@@ -320,6 +320,7 @@
       x = known(T, first);
       U = copy(T);
       U.first = true;
+      delete U.f.invited; // what is split off is the home's own
       U.split = {};
       ["over", "sure", "absent", "ended", "vague"].forEach(function (k) {
         U[k] = only(U[k], function (d) { return d >= first; });
