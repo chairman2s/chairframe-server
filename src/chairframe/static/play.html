@@ -187,7 +187,7 @@ html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor
     if (note) noteTimer = setTimeout(function () { setNote(null); }, n.left_ms); // also if the server is away
   }
 
-  document.addEventListener("click", function () {
+  function tap() {
     var t = new Date().getTime();
     if (t - lastTap < 400) return; // a double tap counts once
     if (note) {
@@ -202,6 +202,12 @@ html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor
     lastTap = t;
     setHidden(!hidden);
     drawOverlay();
+  }
+  document.addEventListener("click", tap);
+  // from an app the page is inside, such as the TV's (tizen/): its remote has no screen to tap
+  window.addEventListener("message", function (e) {
+    if (e.data === "chairframe:tap") tap();
+    else if (e.data === "chairframe:poll") again(0);
   });
 
   function again(ms) { clearTimeout(timer); timer = setTimeout(poll, ms); }

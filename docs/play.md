@@ -28,7 +28,7 @@ with the reason. Choose a device at the top of the page for its albums and displ
 resolution the screen has. It is written for old browsers (plain ES5), because old frames have them. It sends
 `client=page`, so the server never mistakes it for the EO1 (its address, its notifications).
 
-On an Android frame, use the app in [`android/`](../android/README.md): it starts with the frame and turns the screen
+On a Samsung TV, use the app in [`tizen/`](../tizen/README.md). On an Android frame, use the app in [`android/`](../android/README.md): it starts with the frame and turns the screen
 off at night. In another kiosk app, such as Fully Kiosk, use it as the start URL. With a Home Assistant dashboard as
 the start URL it can be the screensaver URL instead, but then a tap ends the screensaver rather than reaching the
 page.
