@@ -56,6 +56,11 @@ Units = dict[str, Any]  # parts that merge as one: title, when, location, notes,
 SYNCED = {*OVERRIDE_FIELDS, "all_day", "cancelled"}  # of a single date; what else it has stays here: people, remind, …
 _PENDING: Any = {"?": 1}  # a shadow no value is equal to: that side has yet to get the merged value
 _KEY = re.compile(r"[A-Za-z0-9_@.:-]{1,120}")
+# What the adapters say of somebody else's invitation. What cannot be changed for another reason is not one.
+_INVITED = (
+    "Only the person who made this invitation can change it.",
+    "Someone else invited you to this: only they can change it. Answer or decline it in Outlook",
+)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS sync_accounts (
@@ -485,6 +490,7 @@ class Syncer:
         self._listening = False
         self._removed: set[str] = set()
         self._busy: dict[str, threading.Thread] = {}
+        self._declined: dict[str, str] = {}
         with self._tx() as db:
             for statement in _SCHEMA.split(";"):
                 if statement.strip():
@@ -581,6 +587,22 @@ class Syncer:
             }
             for a in self.linked()
         ]
+
+    def invited(self) -> dict[str, str]:
+        """Somebody else's invitations, which only the service can answer: event -> kind of service. One deleted here
+        stays one: if it is put back, it is here some seconds before it is linked again."""
+        marks = ",".join("?" * len(_INVITED))
+        with self._tx() as db:
+            found = db.execute(
+                "SELECT l.key, a.service FROM sync_links l JOIN sync_accounts a ON a.key=l.account WHERE l.state='live'"
+                f" AND json_extract(l.raw, '$.read_only') IN ({marks}) ORDER BY a.rowid DESC",
+                _INVITED,
+            ).fetchall()
+            out = {key: service for key, service in found}
+            gone = {r[0] for r in db.execute("SELECT key FROM sync_links WHERE state='gone'")} if self._declined else ()
+            self._declined = {k: s for k, s in self._declined.items() if k in gone}
+            self._declined |= {k: s for k, s in out.items() if self.store.get("events", k) is None}
+            return self._declined | out
 
     def add_account(
         self, service: str, calendar: str, name: str, *, login: str = "", person: str = "", mirror: bool = True

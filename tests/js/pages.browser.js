@@ -288,6 +288,74 @@ const TESTS = {
     await stranger.close();
     await c.close();
   },
+  async 'somebody else\'s invitation: it is said in the event, when it is deleted and when it is moved'() {
+    const d = await today(), at = (title, h) => ({ title, start: `${d}T${h}:00`, end: `${d}T${h}:30`, tz: 'Europe/Oslo' });
+    await edit({ coll: 'events', key: 'inv', set: at('School play', 10) }, { coll: 'events', key: 'own', set: at('Own thing', 12) }, { coll: 'events', key: 'run', set: { ...at('Course', 14), rrule: 'FREQ=DAILY;COUNT=3' } });
+    let lang = 'en';
+    const told = (c) => c.route('**/api/family/view?*', async (r) => { // as from a server with a calendar linked
+      try {
+        const a = await r.fetch(), v = await a.json();
+        v.events.forEach((e) => { if (e.event === 'inv') e.invited = 'outlook'; if (e.event === 'run') e.invited = 'google'; });
+        v.settings.lang = lang;
+        await r.fulfill({ response: a, json: v });
+      } catch { /* the page was closed meanwhile */ }
+    });
+    for (const [screen, width, height] of [['tv', 1280, 720], ['phone', 400, 800], ['wall', 1280, 800]]) {
+      const c = await context({ viewport: { width, height } });
+      await told(c);
+      const p = await open(c, screen), toast = () => p.innerText('#toast div');
+      const look = async (title) => { await p.click(`button:has-text("${title}") >> visible=true`); await p.waitForSelector('.sheet'); };
+      await until(() => p.evaluate(() => Family.view.events.some((e) => e.event === 'inv')));
+      await look('Own thing');
+      assert.equal(await p.$('.invited'), null);
+      if (screen !== 'tv') {
+        await p.click('.sheet .kill');
+        assert.match(await toast(), /^Deleted: Own thing/);
+        await p.click('#toast button');
+      } else await p.keyboard.press('Escape');
+      await p.waitForSelector('.sheet', { state: 'detached' });
+      await look('School play');
+      assert.match(await p.innerText('.sheet .invited'), /^This is an invitation\. .* not in Outlook\.$/);
+      if (screen === 'tv') { assert.equal((await p.$$('.sheet [data-nav]')).length, 2); await c.close(); continue; } // both close it
+      await p.click('.sheet .kill');
+      assert.match(await toast(), /^Gone from the home's screens: School play\. To decline the invitation, use Outlook\./);
+      await until(async () => !(await view()).events.some((e) => e.event === 'inv'));
+      await p.click('#toast button');
+      await until(async () => (await view()).events.some((e) => e.event === 'inv'));
+      lang = 'nb';
+      await p.evaluate(() => Family.load());
+      await until(() => p.evaluate(() => Family.lang === 'nb' && Family.view.events.some((e) => e.event === 'inv' && e.invited)));
+      await look('School play');
+      assert.match(await p.innerText('.sheet .invited'), /^Dette er en invitasjon\. .* ikke i Outlook\.$/);
+      await p.click('.sheet .kill');
+      assert.match(await toast(), /takke nei, må det gjøres i Outlook\./);
+      await p.click('#toast button');
+      await until(async () => (await view()).events.some((e) => e.event === 'inv'));
+      lang = 'en';
+      if (screen === 'wall') {
+        await p.reload();
+        await p.waitForSelector('button:has-text("School play")');
+        const from = await p.locator('button:has-text("School play")').first().boundingBox(), to = await p.locator(`[data-drop="${add(d, new Date(d).getUTCDay() === 0 ? -1 : 1)}"]`).first().boundingBox(); // Sunday is the last one
+        await p.mouse.move(from.x + 20, from.y + 10);
+        await p.mouse.down();
+        await sleep(500);
+        await p.mouse.move(to.x + to.width / 2, to.y + to.height / 2, { steps: 8 });
+        await p.mouse.up();
+        await p.waitForSelector('#toast div');
+        assert.match(await toast(), /^School play moved to .* here, but not in Outlook$/);
+      }
+      await c.close();
+    }
+    const c = await context(), p = await open(c);
+    await told(c);
+    await p.evaluate(() => Family.load());
+    await until(() => p.evaluate(() => Family.view.events.some((e) => e.invited === 'google')));
+    await p.route('**/api/family/ops', (r) => r.abort());
+    await p.evaluate((day) => Family.ops([{ coll: 'events', key: 'run', split: day, to: 'mine', set: { title: 'Ours now' } }]), add(d, 1));
+    assert.deepEqual(await p.evaluate(() => Family.view.events.filter((e) => e.event === 'run' || e.event === 'mine').map((e) => [e.event, e.invited || ''])), [['run', 'google'], ['mine', ''], ['mine', '']]);
+    await c.close();
+    await edit(...['inv', 'own', 'run'].map((key) => ({ coll: 'events', key, delete: true })));
+  },
   async 'the try-it page on every screen'() {
     const c = await browser.newContext({ viewport: { width: 1500, height: 1000 } }), p = await c.newPage(), said = [];
     p.on('pageerror', (e) => said.push(e.message));

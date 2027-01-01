@@ -176,6 +176,10 @@ single event `id` and `event` are the same and `date` is `null`. `stars` is what
 Events also have their own `tz`; people, chores, lists and items their `order`; chores `from` and `until`. `UNTIL` in `rrule` is given as the last
 date on the wall clock (`UNTIL=20270309T235959`), not in UTC. A person who is gone is left out of `people` of an event, and a chore of theirs is anyone's.
 
+`invited` is there only for an event that somebody else invited the family to, and says where: `"google"` or `"outlook"`. Only that service can change it there, or decline it, and the pages say so
+in the event, when it is moved and when it is deleted. It comes from what the service said of the event when it was last read (`Syncer.invited`). When we do not know, it is not there: Apple's calendars do not tell us,
+and a calendar that is shared only to look at, or a birthday, is no invitation.
+
 ### The nights the clocks change
 
 An event is from one moment to another, and that is what counts. Its times are what the clock on the wall shows then, in its own zone:
@@ -317,7 +321,7 @@ Details that matter when changing `sync.py`:
   and it is deleted there once more. That is so with a new version as well as with the same one, and whether or not a round was cut off. We accept it: the restore took back that person's own delete, and the one here still stands. Put back once more after that, it stays.
 - More than half of over 20 events deleted at once: nothing is deleted, the account's state is `check`, and a person answers `accept` or `restore`.
 - An event moved from one linked calendar to another is not a deletion. With `mirror` false only that calendar's own events are shared.
-- A meeting the family is only invited to cannot be changed in the service. An edit of it here stays on the wall, and `problem` says so.
+- A meeting the family is only invited to cannot be changed in the service. An edit of it here stays on the wall, and `problem` says so, as does the event itself (`invited`, What the pages read).
 - An event that cannot be handled, even through a fault of ours, is set aside, counted in `problem` and tried again after 6 hours. The others go on.
 - An event that is copied in a service, our key and all, is an event of its own: the copy has another UID. So is a copy of the copy, also when the first event is long gone.
 - **A calendar file is valid by RFC 5545**, whatever was in it before. An event without a length has no `DTEND`, since that must be later than `DTSTART` (3.8.2.2, 3.6.1). A series whose first time the clocks skip can have both at the same moment; it says

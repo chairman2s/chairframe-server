@@ -1,6 +1,6 @@
 """What the pages read (docs/family.md, What the pages read; docs/family-more.md).
 
-View(store, clock, accounts, feeds, weather)
+View(store, clock, accounts, feeds, weather, invited)
     .read(first, last) -> dict      `last` is not in it
     .search(words) -> dict
 """
@@ -39,8 +39,9 @@ class View:
         accounts: Callable[[], list[dict[str, Any]]] = lambda: [],
         feeds: Feeds | None = None,
         weather: Weather | None = None,
+        invited: Callable[[], dict[str, str]] = dict,
     ) -> None:
-        self._store, self._clock, self._accounts = store, clock, accounts
+        self._store, self._clock, self._accounts, self._invited = store, clock, accounts, invited
         self._feeds, self._weather = feeds, weather
         self._lock = threading.Lock()
         self._rev, self._tz = 0, ""  # what is below was made for these
@@ -59,6 +60,13 @@ class View:
         return datetime.fromtimestamp(self._clock(), tz).replace(tzinfo=None)
 
     def read(self, first: date, last: date) -> dict[str, Any]:
+        out = self._read(first, last)
+        # After the events, so that none is here before it is known to be one
+        invited = self._invited()
+        out["events"] = [e | {"invited": invited[e["event"]]} if e["event"] in invited else e for e in out["events"]]
+        return out
+
+    def _read(self, first: date, last: date) -> dict[str, Any]:
         store = self._store
         accounts = self._accounts()  # may wait for the sync: not with the store locked
         with self._lock, store.reading():

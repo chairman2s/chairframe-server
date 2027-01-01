@@ -30,12 +30,12 @@
   F.closeTop = function () { if (!stack.length) return false; stack[stack.length - 1].close(); return true; };
 
   var toastTimer;
-  F.toast = function (text, undo) {
+  F.toast = function (text, undo, long) {
     var box = document.getElementById("toast");
     clearTimeout(toastTimer);
     box.innerHTML = "";
     box.appendChild(h("div", { role: "status" }, h("span", null, text), undo ? h("button", { "data-nav": "1", onclick: function () { box.innerHTML = ""; undo(); } }, t("undo")) : null));
-    toastTimer = setTimeout(function () { box.innerHTML = ""; }, undo ? 8000 : 4000);
+    toastTimer = setTimeout(function () { box.innerHTML = ""; }, undo || long ? 8000 : 4000);
   };
 
   function field(label, input) { return h("label.field", null, h("span", null, label), input); }
@@ -93,6 +93,8 @@
   }
   function until(rule) { var m = /UNTIL=(\d{4})(\d\d)(\d\d)/.exec(rule || ""); return m ? m[1] + "-" + m[2] + "-" + m[3] : ""; }
 
+  /* Somebody else's invitation: only its own service can change or answer it. */
+  F.invitation = function (e) { return e && e.invited ? h("p.source.invited", null, icon("link"), h("span", null, t("invited", { x: F.service(e.invited) }))) : null; };
   /* old: an occurrence from the view, or null for a new event on day d. seed: fields to begin with. */
   F.editEvent = function (old, d, seed) {
     if (old && old.feed) return F.feedEvent(old);
@@ -166,7 +168,7 @@
       F.change(old, diff, function () { sheet.close(); });
     }
     var sheet = F.sheet(old ? t("edit_event") : t("new_event"), [
-      field(t("what"), title), h("div.field", null, h("span", null, t("who")), picker(chosen, true)),
+      F.invitation(old), field(t("what"), title), h("div.field", null, h("span", null, t("who")), picker(chosen, true)),
       sw(t("all_day"), allDay, function (on) { allDay = on; bells.redo(on); layout(); }),
       field(t("day"), day1), times, day2Row, h("div.two", null, field(t("repeat"), rep), stopRow), h("div.field", null, h("span", null, t("remind")), bells), field(t("place"), place), field(t("notes"), notes), sw(t("countdown"), counting, function (on) { counting = on; }), wrong
     ], [old ? kill(function () { F.removeEvent(old, function () { sheet.close(); }); }) : null, save(store)], { focus: old ? null : "#ev-title" });
@@ -209,7 +211,7 @@
     }
   };
   F.removeEvent = function (e, done) {
-    function gone() { if (done) done(); F.toast(t("deleted", { t: e.title }), F.undoDelete ? undo : null); }
+    function gone() { if (done) done(); F.toast(t(e.invited ? "deleted_invited" : "deleted", { t: e.title, x: F.service(e.invited) }), F.undoDelete ? undo : null, !!e.invited); }
     var undo;
     if (!e.repeats) {
       F.ops([{ coll: "events", key: e.event, "delete": true }]);
@@ -530,7 +532,7 @@
     if (n && ev.type !== "touchcancel") {
       var len = g.e.all_day ? 10 : 16;
       F.change(g.e, { start: (F.add(F.day(g.e.start), n) + g.e.start.slice(10)).slice(0, len), end: (F.add(F.day(g.e.end), n) + g.e.end.slice(10)).slice(0, len) }, function () {
-        F.toast(t("moved", { t: g.e.title, d: F.mid(to) }));
+        F.toast(t(g.e.invited ? "moved_invited" : "moved", { t: g.e.title, d: F.mid(to), x: F.service(g.e.invited) }));
       });
     } else F.draw();
   }

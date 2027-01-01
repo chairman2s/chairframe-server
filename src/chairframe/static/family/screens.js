@@ -88,7 +88,7 @@
   }
   function detail(e) {
     var names = F.people(F.owners(e)).map(function (p) { return p.name; }).join(", ");
-    F.sheet(e.title, [h("p.tvbig", null, F.long(F.day(e.start)) + ", " + F.when(e).toLowerCase()), names ? h("p.tvbig", null, names) : null, e.location ? h("p.tvbig", null, e.location) : null, e.notes ? h("p.tvbig", null, e.notes) : null, e.feed ? h("p.tvbig.source", null, icon("link"), t("from_feed", { name: (F.feed(e.feed) || { name: t("by_link") }).name })) : null],
+    F.sheet(e.title, [h("p.tvbig", null, F.long(F.day(e.start)) + ", " + F.when(e).toLowerCase()), names ? h("p.tvbig", null, names) : null, e.location ? h("p.tvbig", null, e.location) : null, e.notes ? h("p.tvbig", null, e.notes) : null, e.feed ? h("p.tvbig.source", null, icon("link"), t("from_feed", { name: (F.feed(e.feed) || { name: t("by_link") }).name })) : null, F.invitation(e)],
       [h("button.act.main", { "data-nav": "1", onclick: function () { F.closeTop(); } }, t("close"))]);
   }
   F.tvKey = function (code) { // left and right move the day; true: taken
