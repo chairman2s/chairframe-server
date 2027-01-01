@@ -21,6 +21,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
+from email.utils import format_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlsplit
@@ -298,7 +299,12 @@ class FakeGoogle:
         if kind == "timeout_after":
             raise TimeoutError
         data = b"" if out is None else json.dumps(out).encode()
-        return status, {"Content-Type": "application/json; charset=UTF-8"}, data
+        now = datetime.fromtimestamp(self.now(), UTC)
+        return (
+            status,
+            {"Content-Type": "application/json; charset=UTF-8", "Date": format_datetime(now, usegmt=True)},
+            data,
+        )
 
     def _api(
         self, method: str, path: str, query: list[tuple[str, str]], headers: dict[str, str], body: bytes
@@ -942,6 +948,7 @@ class Person:
         last = _at(start) - timedelta(days=1 if "date" in start else 0, seconds=0 if "date" in start else 1)
         until = f"{last:%Y%m%d}" if "date" in start else f"{last:%Y%m%dT%H%M%SZ}"
         rules = [re.sub(r";(UNTIL|COUNT)=\w+", "", r) + f";UNTIL={until}" for r in m["recurrence"] if "RRULE" in r]
+        rules += [r for r in m["recurrence"] if "RRULE" not in r]  # a date that is left out (EXDATE) stays so
         later = [x for x in self.g._exceptions(self.cal, m) if _at(x["originalStartTime"]) >= _at(start)]
         self.g._store(self.cal, {**m, "recurrence": rules})
         self.g._store(self.cal, rest)

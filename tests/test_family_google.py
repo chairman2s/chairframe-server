@@ -45,9 +45,10 @@ class Token:
 
 
 def link(fake, calendar="primary", tokens=None):
-    return g.GoogleCalendar(
-        tokens or Token(), calendar, client=httpx.Client(transport=fake.transport()), sleep=lambda _: None
-    )
+    client = httpx.Client(transport=fake.transport())
+    cal = g.GoogleCalendar(tokens or Token(), calendar, client=client, sleep=lambda _: None)
+    cal.server_clock.now = lambda: fake.clock()
+    return cal
 
 
 @pytest.fixture(params=MODES)
@@ -383,7 +384,7 @@ def test_a_series_moved_in_google_keeps_its_changed_dates(known, lost):
         one.fault = None
     (now,) = cal.changes(token).items
     assert same(now.series, meant) and see(one) == shown(meant)
-    assert now.updated == pytest.approx(2_000_000_000 + one.skew, abs=5), "when the person did it, not we"
+    assert now.updated == pytest.approx(2_000_000_000, abs=5), "when the person did it, not we"
     assert now.etag == cal.get(made.remote_id).etag
     requests = len([m for m, _ in one.requests if m != "GET"])
     assert same(link(one).changes(None).items[0].series, meant)

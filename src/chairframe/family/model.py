@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
 from typing import Any, Protocol
 
 
@@ -25,6 +26,28 @@ def undone(method: str, status: int = 0) -> bool:
 def may_have_acted(method: str, status: int = 0) -> bool:
     """Whether a request changed something there, or may have. `status`: 0 without an answer."""
     return not undone(method, status) and not (400 <= status < 500 and status != 408)
+
+
+@dataclass(slots=True)
+class ServerClock:
+    """Which of two edits is the newer: told by our clock. A service tells its own in the `Date` of its answers."""
+
+    now: Callable[[], float]
+    ahead: float = 0.0  # how far ours is ahead of theirs
+    at: float = 0.0  # theirs, as the last answer had it
+
+    def heard(self, date: str | None) -> None:
+        try:
+            there = parsedate_to_datetime(date or "").timestamp()
+        except (ValueError, TypeError):
+            there = 0.0
+        if there and abs((ahead := round(self.now() - there)) - self.ahead) > 2:  # whole seconds, and it was on its way
+            self.ahead = float(ahead)
+        self.at = there or self.now() - self.ahead
+
+    def ours(self, at: float) -> float:
+        """A time of theirs by our clock. 0 stays 0: nobody knows."""
+        return at + self.ahead if at else 0.0
 
 
 class Denied(Exception):
@@ -73,7 +96,7 @@ class Remote:
     etag: str = ""
     key: str | None = None  # ours, when it carries one
     uid: str = ""  # the iCalendar UID, the same in every service that got the same invitation
-    updated: float = 0.0  # Unix seconds, by the service's clock
+    updated: float = 0.0  # Unix seconds, by the service's clock: the last change of any part
     deleted: bool = False
     series: Series | None = None
     raw: Any = None  # as the service gave it, for writing back what we do not understand
@@ -83,8 +106,25 @@ class Remote:
     # Dates of which the service shows nothing: what `series` has of them is what we meant to write. Who
     # has read the event since we were cut off, and seen a person's change there, knows better
     unseen: tuple[str, ...] = ()
+    # The parts (whose.PARTS) of which a date that somebody saves can keep a copy of what its series said until then.
+    # What it shows of just that, nobody gave it (whose.follows)
+    copies: Collection[str] = ()
+    # (`raw` of the last reading): the dates that somebody saved since then, and well after their series was changed.
+    # None: the service cannot tell
+    later: Callable[[Any], Collection[str]] | None = field(default=None, compare=False)
+    # `updated` of each part, where the service tells: "" is the series itself, the others are dates. 0: only ours.
+    # The answer to a write may know it less well than the next reading
+    times: Mapping[str, float] = field(default_factory=dict, compare=False)
+    # (series, date or "" for the series itself, `raw` of the last reading): whether our last write of that part was
+    # this one and has arrived since then. What is different now was said after it, whatever the clocks say. None: the
+    # service cannot tell
+    over: Callable[[Series, str, Any], bool] | None = field(default=None, compare=False)
     # The revision of the hub when this was asked for (sync.py sets it). None: not a reading of its own
     asked: int | None = field(default=None, compare=False)
+
+    def at(self, unit: str = "") -> float:
+        """When a part was changed there, at the latest. `unit`: as in sync.units."""
+        return self.times.get(unit[2:] if unit.startswith("o:") else "", self.updated)
 
 
 @dataclass(slots=True)
@@ -106,7 +146,9 @@ class Service(Protocol):
     ours has just taken the dates from its series. Called before they go there. The dates' own values, as in `Series`.
     `recall`(id, series, dates): the series, where these dates are as we last saw them there, if we did after a change
     of ours was cut off. Asked before the rest of that change is done: what a person did there meanwhile is known.
-    `asleep`(id): what dates have here that the series of the event does not have now, for when it has them again there.
+    `asleep`(id, zone): what dates have here that the series of the event does not have now, for when it has them again
+    there, on the clocks of that zone.
+    `server_clock`: gets our clock as its `now`.
     `deletes`(): what was to be read before a delete has been, and the next request deletes the event.
 
     Set before `changes`:
@@ -118,6 +160,7 @@ class Service(Protocol):
     # Set when a request that changes something was done, or may have been. Who calls `update` clears it before: a
     # change that was refused as a whole can then be told from what is found there later.
     acted: bool
+    server_clock: ServerClock
     # What `update` has written for certain, also when it ends with an error: dates with their contents, and "" once the
     # series is written. Empty when `update` begins. Should one of these be as it was before, a person has put it back.
     arrived: dict[str, Any]
@@ -132,7 +175,7 @@ class Service(Protocol):
     still: Callable[[str], None] | None
     seen: Callable[[Remote], None] | None
     found: Callable[[str, dict[str, Any], str, float], None] | None
-    asleep: Callable[[str], dict[str, dict[str, Any]]] | None
+    asleep: Callable[[str, str], dict[str, dict[str, Any]]] | None
     recall: Callable[[str, Series, tuple[str, ...]], Series] | None
 
     def changes(self, token: str | None) -> Changes: ...

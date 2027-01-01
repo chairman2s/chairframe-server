@@ -51,6 +51,10 @@ edit twice never makes two records. Unknown fields are kept. Times are the house
 **An override is known by the date the occurrence had in the pattern, in the event's own time zone**, not by its time. Rules are daily or coarser,
 so a day holds at most one occurrence (and `BYWEEKNO` is not supported), and moving the whole series to another time of day leaves every single-date change
 in place. An override whose date the pattern no longer has is dormant: kept, not shown, not synced.
+Its hours are on the clocks of the event's `tz`; in a series of whole days, which has none, on those of the household. **When a series gets another zone, or
+becomes one of whole days, or of hours, the hours of its dates are written anew and stay at their moment**, also those of dormant ones and of dates that go
+along in a split; so they do in a series of whole days when the household gets another zone. That is no edit of the date: its field keeps its time. Hours go
+from one zone to another in one place only, `recur.rezoned`: here, in the merge of two calendars, and for times said in the household's zone.
 
 ## Edits
 
@@ -196,10 +200,10 @@ Each linked calendar holds the whole family calendar (`mirror`), or only shares 
 service is merged with the hub, never with another service.
 
 - **A three-way merge.** For each event in each linked calendar the server keeps the *shadow*: what both sides agreed on last.
-  Field by field: changed on one side only → that side; on both → the hub's value if it was changed after the service's `updated` time, else the service's.
+  Field by field: changed on one side only → that side; on both → the hub's value if it was changed after the service's `updated` time, else the service's. That time is asked for the series and for each date by itself (`Remote.at`), where the service tells: a new name of the series does not make an older edit of a date newer, nor does what we only put right there.
   An end of a series that was moved without a date coming or going does not count against a real change of the other side. That is also so when it was said in another way
   ("2 times" became "until 8 May") and the other side moved the series: its dates are other ones then, and it keeps the end that it had.
-  **The time of a single date** is compared as a moment, in the zone that the merged series gets. Who gives a series another zone has said nothing of a date that stays at its moment, or at its time on the clock.
+  **The time of a single date** is compared as a moment, in the zone that the merged series gets. Who gives a series another zone has said nothing of a date that stays at its moment, or at its time on the clock. A series of whole days counts as one in the household's zone there.
 - **Never doubled.** The event's key travels with it (Google: the event id and `extendedProperties.private`; Graph: `transactionId` and an extended property;
   CalDAV: the UID and file name). A create whose answer was lost finds itself again. An event that was deleted there is remembered for 400 days (`sync_past`): put back, it is the same event here,
   and one we made in its place goes. Events with the same iCalendar UID are one.
@@ -225,7 +229,10 @@ class Service(Protocol):
 # Series: the canonical form both sides are compared in.
 #   fields: title, start, end, all_day, tz, location, notes, rrule
 #   overrides: {"2026-12-29": {"cancelled": True} | {any of title, start, end, location, notes}}
-# Remote: remote_id, etag, key | None, uid, updated (Unix seconds), deleted, series | None, raw (kept as is)
+# Service.server_clock: what the service's clock is ahead of ours, heard from the `Date` of its answers; its times are ours by that
+# Remote: remote_id, etag, key | None, uid, updated (Unix seconds), deleted, series | None, raw (kept as is),
+#   times: updated of the series ("") and of each date; copies: the parts of a date that can be a copy of what its series said;
+#   later(raw), over(series, day, raw): see model.py
 ```
 
 `raw` lets an adapter write back what it does not understand (alarms, guests, attachments) unchanged.
@@ -280,6 +287,9 @@ Details that matter when changing `sync.py`:
   Times are compared as moments, whatever zone they are written in; notes without their empty lines. Being cancelled, or put back, is a person's act, and what they give a date as they put it back is one too.
   Only a person's change counts when both sides differ: an edit beats a cancel, but a date that Google gave the new title of its series, or that lost its old one, is no edit, and stays cancelled. When an edit does put a date back, it has the edit, and of what people here gave it before they cancelled it what the other side had not heard of.
   When our change of a series has arrived and its dates have not, what the hub had is moved on for those that only went along with their series (`_partly`), or they would look like edits of a person here in the next round. Such a date is still to be written: as long as the change is under way (`pending`), it is not taken for the service's own way of writing ours (`_agree`). tests/test_family_whose.py has a table of every combination.
+- **A date goes with its series in what it only shows because the series said so.** One rule (`follows` in `whose.py`), for every service and whoever changed the series: a part of a date that had nothing of its own in our last reading, and shows exactly what the series said just before, is nobody's;
+  only another value is a person's. So a series that somebody renames in Google or Outlook has its new name on its changed dates too, here and, by our next write, there. The sync asks it of each reading (`_as_meant`), with what the series said in the last reading, in what we are sending (`intents`), and before the changes of ours since the last reading (`sync_links.before`), also after a restart. Until such a date is written there, `sr` has what it shows and `sh` what the hub has (as in `_partly`).
+  It holds from a change of the series until our first reading after it: who changes a date after that has seen the new name, so an old one is then the date's own (`sync_links.before` is empty from there on). A date that somebody changes twice before we read has the time of the second, so that it is newer than its series says nothing of its old name. Unless there is nothing else that is new on it: a date that was saved more than five seconds after its series (`Remote.later`), and shows nothing new but what the series said before, was given just that. Only Google tells when a date was saved; Outlook has one time for a series and its dates. So two things are not heard: who gives a date the old value together with something else before we have read either, and in Outlook who gives it the old name alone. Apple's events are one file, written at once, and need none of this. What the rule takes off a date is no edit, and keeps no event that somebody deletes.
 - **No date is cancelled anywhere unless a reading shows that a person cancelled exactly that date.** What a service cancels or drops with a move of the series, what we took out ourselves, and what cannot be told, stays or comes back.
   Two things see to it. The adapter leaves out of its reading what is not a person's cancel (`Remote.unseen` for what the service dropped, `cfx` and `cfa` in family-google.md for what we took out). And all that a calendar says comes into the hub through `_Run._edit`, which cancels only the dates that this reading shows cancelled and the one before did not (`cancelled_there` in `whose.py`). Any other is left as it is, with an error in the log.
 - **Another zone for a single event that still begins and ends when it did** is no new time: it does not keep an event that somebody deletes, and it does not beat a move of it (`only_zone`).

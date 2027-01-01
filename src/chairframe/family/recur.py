@@ -9,7 +9,7 @@ parse(rrule)                                            check a rule; raises Bad
 occurs_on(series, date), dates(series, first, last)     the pattern, without single-date changes
 end_before(rrule, start, date, tz), rest_from(...)      the two halves of "this and all later dates"
 moved(rrule, start, old, new)                           the series after one of its dates was moved to another day
-convert(text, from_tz, to_tz)                           a local time in another zone
+rezoned(own, old, new)                                  the hours of a date on the clocks of another zone
 moments(start, end, tz, second)                         when it really begins and ends; twice(at, tz)
 Expanded(fields, overrides, zone).window(a, b)          what a page shows; .near(day): the next one, else the last
 
@@ -52,14 +52,6 @@ def zone(name: str) -> ZoneInfo:
         return ZoneInfo(name)
     except Exception:  # not found, a folder, not a zone file
         raise ValueError(f"no such time zone: {name}") from None
-
-
-def local(dt: datetime, from_tz: str, to_tz: str) -> datetime:
-    """A wall-clock time in another zone. A time the clocks skip moves forward by what they skip, also when both zones
-    are the same; of a time that comes twice it is the first."""
-    if not from_tz or not to_tz:
-        return dt
-    return dt.replace(tzinfo=zone(from_tz)).astimezone(UTC).astimezone(zone(to_tz)).replace(tzinfo=None, fold=0)
 
 
 def _jump(at: datetime, tz: str) -> timedelta:
@@ -109,21 +101,21 @@ def second(start: str, end: str, tz: str, said: Collection[str] = ()) -> list[st
     return out
 
 
-def convert(text: str, from_tz: str, to_tz: str) -> str:
-    """The same for `YYYY-MM-DDTHH:MM`; a date stays as it is."""
-    if len(text) == 10 or from_tz == to_tz:
-        return text
-    return show(local(datetime.fromisoformat(text), from_tz, to_tz), False)
-
-
-def convert_exactly(text: str, from_tz: str, to_tz: str, second: bool = False) -> tuple[str, bool]:
-    """The same, and whether it is the second of two there."""
-    if len(text) == 10:
-        return text, False
-    at = datetime.fromisoformat(text)
-    again = second and _jump(at, from_tz) < timedelta()
-    there = _utc(at, from_tz, again).astimezone(zone(to_tz))
-    return show(there.replace(tzinfo=None, fold=0), False), bool(there.fold)
+def rezoned(own: Mapping[str, Any], old: str, new: str) -> dict[str, Any]:
+    """What a date has of its own, its `start`, `end` and `second` on the clocks of the zone `old`, on those of `new`:
+    the same moments. The only place where hours go from one zone to another, as they do when a series gets another one.
+    In a series of whole days they are on the clocks of the home, and whoever calls says so; a whole day stays a day."""
+    if not old or not new or old == new or not any(len(own.get(k) or "") > 10 for k in ("start", "end")):
+        return dict(own)
+    out, second = {k: v for k, v in own.items() if k != "second"}, []
+    for k in ("start", "end"):
+        if len(text := own.get(k) or "") > 10:
+            at = datetime.fromisoformat(text)
+            again = k in (own.get("second") or ()) and _jump(at, old) < timedelta()
+            there = _utc(at, old, again).astimezone(zone(new))
+            out[k] = show(there.replace(tzinfo=None, fold=0), False)
+            second += [k] if there.fold else []
+    return out | ({"second": second} if second else {})
 
 
 def show(dt: datetime, all_day: bool) -> str:

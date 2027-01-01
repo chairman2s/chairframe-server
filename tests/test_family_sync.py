@@ -15,7 +15,7 @@ import pytest
 from family_fakes.caldav_fake import FakeDav, ics
 
 from chairframe.family import ical
-from chairframe.family.model import Series
+from chairframe.family.model import Series, ServerClock
 from chairframe.family.series import canon
 from chairframe.family.store import Store
 from chairframe.family.sync import Report, Syncer, merge, units
@@ -1269,6 +1269,8 @@ def test_asked_to_wait_it_waits_longer(house: House, ask: float | None) -> None:
     _, a = house.link()
 
     class Busy:
+        server_clock = ServerClock(house.clock)
+
         def changes(self, token: str | None) -> Any:
             raise ServiceDown("Slow down", 60.0 if ask is None else ask)
 
@@ -1588,7 +1590,7 @@ def test_the_end_said_another_way_does_not_hold_for_a_series_that_moved(house: H
             for now, updated in ((1.0, 2.0), (2.0, 1.0)):
                 # What is as it was here was not said here either
                 at = lambda f, _, now=now, hub=hub, was=was: now if units(hub).get(f) != units(was).get(f) else 0.0  # noqa: E731
-                got = merge(hub, there, units(was), units(was), at, updated)
+                got = merge(hub, there, units(was), units(was), at, lambda _, updated=updated: updated)
                 assert got["when"] == units(moved)["when"]
                 assert got["rrule"] == (base.rrule if kept else rule)
 
@@ -1601,6 +1603,6 @@ def test_a_series_is_all_day_now_and_its_date_has_a_time_on_both_sides(swapped: 
     theirs = replace(whole, overrides={"2027-05-08": {"start": "2027-05-08T03:00", "end": "2027-05-08T04:00"}})
     ours = replace(base, overrides={"2027-05-08": timed})
     hub, there = (theirs, ours) if swapped else (ours, theirs)
-    got = merge(hub, there, units(base), units(base), lambda *_: 1.0, 2.0)
+    got = merge(hub, there, units(base), units(base), lambda *_: 1.0, lambda _: 2.0, home=HOME)
     assert got["when"] == units(whole)["when"]
     assert got["o:2027-05-08"]["start"] in ("2027-05-08T12:00", "2027-05-08T03:00")

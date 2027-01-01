@@ -241,7 +241,7 @@ def test_somebody_ends_a_series_in_outlook_while_we_bring_a_date_back(tmp_path: 
 def test_somebody_gives_a_series_in_outlook_a_text_while_we_bring_a_date_back(
     tmp_path: Path, field: str, nth: int
 ) -> None:
-    """Outlook shows the old text on a date of its own from then on, and it is not we who left it there."""
+    """Outlook shows the old text on a date with something of its own from then on. Nobody gave it that text."""
     own = {"title": {"location": "Its"}}.get(field, {"title": "#1 Its"})
     h = Home(tmp_path, "")
     h.say("events", "wall.1", set={**WEEKLY, "location": "Old", "notes": "x" * 3000})
@@ -254,8 +254,9 @@ def test_somebody_gives_a_series_in_outlook_a_text_while_we_bring_a_date_back(
     h.say("overrides", f"wall.1@{LATER}", delete=True)
     between(h, "outlook", {nth: lambda: h.change("outlook", {field: "#1 Theirs"})})
     e = h.rest()
-    old = {"title": "#1 Party", "location": "Old", "notes": "x" * 3000}[field]
-    assert (e.dates[DAY] or {})[field] == old
+    for x in (e, h.event("outlook"), h.event("google")):
+        assert (x.dates[DAY] or {})[field].strip() == "#1 Theirs"
+        assert all((x.dates[DAY] or {})[f] == v for f, v in own.items())
 
 
 def test_an_event_that_outlook_has_in_utc_keeps_its_zone_here(tmp_path: Path) -> None:
@@ -1256,6 +1257,65 @@ def test_a_date_is_put_back_in_google_with_a_name_that_its_series_once_had(tmp_p
     assert not does and (e.dates[DAY] or {})["title"] == "#1 Once"
 
 
+@pytest.mark.parametrize(("rewrites", "zone"), [(x, False) for _, x in GOOGLE] + [("moved", True), ("local", True)])
+def test_a_date_is_put_back_in_google_as_we_put_it_back(tmp_path: Path, rewrites: str, zone: bool) -> None:
+    """Its series had been without it, and here it had lost its name since. There it has the name that we once gave it:
+    that is what they put back. Its hour is the one that the series had until then, and goes with the series."""
+    h = Home(tmp_path, rewrites)
+    h.say("events", "wall.1", set=WEEKLY)
+    h.date(set={"title": "#1 Its"})
+    h.rest()
+    again = rule_there(h, "google", "20271122")
+    h.say("events", "wall.1", set={"rrule": SHORT})
+    h.date(delete=True)
+    h.rest()
+    h.house.now += 600
+    set_there(h, "google", again | {"tz": "Europe/London"} if zone else again)
+    p = h.house.people["google"]
+
+    def back() -> None:
+        e = h.event("google")
+        assert e.dates[DAY] is None
+        p.told([e.id], lambda: p.uncancel(e, DAY))
+
+    way = h.house.ways["google"]
+    give, does = way.give, [back]
+
+    def amid(request: Any) -> Any:
+        if request.method == "PATCH" and does and b'"confirmed"' in request.content:
+            h.house.now += 5
+            does.pop()()
+            h.house.now += 1
+        return give(request)
+
+    way.give = amid
+    h.house.settle()
+    assert not does
+    for x in (fs.read_hub(h.house.store, "wall.1"), h.event("google")):
+        assert (x.dates[DAY] or {})["title"] == "#1 Its"
+
+
+@pytest.mark.parametrize("rewrites", ["kept", "moved", "local"])
+def test_a_date_is_named_in_google_before_our_move_and_gets_an_hour_after_it(tmp_path: Path, rewrites: str) -> None:
+    """Google can leave the first at the old time of the series. The second is not all that they said."""
+    h = Home(tmp_path, rewrites)
+    h.say("events", "wall.1", set=WEEKLY)
+    h.date(set={"notes": "its"})
+    h.rest()
+    h.house.now += 600
+    h.say("events", "wall.1", set={"start": "2027-11-01T18:15", "end": "2027-11-01T18:45"})
+    hour = {"start": f"{DAY}T20:00", "end": f"{DAY}T20:30"}
+    does: dict[int, Callable[[], None]] = {
+        1: lambda: h.change_date("google", {"title": "#1 Theirs", "location": "Hall"}),
+        2: lambda: h.change_date("google", hour),
+    }
+    between(h, "google", does)
+    e = h.rest()
+    assert not does
+    own = e.dates[DAY] or {}
+    assert own == {**own, **hour, "title": "#1 Theirs", "location": "Hall", "notes": "its"}
+
+
 @pytest.mark.parametrize("changed", ["hours", "longer", "whole days", "notes"])
 @pytest.mark.parametrize("sibling", [False, True])
 @pytest.mark.parametrize("renamed", [False, True])
@@ -1560,3 +1620,706 @@ def test_a_date_is_cancelled_in_google_once_we_have_seen_it_alive_after_our_chan
     h.house.settle()
     e = fs.read_hub(h.house.store, "wall.1")
     assert not does and e.dates[DAY] is None and e.end == "2027-11-01T18:15"
+
+
+@pytest.mark.parametrize("hours", [{}, {"start": f"{DAY}T07:30", "end": f"{DAY}T08:30"}], ids=["", "own hours"])
+@pytest.mark.parametrize("more", [AT, {"start": "2027-11-01T20:00", "end": "2027-11-01T21:00"}], ids=["", "and moves"])
+@pytest.mark.parametrize("rewrites", ["kept", "moved", "local"])
+def test_somebody_renames_a_series_in_google_that_leaves_its_dates_as_they_were(
+    tmp_path: Path, rewrites: str, more: dict[str, str], hours: dict[str, str]
+) -> None:
+    """Nobody gave the changed date the old name of its series: it goes along, also there, and also when somebody
+    changes something else of the date a minute later, before we have read either."""
+    h = Home(tmp_path, rewrites)
+    h.say("events", "wall.1", set=WEEKLY)
+    h.date(set={"location": "Hall", **hours})
+    h.rest()
+    h.house.now += 600
+    h.change("google", {"title": "#1 Theirs", "tz": "Europe/Oslo", "rule": h.event("google").rule} | more)
+    e = h.rest()
+    for x in (e, h.event("google"), h.event("outlook"), h.event("apple")):
+        assert x.title == "#1 Theirs" and (x.dates[DAY] or {})["title"] == "#1 Theirs"
+        assert (x.dates[DAY] or {})["location"] == "Hall"
+    h.house.now += 600
+    h.change("google", {"title": "#1 Third"})
+    h.house.now += 60
+    p, e = h.house.people["google"], h.event("google")
+    p.change_date(e, DAY, e.dates[DAY] | {"title": "#1 Theirs", "location": "Club"})
+    h.house.settle()
+    date = fs.read_hub(h.house.store, "wall.1").dates[DAY] or {}
+    assert (date["title"], date["location"]) == ("#1 Third", "Club")
+
+
+@pytest.mark.parametrize("again", [False, True])
+@pytest.mark.parametrize("asked", ["read again", "not read again"])
+@pytest.mark.parametrize("rewrites", ["kept", "moved", "local"])
+def test_a_date_gets_the_new_name_of_its_series_though_google_was_away_for_a_moment(
+    tmp_path: Path, rewrites: str, asked: str, again: bool
+) -> None:
+    h = Home(tmp_path, rewrites)
+    h.say("events", "wall.1", set=WEEKLY)
+    h.rest()
+    h.house.now += 600
+    h.change_date("google", {"location": "Hall"})
+    h.rest()
+    h.house.now += 600
+    h.change("google", {"title": "#1 Theirs"})
+    way = h.house.ways["google"]
+    way.plan = lambda request: "503" if request.method == "PATCH" else ""
+    h.house.safely(h.house.step, "google")
+    way.plan = lambda request: ""
+    h.house.now += 60
+    if asked == "read again":
+        h.change("google", {"notes": "Theirs"})
+    if again:
+        h.change("google", {"title": "#1 Once more"})
+    e = h.rest()
+    for x in (e, h.event("google")):
+        own = x.dates[DAY] or {}
+        assert (own["title"], own["location"]) == ("#1 Once more" if again else "#1 Theirs", "Hall")
+
+
+@pytest.mark.parametrize("rewrites", ["kept", "moved", "local"])
+def test_a_series_that_was_renamed_in_google_is_deleted_there_before_its_date_has_the_name(
+    tmp_path: Path, rewrites: str
+) -> None:
+    """What we are about to write there is no edit that the delete could lose to."""
+    h = Home(tmp_path, rewrites)
+    h.say("events", "wall.1", set=WEEKLY)
+    h.rest()
+    h.house.now += 600
+    h.change_date("google", {"location": "Hall"})
+    h.house.now += 60
+    h.change("google", {"title": "#1 Theirs"})
+    way = h.house.ways["google"]
+    way.plan = lambda request: "503" if request.method == "PATCH" else ""
+    h.house.safely(h.house.step, "google")
+    assert fs.read_hub(h.house.store, "wall.1").title == "#1 Theirs"
+    way.plan = lambda request: ""
+    h.house.now += 60
+    p, e = h.house.people["google"], h.event("google")
+    p.told([e.id], lambda: p.remove(e))
+    h.house.settle()
+    h.house.check()
+    assert not h.house.store.all("events")
+
+
+@pytest.mark.parametrize("then", ["", "renamed again", "renamed again before we look"])
+@pytest.mark.parametrize("stop", ["killed", "no answer", "not read"])
+@pytest.mark.parametrize("what", ["title", "start"])
+@pytest.mark.parametrize(("who", "rewrites"), [x for x in SERVICES if x[0] != "apple" and x[1] != "reported"])
+def test_a_date_is_saved_just_before_our_change_of_its_series_and_then_we_are_stopped(
+    tmp_path: Path, who: str, rewrites: str, what: str, stop: str, then: str
+) -> None:
+    """The date gets a copy of what the series said until then. Whoever reads it later, and whoever has changed the
+    series since, nobody gave it that."""
+    h = Home(tmp_path, rewrites)
+    h.say("events", "wall.1", set=WEEKLY)
+    h.rest()
+    h.house.now += 600
+    new = {"title": "#1 Ours"} if what == "title" else {"start": "2027-11-01T18:15", "end": "2027-11-01T18:45"}
+    h.say("events", "wall.1", set=new)
+    way, state = h.house.ways[who], [0]
+    give = way.give
+
+    def cut(request: Any) -> Any:
+        first = request.method == "PATCH" and not state[0] and (b"#1 Ours" in request.content or what == "start")
+        if first:
+            state[0] = 1
+            h.change_date(who, {"location": "Hall"})
+            h.house.now += 1
+        elif state[0] == 1 and stop == "not read":
+            state[0] = 2
+            raise httpx.ReadTimeout("no answer")
+        answer = give(request)
+        if first and stop != "not read":
+            state[0] = 2
+            if then.endswith("look"):
+                h.house.now += 1
+                h.change(who, {"title": "#1 Theirs"})
+            raise fs.Crash if stop == "killed" else httpx.ReadTimeout("no answer")
+        return answer
+
+    way.give = cut
+    h.house.safely(h.house.step, who)
+    assert state[0]
+    if then == "renamed again":
+        h.house.now += 30
+        h.change(who, {"title": "#1 Theirs"})
+    h.house.settle()
+    e = fs.read_hub(h.house.store, "wall.1")
+    for x in (e, *(h.event(w) for w in ("google", "outlook", "apple"))):
+        date = x.dates[DAY] or {}
+        assert (date["title"], date["location"]) == (x.title, "Hall")
+        assert date["start"][10:] == x.start[10:]
+
+
+@pytest.mark.parametrize("then", ["renamed again", "another zone", "a place"])
+@pytest.mark.parametrize("stamps", ["earlier", "same", "later"])
+@pytest.mark.parametrize(("who", "rewrites"), [x for x in SERVICES if x[0] != "apple" and x[1] != "reported"])
+def test_a_date_is_saved_just_before_our_change_that_arrived_and_the_series_is_changed_before_we_read(
+    tmp_path: Path, who: str, rewrites: str, stamps: str, then: str
+) -> None:
+    """We had our answer and were content. By the time we look, started anew, somebody else has changed the series."""
+    if who == "outlook" and (then == "another zone" or stamps != "same"):
+        pytest.skip("Outlook forgets its dates then, or knows no such thing")
+    h = Home(tmp_path, rewrites, stamps=stamps)
+    h.say("events", "wall.1", set={**WEEKLY, "tz": "Europe/London"})
+    h.rest()
+    h.house.now += 600
+    h.say("events", "wall.1", set={"title": "#1 Ours"})
+    does: dict[int, Callable[[], None]] = {1: lambda: h.change_date(who, {"location": "Hall"})}
+    between(h, who, does)
+    h.house.safely(h.house.step, who)
+    assert not does
+    new = {"renamed again": {"title": "#1 Theirs"}, "another zone": {"tz": "Europe/Oslo"}, "a place": {"location": "X"}}
+    h.change(who, new[then])
+    way = h.house.ways[who]
+    way.plan = lambda request: "crash"
+    with contextlib.suppress(fs.Crash):
+        h.house.safely(h.house.step, who)
+    h.house.ways[who].plan = None
+    h.house.settle()
+    e = fs.read_hub(h.house.store, "wall.1")
+    assert e.title == ("#1 Theirs" if then == "renamed again" else "#1 Ours")
+    for x in (e, *(h.event(w) for w in ("google", "outlook", "apple"))):
+        date = x.dates[DAY] or {}
+        assert (date["title"], date["location"]) == (x.title, "Hall")
+
+
+@pytest.mark.parametrize("slow", [0, 5, 3600])
+@pytest.mark.parametrize("dates", [False, True])
+@pytest.mark.parametrize("field", ["title", "location", "start"])
+def test_somebody_changes_in_google_what_we_had_just_written_there_and_had_no_answer_for(
+    tmp_path: Path, field: str, dates: bool, slow: int
+) -> None:
+    """Theirs is the last word, also when the clock here is ahead of Google's: they had ours before them."""
+    h = Home(tmp_path, "moved")
+    h.house.google.skew = -slow
+    h.say("events", "wall.1", set=WEEKLY)
+    if dates:
+        h.date(set={"notes": "its"})
+    h.rest()
+    h.house.now += 7200
+    ours = {"start": "2027-11-01T18:15", "end": "2027-11-01T18:45"} if field == "start" else {field: "#1 Ours"}
+    theirs = {"start": "2027-11-01T19:15", "end": "2027-11-01T19:45"} if field == "start" else {field: "#1 Theirs"}
+    h.say("events", "wall.1", set=ours)
+    way, did = h.house.ways["google"], []
+    give = way.give
+
+    def cut(request: Any) -> Any:
+        answer = give(request)
+        if request.method == "PATCH" and not did:
+            did.append(1)
+            h.house.now += 1
+            h.change("google", theirs)
+            raise fs.Crash
+        return answer
+
+    way.give = cut
+    h.house.safely(h.house.step, "google")
+    assert did
+    h.house.settle()
+    for x in (fs.read_hub(h.house.store, "wall.1"), h.event("google")):
+        assert getattr(x, field) == theirs[field]
+
+
+@pytest.mark.parametrize("slow", [0, 3600])
+@pytest.mark.parametrize("series", ["", "a name", "another hour"])
+@pytest.mark.parametrize("ours", ["cancelled", "named"])
+@pytest.mark.parametrize("rewrites", [x for _, x in GOOGLE])
+def test_somebody_changes_in_google_a_date_that_we_had_just_written_and_had_no_answer_for(
+    tmp_path: Path, rewrites: str, ours: str, series: str, slow: int
+) -> None:
+    """The same for a date: who finds it cancelled and puts it back has seen our cancel."""
+    h = Home(tmp_path, rewrites)
+    h.house.google.skew = -slow
+    h.say("events", "wall.1", set=WEEKLY)
+    h.rest()
+    h.house.now += 7200
+    if series:
+        own = {"title": "#1 New"} if series == "a name" else {"start": "2027-11-01T18:15", "end": "2027-11-01T18:45"}
+        h.say("events", "wall.1", set=own)
+    h.date(set={"cancelled": True} if ours == "cancelled" else {"title": "#1 Ours"})
+    way, did, p = h.house.ways["google"], [], h.house.people["google"]
+    give = way.give
+
+    def cut(request: Any) -> Any:
+        answer = give(request)
+        e = h.event("google")
+        if request.method == "PATCH" and not did and DAY in e.dates:
+            did.append(1)
+            h.house.now += 10
+            if ours == "cancelled":
+                p.told([e.id], lambda: p.uncancel(e, DAY))
+            else:
+                h.change_date("google", {"title": "#1 Theirs"})
+            raise fs.Crash
+        return answer
+
+    way.give = cut
+    h.house.safely(h.house.step, "google")
+    assert did
+    h.house.settle()
+    for x in (fs.read_hub(h.house.store, "wall.1"), h.event("google")):
+        date = x.dates.get(DAY, {})
+        assert date is not None
+        assert ours == "cancelled" or date["title"] == "#1 Theirs"
+
+
+def test_a_date_is_cancelled_here_again_after_somebody_put_it_back_in_google(tmp_path: Path) -> None:
+    """Our mark of the first cancel is still on it. The second did not arrive, and nobody has put it back after that."""
+    h = Home(tmp_path, "moved")
+    h.say("events", "wall.1", set=WEEKLY)
+    h.rest()
+    h.date(set={"cancelled": True})
+    h.rest()
+    p, e = h.house.people["google"], h.event("google")
+    p.told([e.id], lambda: p.uncancel(e, DAY))
+    h.rest()
+    h.house.now += 600
+    h.date(set={"cancelled": True})
+    way, did = h.house.ways["google"], []
+    give = way.give
+
+    def lost(request: Any) -> Any:
+        if request.method == "PATCH" and not did:
+            did.append(1)
+            raise fs.Crash
+        return give(request)
+
+    way.give = lost
+    h.house.safely(h.house.step, "google")
+    assert did
+    h.rest()
+    assert h.event("google").dates[DAY] is None
+
+
+@pytest.mark.parametrize("by", ["the same person", "us"])
+@pytest.mark.parametrize("own", [False, True])
+@pytest.mark.parametrize("field", ["title", "start"])
+@pytest.mark.parametrize(("who", "rewrites"), [x for x in SERVICES if x[0] != "apple"])
+def test_a_series_is_changed_and_one_date_put_back_to_what_it_was_before_we_read(
+    tmp_path: Path, who: str, rewrites: str, field: str, own: bool, by: str
+) -> None:
+    """All is moved by an hour, but for one date. A minute later it has nothing else that is new: it was given that."""
+    if (who, field) == ("outlook", "title"):
+        pytest.skip("Outlook has one time for a series and its dates: it can be a copy")
+    h = Home(tmp_path, rewrites)
+    h.say("events", "wall.1", set=WEEKLY)
+    if own:
+        h.date(set={"notes": "its"})
+    h.rest()
+    h.house.now += 600
+    ours = {"start": "2027-11-01T18:15", "end": "2027-11-01T18:45"} if field == "start" else {"title": "#1 New"}
+    old = {"start": f"{DAY}T17:15", "end": f"{DAY}T17:45"} if field == "start" else {"title": "#1 Party"}
+
+    if by == "us":
+        h.say("events", "wall.1", set=ours)
+        h.house.safely(h.house.step, who)
+    else:
+        h.change(
+            who,
+            ours | ({"tz": "Europe/Oslo", "rule": h.event(who).rule} if who == "google" and field == "start" else {}),
+        )
+    h.house.now += 60
+    h.change_date(who, old)
+    h.house.settle()
+    for x in (fs.read_hub(h.house.store, "wall.1"), h.event(who)):
+        date = x.dates.get(DAY) or {}
+        assert {n: date.get(n) for n in old} == old
+
+
+@pytest.mark.parametrize("stamps", ["earlier", "same", "later"])
+@pytest.mark.parametrize("field", ["title", "start"])
+@pytest.mark.parametrize(("who", "rewrites"), SERVICES)
+def test_a_date_gets_what_its_series_had_long_before(
+    tmp_path: Path, who: str, rewrites: str, field: str, stamps: str
+) -> None:
+    """We have read the series since as we made it, so nobody can have meant the old one."""
+    h = Home(tmp_path, rewrites, stamps=stamps)
+    h.say("events", "wall.1", set=WEEKLY)
+    h.rest()
+    old = {n: WEEKLY[n] for n in (("title",) if field == "title" else ("start", "end"))}
+    h.say("events", "wall.1", set={"title": "#1 Ours"} if field == "title" else {"end": "2027-11-01T19:45"})
+    for _ in range(2):
+        h.house.now += 3600
+        h.rest()
+    if field == "start":
+        old = {n: DAY + v[10:] for n, v in old.items()}
+    h.change_date(who, old)
+    h.house.settle()
+    h.house.check()
+    for x in (fs.read_hub(h.house.store, "wall.1"), h.event(who)):
+        assert {n: (x.dates[DAY] or {})[n] for n in old} == old
+
+
+@pytest.mark.parametrize("nth", [1, 2, 3, 4])
+@pytest.mark.parametrize("hours", ["known", "ours", "theirs"])
+@pytest.mark.parametrize("rewrites", ["kept", "moved", "local"])
+def test_a_series_gets_another_zone_in_google_while_we_write(
+    tmp_path: Path, rewrites: str, hours: str, nth: int
+) -> None:
+    """What we still have to write of its dates was said on the clocks of the zone before: the same moments. (Outlook
+    drops its dates itself when somebody moves a series, and in Apple's file the person says the hours anew.)"""
+    who = "google"
+    h = Home(tmp_path, rewrites)
+    h.say("events", "wall.1", set=WEEKLY)
+    at = {"start": f"{DAY}T20:00", "end": f"{DAY}T21:30"}
+    h.date(set={"notes": "its"} | (at if hours == "known" else {}))
+    h.rest()
+    h.house.now += 600
+    h.say("events", "wall.1", set={"title": "#1 Ours"})
+    new = {"start": WEEKLY["start"], "end": WEEKLY["end"], "tz": "America/New_York"}
+    does: dict[int, Callable[[], None]] = {nth: lambda: h.change(who, new)}
+    if hours == "ours":
+        h.date(set=at)
+    if hours == "theirs":
+        h.change_date(who, at)
+    between(h, who, does)
+    h.house.settle()
+    if does:
+        pytest.skip("we were done by then")
+    for x in (fs.read_hub(h.house.store, "wall.1"), h.event(who)):
+        assert x.tz == "America/New_York"
+        assert x.dates[DAY]["start"] == f"{DAY}T14:00"
+
+
+@pytest.mark.parametrize("part", ["the series", "a date"])
+@pytest.mark.parametrize("rewrites", [x for _, x in GOOGLE])
+def test_an_edit_of_another_part_in_google_does_not_make_an_older_one_newer(
+    tmp_path: Path, rewrites: str, part: str
+) -> None:
+    """Somebody there, then somebody here, and then somebody there says something of another part: a date of the series,
+    or the series of that date. Google tells when each of them was."""
+    h = Home(tmp_path, rewrites)
+    h.say("events", "wall.1", set=WEEKLY)
+    h.date(set={"title": "#1 Its"})
+    h.say("overrides", f"wall.1@{LATER}", set={"title": "#1 Later"})
+    h.rest()
+    h.house.now += 600
+    p, e = h.house.people["google"], h.event("google")  # not `told`, which gives a colour to the series at times
+    if part == "the series":
+        p.change(e, {"location": "Theirs"})
+    else:
+        p.change_date(e, DAY, e.dates[DAY] | {"location": "Theirs"})
+    h.house.now += 60
+    if part == "the series":
+        h.say("events", "wall.1", set={"location": "Ours"})
+    else:
+        h.date(set={"location": "Ours"})
+    p.change_date(e, LATER, e.dates[LATER] | {"location": "more"})
+    h.house.settle()
+    for x in (fs.read_hub(h.house.store, "wall.1"), *(h.event(w) for w in ("google", "outlook", "apple"))):
+        assert (x.location if part == "the series" else x.dates[DAY]["location"]) == "Ours"
+        assert x.dates[LATER]["location"] == "more"
+
+
+@pytest.mark.parametrize("stop", range(1, 8))
+@pytest.mark.parametrize("touched", [False, True], ids=["", "and a date is changed meanwhile"])
+@pytest.mark.parametrize("rewrites", ["kept", "moved", "local"])
+def test_what_we_put_right_in_google_does_not_make_an_older_edit_newer(
+    tmp_path: Path, rewrites: str, touched: bool, stop: int
+) -> None:
+    """Somebody moves and renames a series there, then it gets a name here, and then we bring the dates along that
+    Google left behind, and are stopped. All our writes are newer than both names, and say nothing of them."""
+    h = Home(tmp_path, rewrites)
+    h.say("events", "wall.1", set=WEEKLY)
+    h.date(set={"title": "#1 Its", "start": f"{DAY}T07:30", "end": f"{DAY}T08:30"})
+    h.rest()
+    h.house.now += 600
+    p, e = h.house.people["google"], h.event("google")
+    p.change(
+        e, {"title": "#1 Theirs", "start": "2027-11-01T20:00", "end": "2027-11-01T21:00", "tz": e.tz, "rule": e.rule}
+    )
+    h.house.now += 60
+    h.say("events", "wall.1", set={"title": "#1 Ours"})
+    way, n = h.house.ways["google"], 0
+    give = way.give
+
+    def cut(request: Any) -> Any:
+        nonlocal n
+        n += request.method == "PATCH"
+        if request.method == "PATCH" and n == 1 and touched:
+            day = f"{LATER}"
+            p.change_date(h.event("google"), day, fs.on_that(h.event("google"), day) | {"location": "more"})
+            h.house.now += 1
+        answer = give(request)
+        if request.method == "PATCH" and n == stop:
+            raise fs.Crash
+        return answer
+
+    way.give = cut
+    for _ in range(3):
+        h.house.safely(h.house.step, "google")
+    h.house.settle()
+    if n < stop:
+        pytest.skip("it takes fewer writes")
+    for x in (fs.read_hub(h.house.store, "wall.1"), *(h.event(w) for w in ("google", "outlook", "apple"))):
+        assert x.title == "#1 Ours" and x.start == "2027-11-01T20:00"
+        if DAY in x.dates:
+            assert x.dates[DAY]["title"] == "#1 Its"
+        assert not touched or x.dates[LATER]["location"] == "more"
+
+
+@pytest.mark.parametrize("rewrites", ["reported", "kept", "moved", "local"])
+def test_somebody_ends_a_series_in_google_that_begins_in_a_skipped_hour(tmp_path: Path, rewrites: str) -> None:
+    """It begins on an earlier date there, which is left out (`_ahead`), and is still nobody's when they are done."""
+    h = Home(tmp_path, rewrites)
+    monthly = {"start": "2027-03-28T02:30", "end": "2027-03-28T02:45", "rrule": "FREQ=MONTHLY;BYDAY=-1SU;COUNT=12"}
+    h.say("events", "wall.1", set=WEEKLY | monthly)
+    h.rest()
+    e = h.event("google")
+    h.house.people["google"].split(e, "2027-09-26", None)
+    h.house.settle()
+    hub = fs.read_hub(h.house.store, "wall.1")
+    assert (hub.start, hub.end) == (monthly["start"], monthly["end"])
+    days = sorted(hub.spans())
+    assert (days[0], days[-1]) == ("2027-03-28", "2027-08-29")
+
+
+@pytest.mark.parametrize(
+    "ours", [{"title": "#1 Own"}, {"location": "Hall"}, {"start": f"{DAY}T20:00", "end": f"{DAY}T21:00"}]
+)
+@pytest.mark.parametrize("theirs", [{"notes": "Theirs"}, {"notes": "Bring cake"}, {"location": "Club"}])
+@pytest.mark.parametrize(("who", "rewrites"), [x for x in SERVICES if x[0] != "apple"])
+def test_somebody_changes_a_date_of_a_series_that_we_are_just_making_there(
+    tmp_path: Path, who: str, rewrites: str, ours: dict[str, str], theirs: dict[str, str]
+) -> None:
+    """The series is there, and its date that has something of its own is to follow."""
+    h = Home(tmp_path, rewrites)
+    h.say("events", "wall.1", set=WEEKLY | {"notes": "Bring cake"})
+    h.date(set=ours)
+    way, did = h.house.ways[who], []
+    give = way.give
+
+    def then(request: Any) -> Any:
+        answer = give(request)
+        if request.method == "POST" and not did and b"Party" in request.content:
+            did.append(1)
+            h.change_date(who, theirs)
+        return answer
+
+    way.give = then
+    h.house.settle()
+    assert did
+    for x in (fs.read_hub(h.house.store, "wall.1"), h.event(who)):
+        date = x.dates.get(DAY) or {}
+        want = ours | ({} if theirs == {"notes": "Bring cake"} else theirs)
+        assert {n: (date.get(n) or "").strip() for n in want} == want
+
+
+@pytest.mark.parametrize("stop", ["crash", "503"])
+@pytest.mark.parametrize("notes", ["  Bring cake", "Theirs", ""])
+def test_somebody_saves_a_date_of_a_series_that_we_were_stopped_while_making_in_outlook(
+    tmp_path: Path, notes: str, stop: str
+) -> None:
+    """Its date was still to get its own name: that it has none yet says nothing of who has saved it."""
+    h = Home(tmp_path, "moved")
+    h.say("events", "wall.1", set=WEEKLY | {"notes": " Bring cake"})
+    h.date(set={"title": "#1 Own"})
+    way, did = h.house.ways["outlook"], []
+
+    def plan(request: Any) -> str:
+        made = bool(h.house.people["outlook"].o.events)
+        if made and not did and request.method == "GET" and "instances" in str(request.url):
+            did.append(1)
+            return stop
+        if did == [1] and request.method == "PATCH" and DAY in str(request.url):
+            did.append(1)
+            h.change_date("outlook", {"notes": notes})
+            return "503"
+        if len(did) == 2 and request.method == "GET":
+            did.append(1)
+            return stop
+        return ""
+
+    way.plan = plan
+    for _ in range(6):
+        with contextlib.suppress(fs.Crash):
+            h.house.safely(h.house.step, "outlook")
+            continue
+        h.house.reopen()
+    way.plan = lambda request: ""
+    h.house.settle()
+    assert len(did) == 3
+    for x in (fs.read_hub(h.house.store, "wall.1"), h.event("outlook")):
+        date = x.dates.get(DAY) or {}
+        assert (date.get("title"), (date.get("notes") or "").strip()) == ("#1 Own", notes.strip())
+
+
+def after(h: Home, who: str, when: Callable[[Any], bool], does: Callable[[], None]) -> list[int]:
+    """Somebody does this just after the first write of ours for which `when` holds was answered."""
+    way, did = h.house.ways[who], []
+    give = way.give
+
+    def then(request: Any) -> Any:
+        answer = give(request)
+        if request.method == "PATCH" and not did and when(request):
+            did.append(1)
+            does()
+        return answer
+
+    way.give = then
+    return did
+
+
+@pytest.mark.parametrize("ahead", [0.0, 37.0, -37.0])
+@pytest.mark.parametrize("first", ["theirs", "ours"])
+def test_what_was_said_last_wins_though_the_clock_of_google_is_wrong(tmp_path: Path, ahead: float, first: str) -> None:
+    """Google's times are brought over to our clock by the `Date` of its answers."""
+    h = Home(tmp_path, "moved")
+    h.house.google.skew = ahead
+    h.say("events", "wall.1", set=WEEKLY)
+    h.rest()
+    h.house.now += 600
+    if first == "theirs":
+        h.change("google", {"title": "#1 Theirs"})
+        h.house.now += 20
+        h.say("events", "wall.1", set={"title": "#1 Ours"})
+    else:
+        h.say("events", "wall.1", set={"title": "#1 Ours"})
+        h.house.now += 20
+        h.change("google", {"title": "#1 Theirs"})
+    assert h.rest().title == ("#1 Ours" if first == "theirs" else "#1 Theirs")
+
+
+@pytest.mark.parametrize("later", [2, 600])
+@pytest.mark.parametrize("to", ["T00:00", "T01:30", "T20:00"])
+@pytest.mark.parametrize("rewrites", ["kept", "moved"])
+def test_somebody_cancels_a_date_just_after_we_moved_its_series(
+    tmp_path: Path, rewrites: str, to: str, later: int
+) -> None:
+    """Google has answered, so it is a person's, also when the date is another day in UTC."""
+    h = Home(tmp_path, rewrites, stamps="equal")
+    h.say("events", "wall.1", set=WEEKLY | {"rrule": "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;UNTIL=20271130"})
+    h.rest()
+    h.house.now += 600
+
+    def cancel() -> None:
+        h.house.now += later
+        p, e = h.house.people["google"], h.event("google")
+        p.told([e.id], lambda: p.cancel(e, DAY))
+
+    did = after(h, "google", lambda q: b"dateTime" in q.content, cancel)
+    h.say("events", "wall.1", set={"start": f"2027-11-01{to}", "end": "2027-11-01T21:30"})
+    h.house.settle()
+    assert did and fs.read_hub(h.house.store, "wall.1").dates[DAY] is None
+    assert h.event("google").dates[DAY] is None
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_somebody_in_outlook_takes_the_place_of_a_date_away_while_we_rename_its_series(
+    tmp_path: Path, named: bool
+) -> None:
+    """Outlook drops what dates have of their own when a series is moved, not when it gets another name."""
+    h = Home(tmp_path, "moved")
+    h.say("events", "wall.1", set=WEEKLY)
+    h.date(set={"title": "#1 Its", "location": "Hall"})
+    h.rest()
+    h.change_date("outlook", {"notes": "Bring cake"}, LATER)
+    h.rest()
+    h.house.now += 600
+    theirs = {"location": ""} | ({"title": "#1 Theirs"} if named else {})
+    did = after(h, "outlook", lambda q: b"subject" in q.content, lambda: h.change_date("outlook", theirs))
+    h.say("events", "wall.1", set={"title": "#1 Ours"})
+    h.house.settle()
+    assert did
+    for x in (fs.read_hub(h.house.store, "wall.1"), h.event("outlook")):
+        date = x.dates[DAY] or {}
+        assert (date["title"], date.get("location") or "") == ("#1 Theirs" if named else "#1 Its", "")
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_somebody_moves_a_date_in_outlook_as_we_change_its_series_and_we_are_stopped(
+    tmp_path: Path, stop: bool
+) -> None:
+    """The date has a copy of the old texts, and goes along in all but its hours, also after a restart."""
+    h = Home(tmp_path, "moved", if_match="0")
+    h.say("events", "wall.1", set=WEEKLY | {"location": "Hall", "notes": "Bring cake"})
+    h.rest()
+    h.house.now += 600
+    hours = {"start": f"{DAY}T21:00", "end": f"{DAY}T22:00"}
+    between(h, "outlook", {1: lambda: h.change_date("outlook", hours)})
+    h.say("events", "wall.1", set={"location": "", "notes": "Bring salad"})
+    if stop:
+        did: list[int] = []
+        way = h.house.ways["outlook"]
+
+        def plan(request: Any) -> str:
+            if request.method == "PATCH":
+                did.append(1)
+            elif did == [1]:
+                did.append(2)
+                return "crash"
+            return ""
+
+        way.plan = plan
+        with contextlib.suppress(fs.Crash):
+            h.house.safely(h.house.step, "outlook")
+        way.plan = lambda request: ""
+        h.house.reopen()
+        assert 2 in did
+    h.house.settle()
+    for x in (fs.read_hub(h.house.store, "wall.1"), h.event("outlook")):
+        date = x.dates[DAY] or {}
+        assert {n: date.get(n) for n in hours} == hours
+        assert not date.get("location") and (date.get("notes") or "Bring salad").strip() == "Bring salad"
+
+
+@pytest.mark.parametrize("both", [False, True])
+@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("who", ["outlook", "apple"])
+def test_a_date_with_the_old_name_of_its_series_is_cancelled_elsewhere(
+    tmp_path: Path, who: str, fails: bool, both: bool
+) -> None:
+    """That Google leaves the old name on a date is no edit, and keeps no date that somebody cancels."""
+    h = Home(tmp_path, "moved")
+    h.say("events", "wall.1", set=WEEKLY)
+    h.date(set={"notes": "its"})
+    h.rest()
+    h.house.now += 600
+    h.change("google", {"title": "#1 Theirs"})
+    h.house.step("google")
+    h.house.now += 3600
+    if both:
+        h.change(who, {"title": "#1 Third"})
+    way = h.house.ways[who]
+    way.plan = lambda request: "before" if fails and request.method in ("PUT", "PATCH") else ""
+    h.house.safely(h.house.step, who)
+    way.plan = lambda request: ""
+    h.house.now += 3600
+    p, e = h.house.people[who], h.event(who)
+    p.told([e.id], lambda: p.cancel(e, DAY))
+    e = h.rest()
+    assert e.title == ("#1 Third" if both else "#1 Theirs") and e.dates[DAY] is None
+
+
+@pytest.mark.parametrize("nth", [2, 3])
+@pytest.mark.parametrize("own", [False, True])
+@pytest.mark.parametrize("then", ["moves", "renames"])
+@pytest.mark.parametrize("rewrites", ["reported", "kept", "moved", "local"])
+def test_somebody_puts_a_date_back_in_google_as_we_move_its_series_and_changes_that(
+    tmp_path: Path, rewrites: str, then: str, own: bool, nth: int
+) -> None:
+    """Nobody may cancel it again: that it was cancelled is older than that it is there."""
+    h = Home(tmp_path, rewrites)
+    h.say("events", "wall.1", set=WEEKLY)
+    h.say("overrides", f"wall.1@{LATER}", set={"title": "#1 Its"} if own else {"cancelled": True})
+    h.date(set={"cancelled": True})
+    h.rest()
+    h.house.now += 600
+
+    def back() -> None:
+        p, e = h.house.people["google"], h.event("google")
+        p.told([e.id], lambda: p.uncancel(e, DAY))
+
+    def change() -> None:
+        e = h.event("google")
+        hours = {"start": "2027-11-01T19:15", "end": "2027-11-01T19:45", "tz": "Europe/Oslo", "rule": e.rule}
+        set_there(h, "google", hours if then == "moves" else {"title": "#1 Theirs"})
+
+    between(h, "google", {1: back, nth: change})
+    h.say("events", "wall.1", set={"start": "2027-11-01T18:15", "end": "2027-11-01T18:45"})
+    h.house.settle()
+    assert DAY in fs.read_hub(h.house.store, "wall.1").spans() and DAY in h.event("google").spans()

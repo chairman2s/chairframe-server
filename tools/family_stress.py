@@ -2451,6 +2451,19 @@ class Oracle:
             return None
         return old.said()[part]
 
+    def _begins_later(self, mark: str, s: Said, got: Any) -> bool:
+        """Whether these are the same dates but for the first ones, which that calendar has as cancelled, and which the
+        event never had here: a series whose first time the clocks skip is written to Google as one that begins a step
+        earlier, without that date (docs/family-google.md). Who gives it another end there has not asked for it."""
+        here = self.agreed.get(mark)
+        if s.side == "hub" or not s.now or not s.now.rule or not here or got is None:
+            return False
+        spans, known = s.now.spans(), here.spans()
+        days = list(spans)
+        while days and days[0] not in known and days[0] in s.now.dates and s.now.dates[days[0]] is None:
+            days.pop(0)
+        return 0 < len(days) < len(spans) and got == (spans[days[0]], s.now.said()["time"][1], tuple(days))
+
     def _half_written(self, mark: str, edits: list[Said]) -> list[Any]:
         """The times this event may have, if a person moved it while the app showed a series without its rule: Outlook
         gives cancelled dates back only when the rule is taken off and set again, in two writes. Nobody took the rule
@@ -2475,6 +2488,8 @@ class Oracle:
             if days:
                 moved = {names[(names.index(d) + n) % 7] for d in days[1].split(",")}
                 mine.append(old.rule.replace(days[1], ",".join(d for d in names if d in moved)))
+            if re.search(r"FREQ=(YEARLY|MONTHLY)", old.rule) and re.search(r"BYDAY=-?\d?[A-Z]{2}(;|$)", old.rule):
+                mine.append(self._same_weekday(old.rule, now.start))  # the first Saturday of January, as a screen does
             for rule, end in [(x, m[1]) for x in mine if n and (m := re.search(r"UNTIL=(\d{8})", x))]:  # its last date
                 until = date(int(end[:4]), int(end[4:6]), int(end[6:])) + timedelta(days=n)
                 mine.append(re.sub(r"UNTIL=[^;]*", f"UNTIL={until:%Y%m%d}", rule))
@@ -2483,6 +2498,17 @@ class Oracle:
             return []
         rules = self._rules([*along, *self.ends.get(mark, ())], [now.start])
         return [replace(now, rule=r).said()["time"] for r in rules]
+
+    @staticmethod
+    def _same_weekday(rule: str, start: str) -> str:
+        """A yearly rule like the fourth Thursday of April, for another first date: the weekday in the month that it
+        is, and the last one only if it was the last before, or if it is a fifth."""
+        on = date.fromisoformat(start[:10])
+        nth = (on.day - 1) // 7 + 1
+        last = (on + timedelta(days=7)).month != on.month and ("=-1" in rule or nth == 5)
+        rule = re.sub(r"BYDAY=-?\d?[A-Z]{2}", f"BYDAY={-1 if last else nth}{DAYS[on.weekday()]}", rule)
+        rule = re.sub(r";BYSETPOS=-?\d", "", rule)  # as Outlook has it
+        return re.sub(r"BYMONTH=\d+", f"BYMONTH={on.month}", rule)
 
     @staticmethod
     def _cut_short(parts: dict[str, list[Said]], want: Any, got: Any) -> bool:
@@ -2564,6 +2590,8 @@ class Oracle:
                         base = e.spans()[day] if name == "time" else now[name]
                         want, got = want or base, got or base
             if part == "time" and got != want and (got == edits[-1].shown or self._cut_short(parts, want, got)):
+                continue
+            if part == "time" and got != want and self._begins_later(mark, edits[-1], got):
                 continue
             if got != want and (mark, part) in self.echoes and part not in now:
                 continue  # it is as its series, whose text was changed: nobody had given the date the old one
@@ -2660,6 +2688,8 @@ class Oracle:
         if day and got not in values and (mark, part) in self.echoes and part not in now:
             return  # it is as its series, whose text was changed: nobody had given the date the old one
         if got in values and got != values[len(edits) - 1] and self._newest(mark, part, edits):
+            if self._in_the_instant(mark, part, edits, now, now.get(part)):
+                return
             late = [
                 n
                 for s in edits
@@ -2681,6 +2711,8 @@ class Oracle:
             self.judged["a time given to a series while it had no rule in between"] += 1
             return
         if day and name == "time" and self._mixed_date(e, day, edits):
+            return
+        if part == "time" and any(self._begins_later(mark, s, got) for s in edits):
             return
         if self._in_the_instant(mark, part, edits, now, now.get(part)):
             return
@@ -2731,6 +2763,9 @@ class Oracle:
         self.judged["a date: a text that is asleep"] += 1
         got = mine.get(day)
         text = None if got is None else squeeze(str(got.get(name) or ""))[:limit]
+        if (got is None or name not in got) and e.said()[name] in [s.after for s in edits if s.n == edits[-1].n]:
+            self.judged["a date: asleep, and given just the text that its series has"] += 1
+            return
         if got is None or name not in got or text not in [s.after for s in edits]:
             if text is None and self._in_the_instant(mark, part, edits, e.said(), None):
                 return
@@ -3277,12 +3312,13 @@ class Trouble(httpx.BaseTransport):
         """We moved a series in a Google that leaves its dates what they have. Two things of the same instant are lost
         all the same, both to be seen in Google and not in what the program did. A date whose day by UTC is another one
         now is dropped by Google. And one that a person has just cancelled cannot be told from one that Google cancels
-        for the move, unless another date, which no person touched in that instant, shows that it does not do that."""
+        for the move, unless another date, which no person touched in that instant, shows that it does not do that. One
+        that was cancelled before shows nothing."""
         oracle = self.h.oracle
         parts, seen = oracle.said.get(old.mark, {}), self.seen.get(i, oracle.n)
         a, b, left = old.said(), new.said(), {day for day, *_ in self.singles(i).values()}
         fresh = {p[:10] for p, ss in parts.items() if " " in p for s in ss if s.side == "google" and s.n > seen}
-        witness = any(day not in fresh for day, *_ in had.values())
+        witness = any(day not in fresh and state != "cancelled" for day, state, _ in had.values())
         if len(hub := self.here(old.mark)) != 1:
             return
         for part, said in parts.items():
@@ -3503,7 +3539,14 @@ class House:
         self.google.series_is = self.setting["stamps"]
         # How many of our writes find that somebody has just saved that event
         self.amid = float(options.fixed.get("amid", 0.04))
+        # `--set apart=2`: nobody edits while the sync is at work, nor in these seconds before and after: as in a family
+        # that edits a few times an hour. What is lost at all speeds is then seen by itself. Requests are still lost,
+        # late, or cut off halfway, and several people still edit the same event before the next sync
+        self.apart = float(options.fixed.get("apart", 0))
+        self.amid = 0.0 if self.apart else self.amid
         self.setting["amid"] = str(self.amid)
+        if self.apart:
+            self.setting["apart"] = str(self.apart)
         self.setting["services"] = " ".join(options.services)
         self.dressed = options.fixed.get("dressed", "1") == "1"  # made again without its alarm: a fault, not a count
         self.google_token = "access-0"
@@ -3517,7 +3560,7 @@ class House:
             setattr(o, name, r.random() < 0.7)
         o.tells_series_deleted = r.random() < 0.4
         for name, value in options.fixed.items():
-            if name in ("amid", "dressed", "solo"):
+            if name in ("amid", "dressed", "solo", "apart"):
                 pass
             elif name in ("rewrites", "stamps"):
                 setattr(self.google, "series_is" if name == "stamps" else name, value)
@@ -3761,6 +3804,11 @@ class House:
                         p.passed[new.mark] = i, p.worn[i], p.rested.get(i) == p.worn[i]
         if "split" in op and (was := before[op["key"]]):  # the later dates are deleted, or another event's: not asleep
             self.oracle.stepped.add(was.mark)
+            mine = {k: v for k, v in self.oracle.dreamt.items() if k[0] == was.mark and k[1] >= op["split"]}
+            for k, own in mine.items():  # what was said of one of those while it was asleep goes with them
+                del self.oracle.dreamt[k]
+                if new:
+                    self.oracle.dreamt[new.mark, k[1]] = own
         if (
             op["coll"] in ("events", "overrides")
             and self.options.trace
@@ -3836,8 +3884,9 @@ class House:
         x = self.r.random()
         self.by.append("")
         if x < 0.05:
-            self.counts["edits during a request"] += 1
-            self.edit()
+            if not self.apart:
+                self.counts["edits during a request"] += 1
+                self.edit()
         elif x < 0.08 and len(self.active) < 2:
             other = self.r.choice([s for s in self.services if s not in self.active] or [name])
             if other not in self.active:
@@ -3967,7 +4016,9 @@ class House:
         while sum(self.oracle.edits.values()) < until:
             for _ in range(self.r.choice((0, 1, 1, 2, 3, 12))):
                 self.safely(self.edit)
+            self.now += self.apart
             self.safely(self.step, self.r.choice(self.services))
+            self.now += self.apart
             if self.r.random() < 0.03:
                 self.counts["lost sync tokens"] += 1
                 self.expire_lists(self.r.choice(self.services))

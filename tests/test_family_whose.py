@@ -107,7 +107,7 @@ def side(did: str, had: dict[str, Any] | None, renamed: bool) -> Series:
 def test_a_merge_of_a_date(here: str, there: str, had: dict[str, Any] | None, newer: str) -> None:
     old = units(series("title", False, had))
     a, b = side(here, had, False), side(there, had, False)
-    got = merge(a, b, old, old, lambda unit, f: 20.0 if newer == "here" else 0.0, 10.0).get(f"o:{DAY}")
+    got = merge(a, b, old, old, lambda unit, f: 20.0 if newer == "here" else 0.0, lambda _: 10.0).get(f"o:{DAY}")
     acts = {"here": here, "there": there}
     does = {w for w, did in acts.items() if did not in ("nothing", "went along")}
     # Setting back what was not there is nothing, and so is cancelling what is cancelled
@@ -137,16 +137,16 @@ def test_a_series_changed_in_google_does_not_bring_a_cancelled_date_back(part: s
     had = SAID[part][0] if own else SAID["start"][0]
     old = units(series(part, False, had))
     here, there = series(part, False, CANCELLED), series(part, True, None if own else had)
-    got = merge(here, there, old, old, lambda unit, f: newer, 10.0)
+    got = merge(here, there, old, old, lambda unit, f: newer, lambda _: 10.0)
     assert got[f"o:{DAY}"] == CANCELLED
-    got = merge(there, here, old, old, lambda unit, f: newer, 10.0)  # and the other way round
+    got = merge(there, here, old, old, lambda unit, f: newer, lambda _: 10.0)  # and the other way round
     assert got[f"o:{DAY}"] == CANCELLED
 
 
 def test_what_people_gave_a_date_before_they_cancelled_it_stays_when_an_edit_puts_it_back() -> None:
     old = units(series("title", False))
     here, there = series("title", False, CANCELLED), series("title", False, {"location": "There"})
-    got = merge(here, there, old, old, lambda unit, f: 20.0, 10.0, beneath=lambda unit: {"title": "Its"})
+    got = merge(here, there, old, old, lambda unit, f: 20.0, lambda _: 10.0, beneath=lambda unit: {"title": "Its"})
     assert got[f"o:{DAY}"] == {"title": "Its", "location": "There"}
 
 
@@ -175,7 +175,7 @@ def test_a_date_keeps_its_hours_when_our_change_of_zone_was_refused(pending: boo
     both = units(hub) | {day: own}
     sr = both | {"when": was}
     sh = both | {"when": {"?": 1} if pending else was}
-    got = merge(hub, there, sh, sr, lambda unit, f: 0.0, 10.0, {day: own})
+    got = merge(hub, there, sh, sr, lambda unit, f: 0.0, lambda _: 10.0, {day: own})
     assert got["when"][2] == "Asia/Tokyo" and got.get(day) is None
 
 
@@ -192,9 +192,9 @@ def test_another_zone_for_the_same_moments_does_not_beat_a_move(zoned_here: bool
     moved, zoned = Series(**MOVED, rrule=rrule), Series(**ZONED)
     hub, there = (zoned, moved) if zoned_here else (moved, zoned)
     was = units(Series(**SINGLE))
-    got = merge(hub, there, was, was, lambda unit, f: newer, 10.0)
+    got = merge(hub, there, was, was, lambda unit, f: newer, lambda _: 10.0)
     assert got["when"] == units(moved)["when"] and got["rrule"] == rrule
     was |= {"rrule": "FREQ=DAILY"}
     hub, there = replace(hub, rrule="FREQ=DAILY"), replace(there, rrule="FREQ=DAILY")
-    got = merge(hub, there, was, was, lambda unit, f: newer, 10.0)
+    got = merge(hub, there, was, was, lambda unit, f: newer, lambda _: 10.0)
     assert got["when"] == units(hub if newer else there)["when"]

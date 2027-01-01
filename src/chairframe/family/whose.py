@@ -27,6 +27,7 @@ PARTS: dict[str, tuple[str, ...]] = {
     "location": ("location",),
     "notes": ("notes",),
 }
+SOON = 5.0  # seconds: what is said of a date longer after its series was changed is a person's, also if it is as before
 CANCELLED: dict[str, Any] = {"cancelled": True}
 
 
@@ -47,6 +48,15 @@ def whose(
     if now == series != before:
         return SERIES
     return PERSON
+
+
+def follows(had: Collection[str], old: Callable[[str], bool]) -> set[str]:
+    """The one rule for a date whose series was changed, by us or by anybody: PARTS of the date that go with its series.
+    A service can give a date that somebody saves in that instant a copy of all that the series said until then, or
+    leave its changed dates as they were. So what had nothing of its own (`had`: the fields that had) in our last
+    reading, and shows exactly what the series said just before (`old`), is nobody's: only another value is a person's.
+    It does not count what was done to the series, by whom or how often, nor what other dates there are."""
+    return {part for part, fields in PARTS.items() if not any(f in had for f in fields) and old(part)}
 
 
 def same_notes(a: Any, b: Any) -> bool:
@@ -103,6 +113,11 @@ def only_zone(now: Mapping[str, Any], was: Mapping[str, Any], home: str = "UTC")
     if a == b or len(a[0]) == 10 or len(b[0]) == 10:
         return False
     return _whole(a, home) == _whole(b, home)
+
+
+def shows(day: str, own: Mapping[str, Any], when: Any, old: Any, home: str) -> bool:
+    """Whether a date with these hours of its own, in a series of `when`, is when it was by `old`."""
+    return _moments(day, own, when, "", home) == _moments(day, None, old, "", home)
 
 
 def _whole(when: Any, home: str) -> tuple[Any, ...]:

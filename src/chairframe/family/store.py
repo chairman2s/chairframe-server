@@ -792,7 +792,8 @@ class _Work:
             for n, (_, rev) in r.times.items()
         )
 
-    def write(self, coll: str, key: str, fields: dict[str, Any], gone: bool = False) -> None:
+    def write(self, coll: str, key: str, fields: dict[str, Any], gone: bool = False, said: bool = True) -> None:
+        """`said` False: it only says in another way what it said, so nobody has changed it now."""
         old = self.find(coll, key)
         if old and bool(old.gone) == gone and all(
             f.same(old.fields.get(k), fields.get(k)) for k in old.fields.keys() | fields.keys()
@@ -800,7 +801,7 @@ class _Work:
             return
         times = dict(old.times) if old else {}
         was = old.fields if old else {}
-        for name in was.keys() | fields.keys():
+        for name in was.keys() | fields.keys() if said else ():
             if old and coll == "events" and _reads(was.get(name)) == _reads(fields.get(name)):
                 continue  # none to an event without a place, or an "é" made of other signs: nobody has said anything
             if not f.same(was.get(name), fields.get(name)):
@@ -828,13 +829,13 @@ class _Work:
         if old and old.gone and coll in _BY_DATE and old.seen(base, self.client):
             before = {}
         if coll == "events":
-            new = self.in_zone(self.as_shown(new, before), before.get("tz"))
+            new = self.in_zone(new, before.get("tz"), before)
         elif coll == "overrides":
             event = self.find("events", key[:-11])
-            tz = event.fields.get("tz") if event else None
-            new = self.in_zone(self.as_shown(new, before, tz or self.household()), tz)
-            if new.get("start") and new.get("end") and (tz or self.household()):
-                said = recur.second(new["start"], new["end"], tz or self.household(), new.get("second") or ())
+            tz = self.zone_of(event.fields if event else {})
+            new = self.in_zone(new, tz, before)
+            if new.get("start") and new.get("end") and tz:
+                said = recur.second(new["start"], new["end"], tz, new.get("second") or ())
                 new = {k: v for k, v in new.items() if k != "second"} | ({"second": said} if said else {})
             others = new.keys() - {"cancelled"}
             if new.get("cancelled") and not others:
@@ -856,9 +857,16 @@ class _Work:
         out = f.whole(coll, before, new, self.household())
         if coll == "overrides" and out.get("cancelled") is False:
             del out["cancelled"]
+        was = self.household()
         self.write(coll, key, out)
         if old and old.gone:
             self.revive_under(coll, key, old.gone)
+        if coll == "events" and old:
+            self.rezone(key, old.fields.get("tz") or was)
+        elif coll == "settings" and was != self.household():
+            for k, r in self.store._data["events"].items():
+                if not r.gone and not r.fields.get("tz"):
+                    self.rezone(k, was)
         if coll == "items":
             self.shelter("lists", out["list"], base)
         elif coll == "overrides" and not new.get("cancelled"):
@@ -959,32 +967,36 @@ class _Work:
     # ---- a series ----
 
     def household(self) -> str:
-        return self.store.settings()["tz"]
+        r = self.find("settings", "family")
+        return (r.fields.get("tz") if r and not r.gone else "") or DEFAULTS["tz"]
 
-    def in_zone(self, new: dict[str, Any], tz: str | None) -> dict[str, Any]:
-        """Times said in the household's zone, in the event's own."""
-        if not self.tz or not tz or tz == self.tz or "tz" in new:
-            return new
-        out, second = dict(new), []
-        for name in ("start", "end"):
-            if new.get(name):
-                out[name], again = recur.convert_exactly(new[name], self.tz, tz, name in (new.get("second") or ()))
-                second += [name] if again else []
-        if second or "second" in new:
-            out["second"] = second
-        return out
+    def zone_of(self, event: Mapping[str, Any]) -> str:
+        """The clocks that the hours of its single dates are on: of a series of whole days the household's."""
+        return event.get("tz") or self.household()
 
-    def as_shown(self, new: dict[str, Any], old: dict[str, Any], tz: str = "") -> dict[str, Any]:
-        """Naming the times again as they were shown changes nothing: 02:30 to 03:00 can be 02:30 to the second 02:00,
-        and what a calendar said must stay as it was. `tz`: of the series, for one of its dates."""
+    def rezone(self, key: str, was: str) -> None:
+        """After every change of an event whose clocks were those of `was`: a date with hours of its own stays at its
+        moment when the series gets another zone, or becomes one of whole days, or of hours, and in one of whole days
+        when the household moves. Asleep or not: nobody has said a word about that date."""
+        now = self.zone_of(self.find("events", key).fields)
+        for c, k, r in self.under("events", key) if was != now else ():
+            if not r.gone:
+                self.write(c, k, recur.rezoned(r.fields, was, now), said=False)
+
+    def in_zone(self, new: dict[str, Any], tz: str | None, old: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Times said in the zone of whoever says them, in that of what they are for. `old`: what it has now. Naming
+        its times again as they were shown changes nothing: 02:30 to 03:00 can be 02:30 to the second 02:00, and what a
+        calendar said must stay as it was."""
         said = [k for k in ("start", "end") if new.get(k)]
-        if not self.tz or not said or "second" in new or not old.get("start") or not old.get("end") or old.get("rrule"):
+        if not self.tz or not said or "tz" in new:
             return new
-        shown = recur.Expanded(old | {"tz": old.get("tz") or tz}, {}, self.tz).once
-        if any(new[k] != recur.show(getattr(shown, k), shown.all_day) for k in said):
-            return new
-        new = new | {k: old[k] for k in said if "tz" not in new}
-        return new | ({"second": old["second"]} if old.get("second") else {})
+        tz, old = tz or self.household(), old or {}
+        if "second" not in new and old.get("start") and old.get("end") and not old.get("rrule"):
+            shown = recur.Expanded(old | {"tz": old.get("tz") or tz}, {}, self.tz).once
+            if all(new[k] == recur.show(getattr(shown, k), shown.all_day) for k in said):
+                return new | {k: old[k] for k in said} | ({"second": old["second"]} if old.get("second") else {})
+        out = recur.rezoned(new, self.tz, tz)
+        return out | {"second": out.get("second", [])} if "second" in new else out
 
     def live(self, key: str, base: int | None) -> Record:
         """The event an edit is about; one that was deleted without knowing of the edit comes back."""
@@ -1137,6 +1149,7 @@ class _Work:
                 begin = f.as_kind(begin, all_day)
                 new["rrule"] = recur.refit(move.rrule, old["start"], old["tz"], begin, tz, days)
         self.write("events", key, f.whole("events", old, new, self.household()))
+        zone = self.zone_of(old)
         moved: dict[str, dict[str, Any]] = {}
         for d, change in there.items():
             try:
@@ -1153,7 +1166,7 @@ class _Work:
                 change = dict(change)
                 if change.pop("second", None) and change.get("start") and change.get("end"):
                     a, b = (datetime.fromisoformat(change[k]) for k in ("start", "end"))
-                    a_, b_ = recur.moments(a, b, old["tz"] or self.household(), there[d]["second"])
+                    a_, b_ = recur.moments(a, b, zone, there[d]["second"])
                     change["end"] = recur.show(a + (b_ - a_), False)
                 for name in ("start", "end"):
                     if v := change.get(name):
@@ -1165,6 +1178,7 @@ class _Work:
         for d, change in moved.items():
             f.check("overrides", f"{key}@{d}")
             self.write("overrides", f"{key}@{d}", change)
+        self.rezone(key, zone)
 
 
 def _at(old: dict[str, Any], on: date) -> dict[str, Any]:

@@ -39,7 +39,6 @@ import zlib
 from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
-from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from itertools import islice, pairwise
 from typing import Any
@@ -49,7 +48,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from . import recur, whose
-from .model import Changed, Changes, Denied, Remote, Series, ServiceDown, may_have_acted, undone
+from .model import Changed, Changes, Denied, Remote, Series, ServerClock, ServiceDown, may_have_acted, undone
 from .series import on_the_clock
 from .winzones import TO_IANA, TO_WINDOWS
 
@@ -755,9 +754,9 @@ def _etag(raw: dict[str, Any]) -> str:
     return f"{_version(raw)}-{hashlib.sha256(chr(10).join(parts).encode()).hexdigest()[:32]}"
 
 
-def _stamp(raw: dict[str, Any]) -> float:
+def _stamp(raw: dict[str, Any], dates: bool = True) -> float:
     out = 0.0
-    for e in (raw, *(raw.get("exceptionOccurrences") or ())):
+    for e in (raw, *((raw.get("exceptionOccurrences") or ()) if dates else ())):
         if when := e.get("lastModifiedDateTime"):
             out = max(out, datetime.fromisoformat(when[:19]).replace(tzinfo=UTC).timestamp())
     return out
@@ -797,7 +796,7 @@ class OutlookCalendar:
         self._base = base_url.rstrip("/")
         self._calendar = f"/me/calendars/{quote(calendar_id, safe='')}" if calendar_id else "/me/calendar"
         self._client = client or httpx.Client(timeout=30)
-        self._now, self._sleep = now, sleep
+        self._sleep = sleep
         self._copies: set[str] = set()  # events a person copied in Outlook, our key and all
         self._first: dict[str, str] = {}  # see _find_copies
         self._filters = True  # Outlook looks for events by their UID
@@ -815,12 +814,11 @@ class OutlookCalendar:
         self.still: Callable[[str], None] | None = None
         self.seen: Callable[[Remote], None] | None = None
         self.found: Callable[[str, dict[str, Any], str, float], None] | None = None
-        self.asleep: Callable[[str], dict[str, dict[str, Any]]] | None = None
+        self.asleep: Callable[[str, str], dict[str, dict[str, Any]]] | None = None
         self.recall: Callable[[str, Series, tuple[str, ...]], Series] | None = None
         self._given: set[str] = set()  # ids of the events we made
         self._versions: dict[str, str] = {}  # event → the version that the last answer with it had, whatever was asked
-        self._server_time = 0.0  # as the last answer had it
-        self._ahead = 0.0  # how far our clock is ahead of Outlook's
+        self.server_clock = ServerClock(now)
         self._refused: dict[str, str] = {}  # what it did not accept, and its words: not asked for again
         self._clocks: dict[str, tuple[str, tuple[str, str] | None, tuple[str, str] | None]] = {}  # what _clock found
 
@@ -865,11 +863,7 @@ class OutlookCalendar:
                 self._sleep(wait or 1)
                 continue
             break
-        if there := _http_date(r):  # which of two edits is the newer: by one clock, ours
-            ahead = round(self._now() - there)
-            if abs(ahead - self._ahead) > 2:
-                self._ahead = float(ahead)
-        self._server_time = there or self._now()
+        self.server_clock.heard(r.headers.get("Date"))
         answer = self._answer(r, method)
         rows = answer.get("value")
         for row in rows if isinstance(rows, list) else [answer]:
@@ -1016,7 +1010,7 @@ class OutlookCalendar:
                         view.kept[d] = b
                         s.overrides[d] = dict(b["own"])
                     else:
-                        s.overrides[d] = self._with_edit(seen[d], b["own"], b, s, d, zone, None)
+                        s.overrides[d] = self._with_edit(seen[d], b["own"], b, s, d, zone, None, True)
                 s.overrides = {d: o for d, o in s.overrides.items() if o}
         self._unfinished(view, raw)
         return view
@@ -1200,7 +1194,7 @@ class OutlookCalendar:
             to_be = out.get(d) or {}
             if to_be.get("cancelled"):  # an edit wins: with what the date had
                 to_be = (old.get(d) or {}).get("own") or {}
-            if own := self._with_edit(x, to_be, before, s, d, view.zone, there.get(d, False)):
+            if own := self._with_edit(x, to_be, before, s, d, view.zone, there.get(d, False), _dropped(todo)):
                 out[d] = own
             else:
                 out.pop(d, None)
@@ -1215,11 +1209,13 @@ class OutlookCalendar:
         day: str,
         zone: str,
         written: bool | None,
+        dropped: bool,
     ) -> dict[str, Any]:
         """What a date has after a person changed it while we were at it. Outlook drops what single dates have when we
-        rewrite their series, so a part that is only as in the series was not taken away by that person: it is still
-        `to_be`. Unless it was `written` before that (None: perhaps), or the date shows that it had what is its own.
-        A text that is still a copy of what the series had is nobody's edit either."""
+        rewrite the times or the rule of their series (`dropped`), so a part that is only as in the series was not taken
+        away by that person: it is still `to_be`. Unless it was `written` before that (None: perhaps), or the date shows
+        that it had what is its own. When we wrote no times and no rule, that person took away what is missing. A text
+        that is still a copy of what the series had is nobody's edit either."""
         if not x.raw or to_be.get("cancelled"):
             return dict(x.own)
         pattern = _shift(s.start, s.end, day)
@@ -1238,7 +1234,9 @@ class OutlookCalendar:
                 if meant and not now and _plain(meant)[f] == _PLAIN[f](getattr(s, f)):
                     continue  # the series has the same by now
             ours = ours or its == whose.OURS
-            if not now and meant:
+            if not now and meant and not dropped and before and any(f in before["own"] for f in part):
+                own = {f: v for f, v in own.items() if f not in part}
+            elif not now and meant:
                 (reset if before is None or any(f in before["own"] for f in part) else lacked).append(part)
             elif now and its != whose.PERSON:  # nothing at all, no place or no notes, is what a person may give it too
                 had = had or any(now.values())
@@ -1246,7 +1244,7 @@ class OutlookCalendar:
                 own = {f: v for f, v in own.items() if f not in part} | now
         if written or ours:  # else it had no such thing before our change either: nobody took that away
             reset += lacked
-        if reset and (written or ((written is None or before) and (had or not x.own))):
+        if reset and (written or (had and (written is None or before)) or (before and not x.own)):
             own = {f: v for f, v in own.items() if not any(f in part for part in reset)}
         return own
 
@@ -1258,7 +1256,13 @@ class OutlookCalendar:
             etag=_etag(raw),
             key=None if copy else (_prop(raw, KEY_PROP) or None),
             uid=_uid(raw),
-            updated=_stamp(raw) + self._ahead,
+            updated=self.server_clock.ours(_stamp(raw)),
+            times={"": self.server_clock.ours(_stamp(raw, False))}
+            | {
+                d: self.server_clock.ours(_stamp(x.raw))
+                for d, x in view.seen.items()
+                if x.raw.get("lastModifiedDateTime")
+            },
             series=view.series,
             raw={
                 "ical": raw.get("iCalUId") or "",  # as Outlook has it; `uid` is what is in it
@@ -1271,6 +1275,7 @@ class OutlookCalendar:
             born="" if copy else _prop(raw, BORN_PROP) or "",
             mark="" if copy else _prop(raw, BORN_PROP) or "",
             unseen=view.unseen(),
+            copies=whose.TEXTS,  # when it is, a date loses when its series is moved: that it got after that
         )
 
     def get(self, remote_id: str) -> Remote | None:
@@ -1284,7 +1289,7 @@ class OutlookCalendar:
         gone, and Graph's change list, which also names series when only one of their dates changed. Neither is trusted
         for ever: once a day everything is read."""
         t = _unpack(token)
-        now = self._now()
+        now = self.server_clock.now()
         full = t is None or t.get("calendar") != self._id or not 0 <= now - t["full_at"] < FULL_EVERY
         t = t if t and t.get("calendar") == self._id else {"seen": {}, "half": [], "delta": ""}
         link = t["delta"]
@@ -1445,7 +1450,7 @@ class OutlookCalendar:
         body |= self.extra or {}
         if rule is None:
             del body["recurrence"]
-        asked = self._server_time  # when it was not there yet
+        asked = self.server_clock.at  # when it was not there yet
         for _ in range(5):
             got, born = self._post(key, body, series)
             if got is None:  # it is there
@@ -2240,13 +2245,6 @@ def _unpack(token: str | None) -> dict[str, Any] | None:
         return json.loads(zlib.decompress(base64.urlsafe_b64decode(token[1:]))) if token and token[0] == "1" else None
     except (ValueError, zlib.error):
         return None
-
-
-def _http_date(r: httpx.Response) -> float:
-    try:
-        return parsedate_to_datetime(r.headers["Date"]).timestamp()
-    except (KeyError, ValueError, TypeError):
-        return 0.0
 
 
 def _retry_after(r: httpx.Response) -> float | None:

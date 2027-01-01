@@ -20,7 +20,7 @@ import pytest
 from test_family_sync import HOME, House
 
 from chairframe.family import sync as sync_
-from chairframe.family.model import Changed, Changes, Remote, Series, ServiceDown
+from chairframe.family.model import Changed, Changes, Remote, Series, ServerClock, ServiceDown
 
 
 class Refused(ServiceDown):
@@ -49,6 +49,7 @@ class Plain:
         self.found: Any = None
         self.asleep: Any = None
         self.recall: Any = None
+        self.server_clock: Any = ServerClock(lambda: 0.0)
         self.arrived: dict[str, Any] = {}
         self.events: dict[str, Remote] = {}
         self.bin: dict[str, Remote] = {}

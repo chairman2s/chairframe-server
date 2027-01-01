@@ -20,7 +20,7 @@ from xml.sax.saxutils import escape as xml_escape
 import httpx
 
 from . import ical
-from .model import Changed, Changes, Denied, Remote, Series, ServiceDown, may_have_acted, undone
+from .model import Changed, Changes, Denied, Remote, Series, ServerClock, ServiceDown, may_have_acted, undone
 
 log = logging.getLogger(__name__)
 
@@ -316,7 +316,7 @@ class CalDav:
         self._url = self._dav.url
         self._self = _path(self._url).rstrip("/")
         self._home = home
-        self._clock = clock
+        self.server_clock = ServerClock(clock)
         self.made: Callable[[str, str], None] | None = None  # see Service
         self.used: Callable[[str], None] | None = None
         self.deletes: Callable[[], None] | None = None
@@ -328,7 +328,7 @@ class CalDav:
         self.still: Callable[[str], None] | None = None
         self.seen: Callable[[Remote], None] | None = None
         self.found: Callable[[str, dict[str, Any], str, float], None] | None = None
-        self.asleep: Callable[[str], dict[str, dict[str, Any]]] | None = None
+        self.asleep: Callable[[str, str], dict[str, dict[str, Any]]] | None = None
         self.recall: Callable[[str, Series, tuple[str, ...]], Series] | None = None
 
     def close(self) -> None:
@@ -507,8 +507,8 @@ class CalDav:
         path = _path(f"{self._self}/{quote(key, safe='')}.ics")
         uid = key + ical.OUR_UID
         mark = secrets.token_hex(16)
-        like = ical.like(self.extra, uid, mark, self._clock()) if self.extra else None
-        data = ical.write(series, uid, like, self._home(), self._clock(), mark)
+        like = ical.like(self.extra, uid, mark, self.server_clock.now()) if self.extra else None
+        data = ical.write(series, uid, like, self._home(), self.server_clock.now(), mark)
         if self.creates:
             self.creates(mark, path)
         r = self._put(path, data, {"If-None-Match": "*"})
@@ -554,7 +554,7 @@ class CalDav:
             if fresh.etag != remote.etag:
                 raise Changed
             raw = fresh.raw
-        data = ical.write(series, remote.uid, raw, self._home(), self._clock())
+        data = ical.write(series, remote.uid, raw, self._home(), self.server_clock.now())
         r = self._put(remote.remote_id, data, {"If-Match": remote.etag})
         if r.status_code in (404, 410):
             raise Changed(gone=True)
