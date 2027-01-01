@@ -130,6 +130,15 @@ def test_an_edit_there_in_the_instant_before_our_write(
         with contextlib.suppress(fs.Broken):
             h.rest()
         return
+    if ours.startswith("another time") and theirs.endswith("cancelled") and rewrites == "kept" and nth == 1:
+        # Nothing tells it from what Google itself does to an exception of a series that is moved (the same, 1)
+        with contextlib.suppress(fs.Broken):
+            h.rest()
+        here = fs.read_hub(h.house.store, "wall.1")
+        for e in (here, *(h.event(x) for x in ("google", "outlook", "apple"))):
+            assert e.dates.get(DAY, {}) is not None and e.start == "2027-11-01T18:15", "the date stays, everywhere"
+            assert (e.dates.get(DAY) or {}).get("title", "") == (here.dates.get(DAY) or {}).get("title", "")
+        return
     h.rest()
     if writes < nth:
         pytest.skip("it takes fewer writes")

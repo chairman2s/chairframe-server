@@ -891,13 +891,21 @@ def lands(day, move):
     return (date.fromisoformat(day) + timedelta(days=utc[0] - utc[1])).isoformat()
 
 
+def either(mode, move, own, day):
+    """Whether what is cancelled then fits with a Google that went by the date in the zone, and as well with one that
+    went by that in UTC."""
+    if mode not in ("moved", "local") or lands(day, move) == day or any(o != OFF for o in own.values()):
+        return False
+    outside = {"2027-05-28", "2027-05-29", "2027-06-19", "2027-06-20"}
+    by_utc = {lands(d, move) for d in own} - outside
+    shown = {lands(d, move) if mode == "moved" else d for d in (*own, day)} - outside
+    return (mode == "moved" or len(by_utc) == len(own)) and own.keys() | by_utc <= shown
+
+
 def unclear(mode, move, own, day):
     """What we end up with where nothing that Google says tells what happened, None: it does tell."""
-    if mode == "kept" and own.keys() == {day}:
-        return own  # cancelled by a person, or left behind by Google: a date is never deleted on a guess
-    off = {lands(d, move) for d in (*own, day)} - {"2027-05-28", "2027-05-29", "2027-06-19", "2027-06-20"}
-    if mode == "moved" and lands(day, move) != day and all(o == OFF for o in own.values()) and own.keys() <= off:
-        return dict.fromkeys(off, OFF)  # by the date in the zone, and one more cancelled: as Google shows it
+    if (mode == "kept" and own.keys() == {day}) or either(mode, move, own, day):
+        return own  # cancelled by a person, or brought there by Google: a date is never deleted on a guess
     return None
 
 
@@ -905,6 +913,8 @@ def may_be_kept(stamps, mode, move, own, day, early):
     """Whether it was the person who cancelled what is cancelled now, or Google that put it on the date beside its own,
     shows only by the time: by an exception that Google took along, has not been touched since, and is not later than
     the series. With none, no date is cancelled."""
+    if mode == "local" and not early:
+        return stamps == "later" and either(mode, move, own, day)
     if lands(day, move) == day or mode in ("kept", "local"):
         return False
     pattern = {(date(2027, 5, 30) + timedelta(days=n)).isoformat() for n in range(20)}

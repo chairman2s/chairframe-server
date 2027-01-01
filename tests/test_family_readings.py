@@ -232,6 +232,7 @@ def test_saved_again_there_after_a_delete_that_did_not_arrive(tmp_path: Path, se
             h.safely(h.step, service)
         say(h, "c", "wall.1", delete=True)
         sync(h, service, "write crash")
+        h.now += 1000  # it could arrive late until then
         n = 0
 
         def plan(request: httpx.Request, at: int = at) -> str:

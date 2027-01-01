@@ -74,7 +74,16 @@ INSTANT_BLIND = (
     "a time or rule that a person gave a series in Outlook, in the same instant in which we changed it, was partly"
     " written over: that Outlook ignores If-Match"
 )
-ACCEPTED = (INSTANT, INSTANT_MOVE, INSTANT_OUTLOOK, INSTANT_BLIND)  # in the instant of a write of ours; no others
+INSTANT_CARRIED = (
+    "what a person gave one date in Google, in the same instant in which we moved its series, was lost: Google itself"
+    " left nothing of the date, since its day by UTC is another one now"
+)
+INSTANT_CANCEL = (
+    "a date that a person cancelled in Google, in the same instant in which we moved its series, is there: no other"
+    " date of it shows whether Google cancelled it for the move, and none is cancelled on a guess"
+)
+# In the instant of a write of ours; no others
+ACCEPTED = (INSTANT, INSTANT_MOVE, INSTANT_CARRIED, INSTANT_CANCEL, INSTANT_OUTLOOK, INSTANT_BLIND)
 ZONES = (HOME, HOME, HOME, HOME, "America/New_York", "Asia/Tokyo", "Europe/London")
 FIRST, LAST = date(2026, 12, 1), date(2029, 2, 1)  # the years looked at
 DAYS = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
@@ -1734,6 +1743,9 @@ class Oracle:
         # (event, date): what the wall or a phone, which still showed that date, said of one that its series does not
         # have any more. docs/family.md: it counts from when the date wakes. "" is a date as its series has it
         self.dreamt: dict[tuple[str, str], dict[str, Any]] = {}
+        # event -> date -> field -> (when, what): what a person last gave a date, by our own record, in any round. A
+        # date may have it again when it wakes, and nothing older. A time is (start, end, zone), as it is on the clock
+        self.given: dict[str, dict[str, dict[str, tuple[int, Any]]]] = {}
         self.behind: dict[str, set[str]] = {}  # events that some calendar could not have when all was last at rest
         self.fields = self.contested = 0
         self.unjudged: Counter[str] = Counter()
@@ -1768,6 +1780,8 @@ class Oracle:
         # there gave the whole series another
         self.anew: dict[str, Ev] = {}  # brought back here by a screen that knew that it was deleted: as it was then
         self.written_over: set[tuple[str, str, str]] = set()
+        # (when, event, field): what an event had as a screen here brought it back, and did not name
+        self.brought: set[tuple[int, str, str]] = set()
         # What a person changed while a write of ours was on its way to that event: event -> its parts, "" when deleted
         self.races: dict[str, set[str]] = {}
         self.put_back: dict[str, tuple[str, int]] = {}  # in a calendar where the program had read that it was gone
@@ -1807,6 +1821,11 @@ class Oracle:
                 }  # all of it: the new one gets every later edit of the old, title and all
         elif len(new) > 1:  # split when it had been deleted: that brought it back, with what it had here
             self.moved[new[1]] = new[0]
+        if new and (old or len(new) > 1):  # a split takes along what its dates have, also what is asleep
+            one, other = (new[0], old[0]) if old else (new[1], new[0])
+            for day, had in self.given.get(other, {}).items():
+                mine = self.given.setdefault(one, {}).setdefault(day, {})
+                mine.update({f: v for f, v in had.items() if f not in mine})
         for i in {**before, **after}:
             a, b = before.get(i), after.get(i)
             if a is None and b is None:
@@ -1871,12 +1890,15 @@ class Oracle:
                 if x.get(part) != y.get(part) and not (part.endswith(" gone") and part[:10] in arose):
                     if side != "hub" and " " in part and x.get("time") != y.get("time"):
                         self.loose.add((mark, part))  # the series was moved: what its dates lose is the service's doing
-                    name = part.rpartition(" ")[2]
+                    day, _, name = part.rpartition(" ")
                     same = (
                         bool(a)
                         and name in ("title", "location", "notes")
                         and x.get(part, x[name]) == y.get(part, y[name])
                     )
+                    if side != "hub" and part in y and f"{day} gone" in x and f"{day} gone" not in y:
+                        # Put back there, and it comes with what it copied of its series, which has another since
+                        same = same or (name in ("title", "location", "notes") and y[part] in self._series(mark, name))
                     if (
                         a
                         and not same
@@ -1886,6 +1908,8 @@ class Oracle:
                         and x.get(name) != y.get(name)
                     ):
                         self.along.add((self.n, mark, part))
+                    if day and not same and (self.n, mark, part) not in self.along:
+                        self._give(mark, day, name, x, y, side, b)
                     (self.echoes.add if same and name != part else self.echoes.discard)((mark, part))
                     shown = None
                     if part == "time" and side != "hub":
@@ -1898,6 +1922,112 @@ class Oracle:
         else:
             self.kinds["no effect"] += 1
 
+    def _series(self, mark: str, name: str) -> set[str]:
+        """Each text that the series itself has had since all was last at rest."""
+        old = self.agreed.get(mark)
+        said = [v for s in self.said.get(mark, {}).get(name, ()) for v in (s.before, s.after) if v is not None]
+        return {*said, *([old.said()[name]] if old else [])}
+
+    def _left_behind(self, mark: str, part: str, e: Ev, first: Ev, states: list[Ev]) -> bool:
+        """Whether a date has what its series had until a screen here changed that, and nobody ever gave it that date:
+        somebody gave it something else, or only saved it, and the app copied the rest (docs/family-google.md, `cfb`:
+        it goes along). Not when people changed the series in a calendar: that leaves its dates as they are. And not
+        what a date had of its own before, be it the same as its series."""
+        day, _, name = part.rpartition(" ")
+        got, edits = e.said().get(part), self.said.get(mark, {}).get(name, ())
+        if got is None or not edits or any(s.side != "hub" for s in edits) or day in first.dates:
+            return False
+        if self._was_given(mark, part, got, e) or self._moved_with(mark, part, got, back=True):
+            return False
+        if name != "time":
+            return got in {v.said()[name] for v in states}
+        return any(got == at and d not in first.dates for v in states for d, at in v.spans().items())
+
+    def _give(self, mark: str, day: str, name: str, x: dict[str, Any], y: dict[str, Any], side: str, e: Ev) -> None:
+        """Notes what a person gave one date, or that they took it away again: then it must not come back."""
+        if name == "gone":
+            return
+        put: Any = y.get(f"{day} {name}")
+        if put is None:
+            if day not in e.spans() or f"{day} gone" in y or (side != "hub" and x.get("time") != y.get("time")):
+                return  # not taken away: its series left it out, it was cancelled, or the service dropped it
+        elif name == "time":
+            put = e.dates[day]["start"], e.dates[day]["end"], e.tz  # type: ignore[index]
+        self.given.setdefault(mark, {}).setdefault(day, {})[name] = self.n, put
+
+    def give_asleep(self, mark: str, day: str, op: dict[str, Any]) -> None:
+        """The same for an edit here of a date that is not to be seen: of one asleep, or of an event that is deleted."""
+        put, had = op.get("set"), self.given.setdefault(mark, {}).setdefault(day, {})
+        if put is None:
+            had.update(dict.fromkeys(("title", "location", "notes", "time"), (self.n, None)))
+            return
+        for f in ("title", "location", "notes"):
+            if f in put:
+                had[f] = self.n, None if put[f] is None else squeeze(put[f])[: 255 if f != "notes" else None]
+        if put.get("start") and put.get("end"):
+            had["time"] = self.n, (put["start"], put["end"], HOME)
+        if put.get("cancelled"):
+            self.gone.add((mark, day))
+
+    def _was_given(self, mark: str, part: str, got: Any, e: Ev) -> bool:
+        """Whether this is the last that a person gave this date, in this event or in the one it was split from."""
+        day, _, name = part.rpartition(" ")
+        if not day:
+            return False
+        had = [g for m in {mark} | self._not_theirs(mark, day) if (g := self.given.get(m, {}).get(day, {}).get(name))]
+        if not had:
+            return False
+        value = max(had, key=lambda g: g[0])[1]
+        if value is None or got is None:
+            return False
+        if name == "time":
+            start, end, tz = value
+            fits = got in (span(start, end, tz), span(start, end, e.tz))
+        else:
+            fits = got == value
+        self.judged["a date: with what a person had last given it, before it was asleep"] += fits
+        return fits
+
+    def walk(self, mark: str, days: int) -> None:
+        """A screen here moved the series by some days, said of one of its dates: what its dates have goes along
+        (docs/family.md), also what is asleep."""
+
+        def there(day: str) -> str:
+            return (date.fromisoformat(day) + timedelta(days=days)).isoformat()
+
+        def moved(one: tuple[int, Any]) -> tuple[int, Any]:
+            n, v = one
+            return n, (*(there(x[:10]) + x[10:] for x in v[:2]), v[2]) if isinstance(v, tuple) else v
+
+        line, all_ = self._line(mark), {}
+        for m in sorted(line, key=lambda m: m == mark):
+            for day, had in self.given.get(m, {}).items():
+                all_.setdefault(there(day), {}).update({f: moved(v) for f, v in had.items()})
+        self.given[mark] = all_
+        self.gone |= {(mark, there(d)) for m, d in self.gone if m in line}
+        mine = {k: v for k, v in self.dreamt.items() if k[0] == mark}
+        self.dreamt = {k: v for k, v in self.dreamt.items() if k[0] != mark}
+        for (_, day), own in mine.items():
+            at = {k: there(v[:10]) + v[10:] for k, v in own.items() if k in ("start", "end") and v}
+            self.dreamt[mark, there(day)] = own | at
+
+    def _moved_with(self, mark: str, part: str, got: Any, back: bool = False) -> bool:
+        """Whether a text said of a date, in a calendar that still had the series where it was, is on the date that this
+        one became as a screen here moved the series. `back`: `part` is that other date."""
+        day, _, name = part.rpartition(" ")
+        if not day or name not in ("title", "location", "notes"):
+            return False
+        parts = self.said.get(mark, {})
+        for o in parts.get("time", ()):
+            if o.side != "hub" or not o.was or not o.now or o.was.start[:10] == o.now.start[:10]:
+                continue
+            days = date.fromisoformat(o.now.start[:10]) - date.fromisoformat(o.was.start[:10])
+            before = (date.fromisoformat(day) - days).isoformat() if back else day
+            s = (parts.get(f"{before} {name}") or [None])[-1]
+            if s and s.side != "hub" and s.n > o.n and s.after == got and s.now and before in s.now.spans():
+                return True
+        return False
+
     def dream(self, mark: str, day: str, op: dict[str, Any]) -> None:
         """An edit of a date that is asleep, taken here. Nothing of it is to be seen yet, so `note` cannot tell."""
         put = op.get("set")
@@ -1909,18 +2039,26 @@ class Oracle:
         else:
             new = had | put
         self.dreamt[mark, day] = new
+        self.give_asleep(mark, day, op)
         self.kinds["of a date that was asleep"] += 1
         self.asleep.pop((mark, day), None)
         if new.get("cancelled"):
             self.gone.add((mark, day))
 
+    def _not_theirs(self, mark: str, day: str) -> set[str]:
+        """What this was split from, if that has no such date (any more): what is said of it there is for this one."""
+        gone = self.deleted.keys() | self.went_on.keys()
+        line = self._line(mark) - {mark}
+        return {m for m in line if m in gone or m not in self.agreed or day not in self.agreed[m].spans()}
+
     def _from_the_split(self, mark: str, day: str, name: str, got: Any, first: Ev) -> bool:
         """Whether a date is cancelled because a person cancelled it in the event that this one was split from, in a
-        calendar that could not have the split and so still shows it there (docs/family.md: an edit of a date that a
-        split has given to another event goes to that one). Not when the date had something of its own that the old
-        event does not have there: "an edit beats a delete that did not know of it", and that is lost then."""
+        calendar that could not have the split or had not heard of it, and so still shows it there (docs/family.md:
+        an edit of a date that a split has given to another event goes to that one). Not when the date had something
+        of its own that the old event does not have there: "an edit beats a delete that did not know of it", and that
+        is lost then."""
         # Those that had not got that date (again) here themselves: then it would be for them
-        line = {m for m in self._line(mark) - {mark} if m not in self.agreed or day not in self.agreed[m].spans()}
+        line = self._not_theirs(mark, day)
         if name in ("title", "location", "notes") and got is not None:
             old = [s for m in line for s in self.said.get(m, {}).get(f"{day} {name}", ())]
             s = max(old, key=lambda s: s.n) if old else None
@@ -1931,10 +2069,13 @@ class Oracle:
             return False
         for m in line:
             for s in self.said.get(m, {}).get(f"{day} gone", ()):
-                if s.after and s.side in self.behind.get(m, ()):
+                if s.after and s.side != "hub" and (s.side in self.behind.get(m, ()) or m in self.went_on):
                     mine, theirs = first.dates.get(day) or {}, (s.was and s.was.dates.get(day)) or {}
                     fields = ("title", "location", "notes", "start", "end")
                     own = {f: mine[f] for f in fields if mine and mine[f] != on_that(first, day)[f]}
+                    for f in ("title", "location", "notes"):  # and what it was given since, in this one
+                        if (later := self.said.get(mark, {}).get(f"{day} {f}")) and later[-1].after is not None:
+                            own[f] = later[-1].after
                     if all(f in theirs and squeeze(theirs[f]) == squeeze(v) for f, v in own.items()):
                         self.judged["a date: cancelled in the event it was split from, where that is as it was"] += 1
                         return True
@@ -2110,7 +2251,10 @@ class Oracle:
                 squeeze(v)[:limit] for x in states for v in (getattr(x, f), *(d[f] for d in x.dates.values() if d))
             }
             for day, got in [("", getattr(e, f)), *((d, x[f]) for d, x in e.dates.items() if x)]:
-                if squeeze(got)[:limit] not in known | {v[:limit] for v in self._woke(mark, day, f)}:
+                text = squeeze(got)[:limit]
+                if day and any(self._was_given(m, f"{day} {f}", text, e) for m in family):
+                    continue
+                if text not in known | {v[:limit] for v in self._woke(mark, day, f)}:
                     yield "nobody's value", mark, f"{day} {f} is {got!r}, of {sorted(known)}, any of {sorted(family)}"
 
     def _unsaid(self, mark: str, e: Ev) -> Iterator[tuple[str, str, str]]:
@@ -2153,9 +2297,17 @@ class Oracle:
                 # It was cancelled, or put back: with what it or its series ever had, and not with what nobody ever said
                 ever = {x for v in states for x in (v.said()[name], v.said().get(part))}
                 ever |= {v for m in self._line(mark) for x, v in self.once.get((m, day), ()) if x == name}
-                if part not in spoken and now[part] not in ever:
+                if part not in spoken and now[part] not in ever and not self._was_given(mark, part, now[part], e):
                     yield "changed by nobody", mark, f"{part} is {now[part]!r}, which nobody gave it; {self._all(mark)}"
             if part in spoken or (day and (f"{day} gone" in spoken or day not in days)):
+                continue
+            if day and name != "gone" and self._left_behind(mark, part, e, first, states):
+                yield (
+                    "changed by nobody",
+                    mark,
+                    f"{part} is {now[part]!r}, which it only copied of its series before that was changed here; "
+                    f"{self._all(mark)}",
+                )
                 continue
             if day and day not in before and (part not in now or name != "gone" or self._once_gone(mark, day)):
                 # docs/family.md: what was once said of it was dormant. But nobody ever cancelled some
@@ -2187,6 +2339,8 @@ class Oracle:
                     self.unjudged[f"a date: {name}, that Outlook keeps when its series is changed"] += 1
                     continue
             if self._dreamt(mark, part, b, e) or self._from_the_split(mark, day, name, b, first):
+                continue
+            if self._was_given(mark, part, b, e) or self._moved_with(mark, part, b, back=True):
                 continue
             if name == "gone" and not b and self._there_and_edited(mark, day):
                 self.judged["a date: cancelled, seen again there for a moment and then edited: the edit wins"] += 1
@@ -2232,6 +2386,14 @@ class Oracle:
                 if own or x is None:
                     self.asleep[mark, day] = None if x is None else own
         self.agreed = dict(hub)
+        for mark, table in self.given.items():  # two may have spoken of a date: what holds is what it has now
+            for day, had in table.items() if mark in hub and hub[mark].rule else ():
+                if day not in hub[mark].spans() or (x := hub[mark].dates.get(day, {})) is None:
+                    continue
+                own = hub[mark].said()
+                for f, (n, _) in had.items():
+                    v = own.get(f"{day} {f}")
+                    had[f] = n, (x["start"], x["end"], hub[mark].tz) if v and f == "time" else v
         self.dreamt = {
             k: v for k, v in self.dreamt.items() if k[0] in hub and not (hub[k[0]].rule and k[1] in hub[k[0]].spans())
         }
@@ -2293,23 +2455,32 @@ class Oracle:
         """The times this event may have, if a person moved it while the app showed a series without its rule: Outlook
         gives cancelled dates back only when the rule is taken off and set again, in two writes. Nobody took the rule
         away then, so it has to be there still, from the new time on. Empty: it was not so."""
-        old, now, single = self.agreed.get(mark), edits[-1].now, edits
-        if edits[0].now and edits[0].now.rule and edits[0].side == "hub" and len({s.side for s in edits[1:]}) == 1:
-            old, single = edits[0].now, edits[1:]  # and that rule is what the two writes were for
-        if not old or not old.rule or not now or not single:
+        now, last = edits[-1].now, edits[-1]
+        single = [*itertools.takewhile(
+            lambda s: s.side == last.side and s.was and s.now and not s.was.rule and not s.now.rule, reversed(edits)
+        )][::-1]  # fmt: skip
+        if not now or not single:
             return []
-        if any(not s.was or not s.now or s.was.rule or s.now.rule or s.was.start != old.start for s in single[:1]):
+        # The rule is one that the series had until then, by whoever gave it
+        olds = [s.now for s in edits[: -len(single)] if s.now] or [self.agreed.get(mark)]
+        along: list[str] = []
+        for old in olds:
+            if not old or not old.rule or single[0].was.start != old.start:  # type: ignore[union-attr]
+                continue
+            # Who moves the first date to a day that the rule does not have moves the rule along (docs/family.md)
+            n = (date.fromisoformat(now.start[:10]) - date.fromisoformat(old.start[:10])).days
+            names = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
+            days = re.search(r"BYDAY=([A-Z,]+)", old.rule) if "FREQ=WEEKLY" in old.rule else None
+            mine = [old.rule]
+            if days:
+                moved = {names[(names.index(d) + n) % 7] for d in days[1].split(",")}
+                mine.append(old.rule.replace(days[1], ",".join(d for d in names if d in moved)))
+            for rule, end in [(x, m[1]) for x in mine if n and (m := re.search(r"UNTIL=(\d{8})", x))]:  # its last date
+                until = date(int(end[:4]), int(end[4:6]), int(end[6:])) + timedelta(days=n)
+                mine.append(re.sub(r"UNTIL=[^;]*", f"UNTIL={until:%Y%m%d}", rule))
+            along += mine
+        if not along:
             return []
-        if any(not s.was or not s.now or s.was.rule or s.now.rule for s in single):
-            return []
-        # Who moves the first date to a day that the rule does not have moves the rule along (docs/family.md)
-        n = (date.fromisoformat(now.start[:10]) - date.fromisoformat(old.start[:10])).days
-        names = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
-        days = re.search(r"BYDAY=([A-Z,]+)", old.rule) if "FREQ=WEEKLY" in old.rule else None
-        along = [old.rule]
-        if days:
-            moved = {names[(names.index(d) + n) % 7] for d in days[1].split(",")}
-            along.append(old.rule.replace(days[1], ",".join(d for d in names if d in moved)))
         rules = self._rules([*along, *self.ends.get(mark, ())], [now.start])
         return [replace(now, rule=r).said()["time"] for r in rules]
 
@@ -2394,9 +2565,13 @@ class Oracle:
                         want, got = want or base, got or base
             if part == "time" and got != want and (got == edits[-1].shown or self._cut_short(parts, want, got)):
                 continue
+            if got != want and (mark, part) in self.echoes and part not in now:
+                continue  # it is as its series, whose text was changed: nobody had given the date the old one
             if got != want and not (len(edits) == 1 and self._from_old(mark, edits[0], got)):
                 if self._in_the_instant(mark, part, edits, now, got):
                     continue
+                if (edits[-1].n, mark, part) in self.along and got == edits[-1].before:
+                    continue  # Google wrote over it: the date may keep what a person had given it
                 out.append(("edit lost", mark, f"{part} is {got!r}, not {want!r}: {edits}"))
         return out
 
@@ -2407,6 +2582,8 @@ class Oracle:
         if at != edits[-1].n or not (got == left or part not in now):
             return False
         day, _, name = part.rpartition(" ")
+        if day and name != "gone" and f"{day} gone" in now:
+            return False  # what it had may be lost so, but not the date itself, however Google came to cancel it
         for f in ("title", "location", "notes") if name == "gone" else ():  # and nothing else happened to that date
             said = [s.after for s in self.said[mark].get(f"{day} {f}", ())]
             states = [self.agreed.get(mark), *(v for s in self._all(mark) for v in (s.was, s.now))]
@@ -2440,7 +2617,11 @@ class Oracle:
         values = [s.after for s in edits] + [
             s.before
             for s in edits
-            if (mark, part) in self.loose or origin or (day and s.n in at) or (not day and mark in self.unshown)
+            if (mark, part) in self.loose
+            or origin
+            or (day and s.n in at)
+            or (not day and mark in self.unshown)
+            or (s.n, mark, part) in self.along  # Google wrote over it: the date may keep what a person had given it
         ]
         got = now.get(part)
         if day and name != "gone":
@@ -2503,8 +2684,25 @@ class Oracle:
             return
         if self._in_the_instant(mark, part, edits, now, now.get(part)):
             return
+        if self._was_given(mark, part, now.get(part), e):
+            return
+        if part not in now and self._moved_with(mark, part, edits[-1].after) and self._is_moved(mark, part, e, edits):
+            self.judged["a date: said where the series still was, and it is where the series went"] += 1
+            return
         what = f"{part} is {brief(e) if name == 'time' else got!r}"
         yield "nobody's value", mark, f"{what}, of {edits}; the whole: {self._all(mark)}"
+
+    def _is_moved(self, mark: str, part: str, e: Ev, edits: list[Said]) -> bool:
+        """And that other date has it."""
+        day, _, name = part.rpartition(" ")
+        now = e.said()
+        for o in self.said[mark].get("time", ()):
+            if o.side == "hub" and o.was and o.now:
+                days = date.fromisoformat(o.now.start[:10]) - date.fromisoformat(o.was.start[:10])
+                there = (date.fromisoformat(day) + days).isoformat()
+                if days and there in e.spans() and now.get(f"{there} {name}", now[name]) == edits[-1].after:
+                    return True
+        return False
 
     def _all(self, mark: str) -> list[Said]:
         return [s for ss in self.said[mark].values() for s in ss]
@@ -2534,6 +2732,8 @@ class Oracle:
         got = mine.get(day)
         text = None if got is None else squeeze(str(got.get(name) or ""))[:limit]
         if got is None or name not in got or text not in [s.after for s in edits]:
+            if text is None and self._in_the_instant(mark, part, edits, e.said(), None):
+                return
             yield "edit lost", mark, f"{part}, asleep, is {got!r} in the store, of {edits}"
 
     def _wanted(self, mark: str, day: str, cancels: list[Said]) -> bool:
@@ -2560,7 +2760,13 @@ class Oracle:
             return None
         # What the date shows after a change of the series there only because it showed that before is no edit of it
         parts = {p: ss for p, ss in parts.items() if (mark, p) not in self.echoes}
-        later = [s for p, ss in parts.items() if p.startswith(f"{day} ") and not p.endswith("gone") for s in ss]
+        later = [
+            s
+            for p, ss in parts.items()
+            if p.startswith(f"{day} ") and not p.endswith("gone")
+            for s in ss
+            if (s.n, mark, p) not in self.along  # nor what the service wrote over there when the series was changed
+        ]
         self.judged["  and whether an edit kept it"] += 1
         sides = {s.side for s in edits}
         return next((s for s in later if s.n > last and s.side not in sides and s.now and s.now.dates.get(day)), None)
@@ -2571,6 +2777,12 @@ class Oracle:
         clocks of the services differ, and what a service calls the time of an edit is that of its whole event."""
         parts, last = self.said[mark], edits[-1]
         if part.rpartition(" ")[2] in ("time", "gone") or self.moved.get(mark) or (mark, part) in self.loose:
+            return False
+        if (mark, part) in self.echoes or (
+            last.n,
+            mark,
+            part,
+        ) in self.brought:  # the last of them is nobody's: the date shows what it did
             return False
         if any(s.n > last.n for ss in parts.values() for s in ss) or last.after is None or mark in self.touched:
             return False
@@ -2612,6 +2824,8 @@ class Oracle:
             fields[:2] = [sorted({*xs, *(clean(x) for x in xs)}) for xs in fields[:2]]
         fields[3] = Oracle._rules([*fields[3], *ends], fields[0])
         lengths = {length(x.start, x.end) for ab in states for x in ab if x}
+        if any(fields[3]):  # who sees a start that the clocks skip sees a later one, and an end of their own beside it
+            fields[0] = list(dict.fromkeys([*fields[0], *(settled(x, z) for x in fields[0] for z in fields[2])]))
         for start, end, tz, rule in itertools.product(*fields):
             ends = {end, *(plus(start, n) for n in lengths)}
             for x in ends:
@@ -2882,8 +3096,8 @@ class Trouble(httpx.BaseTransport):
         """The program has this answer now. What it does not write down before it is killed, it does not know."""
         if sent := request.extensions["sent"]:
             sent.answered = True
-            if answer.status_code in (401, 429, 503):
-                self.refused(sent)
+            if answer.status_code in (401, 429, 503) or (answer.status_code == 412 and sent.kind == "delete"):
+                self.refused(sent)  # 412 says that this attempt did nothing, not that one before it did not either
             self.telling.append(("heard", sent))
             if sent.kind == "create" and (answer.is_success or answer.status_code in (409, 412)):
                 bare = self.name == "apple" and "etag" not in answer.headers
@@ -2897,6 +3111,8 @@ class Trouble(httpx.BaseTransport):
         some |= {i for i, x in self.asked.items() if not x.heard and i not in self.first}
         if some and answer.is_success and answer.content:
             text, here = unquote(answer.text), None
+            if request.method == "GET":  # one event by its address: a calendar file does not say that itself
+                text = f"{unquote(request.url.path)} {text}"
             path, query = request.url.path, request.url.query.decode()
             many = request.method in ("REPORT", "PROPFIND") or path.endswith(("/events", "/delta"))
             many = many and not re.search(r"(^|&)(iCalUID|(\$|%24)filter)=", query)
@@ -3001,6 +3217,7 @@ class Trouble(httpx.BaseTransport):
         i, oracle, people = unquote(q.url.path.rpartition("/")[2]), self.h.oracle, self.h.people["google"]
         write = q.method in ("PATCH", "PUT")
         old = people.one(i) if write else None
+        had = self.singles(i) if old and old.rule else {}
         answer = self.inner.handle_request(q)
         if q.method == "GET" and answer.is_success:
             text = unquote(str(q.url.path)) + answer.text
@@ -3021,7 +3238,10 @@ class Trouble(httpx.BaseTransport):
         # Moved by us: Google puts its dates back then, with all that a person has just given one, and brings back one
         # that they have just cancelled. Or they put one back, and it is cancelled again as all that we had cancelled
         times = json.loads(q.content).keys() & {"start", "end", "recurrence"}
-        if self.h.setting["rewrites"] != "reported" or not times or a["time"] == b["time"]:
+        if not times or a["time"] == b["time"]:
+            return answer
+        if self.h.setting["rewrites"] != "reported":
+            self.carried(i, old, new, had)
             return answer
         for part, said in oracle.said.get(old.mark, {}).items():
             day, _, f = part.rpartition(" ")
@@ -3032,9 +3252,65 @@ class Trouble(httpx.BaseTransport):
                 b.get(part) == s.after and (f != "gone" or s.after)
             ):
                 continue
+            if f != "gone" and s.after is not None and self.shows(i, old.tz, f, s.after):
+                continue  # Google has it still, if only beside the series, which does not have that date any more
             if len(hub := self.here(old.mark)) == 1:
                 oracle.raced[old.mark, part] = s.n, hub[0].get(part, hub[0].get(f)), INSTANT_MOVE
         return answer
+
+    def singles(self, i: str) -> dict[str, tuple[str, str, str]]:
+        """What Google itself has of the dates of a series, whatever their state: id -> (day, status, day by UTC)."""
+        events = self.h.google.calendars["primary"].events
+        zone = events[i]["start"].get("timeZone") or HOME if i in events else HOME
+        return {
+            k: (
+                o.get("date") or google_local(o, zone)[:10],
+                r["status"],
+                (o.get("date") or google_local(o, "UTC"))[:10],
+            )
+            for k, r in events.items()
+            if r.get("recurringEventId") == i
+            for o in (r["originalStartTime"],)
+        }
+
+    def carried(self, i: str, old: Ev, new: Ev, had: dict[str, tuple[str, str, str]]) -> None:
+        """We moved a series in a Google that leaves its dates what they have. Two things of the same instant are lost
+        all the same, both to be seen in Google and not in what the program did. A date whose day by UTC is another one
+        now is dropped by Google. And one that a person has just cancelled cannot be told from one that Google cancels
+        for the move, unless another date, which no person touched in that instant, shows that it does not do that."""
+        oracle = self.h.oracle
+        parts, seen = oracle.said.get(old.mark, {}), self.seen.get(i, oracle.n)
+        a, b, left = old.said(), new.said(), {day for day, *_ in self.singles(i).values()}
+        fresh = {p[:10] for p, ss in parts.items() if " " in p for s in ss if s.side == "google" and s.n > seen}
+        witness = any(day not in fresh for day, *_ in had.values())
+        if len(hub := self.here(old.mark)) != 1:
+            return
+        for part, said in parts.items():
+            day, _, f = part.rpartition(" ")
+            s = said[-1]
+            if not day or s.side != "google" or s.n <= seen or s.after != a.get(part) or s.after is None:
+                continue
+            if f == "gone" and not witness:
+                oracle.raced[old.mark, part] = s.n, None, INSTANT_CANCEL
+            elif f == "gone" and self.dropped_itself(i, day, had):
+                oracle.raced[old.mark, part] = s.n, None, INSTANT_CARRIED
+            elif f != "gone" and part not in b and day not in left and not self.shows(i, old.tz, f, s.after):
+                oracle.raced[old.mark, part] = s.n, hub[0].get(part, hub[0].get(f)), INSTANT_CARRIED
+
+    def shows(self, i: str, tz: str, name: str, value: Any) -> bool:
+        """Whether any date of this series that lives in Google has this, on whatever day: then it is not lost there."""
+        rows = [r for r in self.h.google.calendars["primary"].events.values() if r.get("recurringEventId") == i]
+        rows = [r for r in rows if r["status"] != "cancelled"]
+        if name == "time":
+            return value in [span(google_local(r["start"], tz), google_local(r["end"], tz), tz) for r in rows]
+        field_ = {"title": "summary", "location": "location", "notes": "description"}[name]
+        return any(squeeze(plain(r.get(field_, "")))[:255] == value[:255] for r in rows)
+
+    def dropped_itself(self, i: str, day: str, had: dict[str, tuple[str, str, str]]) -> bool:
+        """Whether nothing of a cancelled date is left in Google: not on its day, nor where its day by UTC is now."""
+        utc = {u for d, status, u in had.values() if d == day and status == "cancelled"}
+        rows = [(d, u) for d, status, u in self.singles(i).values() if status == "cancelled"]
+        return bool(utc) and not any(d == day or u in utc for d, u in rows)
 
     def here(self, mark: str) -> list[dict[str, Any]]:
         """What the wall has now of the events of this mark."""
@@ -3057,7 +3333,10 @@ class Trouble(httpx.BaseTransport):
             times = times and bool(asked) and asked == self.h.outlook._etag(there)
         old = p.one(i) if (times or blind) and i in self.h.outlook.events else None
         answer = self.inner.handle_request(q)
-        if q.method == "GET" and answer.is_success:
+        # An answer with nothing but ids and versions shows nothing of a date: its series has no other version for it
+        chosen = re.search(r"[?&]\$select=([^&]*)", unquote(str(q.url)))
+        ids = chosen and "subject" not in chosen[1].split(",")
+        if q.method == "GET" and answer.is_success and not ids:
             text = unquote(str(q.url.path)) + answer.text
             self.seen |= {x: oracle.n for x in self.h.outlook.events if x in text}
         new = p.one(i) if old and old.rule and answer.is_success else None
@@ -3421,14 +3700,25 @@ class House:
         for k in keys:
             keys += [d for d in self.store._splits.get(k, {}).values() if d not in keys]
         before = {k: read_hub(self.store, k) for k in keys}
+        # What is said under the key that an event had before a split may be for the one that goes on
+        others = {}
+        if "@" in op["key"] or not before[keys[0]]:
+            others = {k: read_hub(self.store, k) for k in self.store.all("events") if k not in keys}
         self.same_people(keys)
-        dead = self.dead_here.get(keys[0])
+        dead, main = self.dead_here.get(keys[0]), keys[0]
+        known = main in self.called
         rev = self.store.rev
-        raw = self._raw(op, keys)
+        raw = self._raw(op, [*keys, *others])
         try:
             (answer,) = self.store.apply(who, [copy.deepcopy(op)], tz=HOME)
         finally:  # a server that is killed here has saved it, or it has not
             after = {k: read_hub(self.store, k) for k in keys}
+            for k, e in others.items():
+                if (now := read_hub(self.store, k)) != e:
+                    before[k], after[k] = e, now
+            if "occurrence" in op and (a := before[main]) and (b := after[main]) and a.start[:10] != b.start[:10]:
+                by = date.fromisoformat(b.start[:10]) - date.fromisoformat(a.start[:10])
+                self.oracle.walk(b.mark, by.days)
             self.oracle.note("hub", before, after, who)
             self.folk |= {k: (self.store.get("events", k) or {}).get("people") for k, e in after.items() if e}
             self.called |= {k: e.mark for es in (before, after) for k, e in es.items() if e}
@@ -3443,11 +3733,21 @@ class House:
             if "split" in op and new and not before[op["to"]] and gone:  # what others say of it is for the new one
                 put = {{"start": "time"}.get(k, k) for k in op["set"]}
                 self.oracle.went_on[self.called[key]] = new.mark, self.oracle.n, put
+                self.oracle.came_from.setdefault(new.mark, self.called[key])
+        again = op["coll"] == "events" and "set" in op and "split" not in op and not before[main] and known
+        if again and (e := after[main]):  # a deleted event is back: what it has besides was said by others, before
+            self.oracle.brought |= {
+                (self.oracle.n, e.mark, f) for f in {"title", "location", "notes"} - op["set"].keys()
+            }
         if raw is not None and "error" not in answer:
             day = op["key"].partition("@")[2]
-            for k, x in (self._raw(op, keys) or {}).items():
-                e = after.get(k)
-                if x == raw.get(k) or not e or not (b := before.get(k)):
+            if not after[main] and main in self.called and answer.get("rev", 0) > rev:
+                same = all(before[k] == after[k] for k in after)
+                if same:  # it counts from when the event is there again
+                    self.oracle.give_asleep(self.called[main], day, op)
+            for k, x in (self._raw(op, [*keys, *others]) or {}).items():
+                e = after.get(k) or others.get(k)
+                if x == raw.get(k) or not e or not (b := before.get(k) or others.get(k)):
                     continue
                 if day not in e.spans():
                     self.oracle.dream(e.mark, day, op)

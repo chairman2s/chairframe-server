@@ -1490,13 +1490,33 @@ def a_delete_that_never_arrives(f: Family) -> None:
 def test_saved_again_there_after_a_delete_that_did_not_arrive(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, seen: int
 ) -> None:
-    """Nothing was changed in it, but it has another version. If we had seen it in the old one since we asked, our
-    delete had not arrived, and nobody has put it back. If not, nobody can know, and it stays."""
+    """Nothing was changed in it, but it has another version. If we had seen it in the old one so long after we asked
+    that our delete could no more arrive, nobody has put it back. If not, nobody can know, and it stays."""
     f = Family(tmp_path, kind)
     a_delete_that_never_arrives(f)
+    f.now += sync_.LATE_SECONDS
     only_reads(f, monkeypatch, seen)
     f.a.edit("Football")
     ends(f, GONE if seen else LIVES)
+
+
+@pytest.mark.parametrize("kind", ["outlook", "google", "apple"])
+def test_seen_after_our_delete_that_arrives_late_and_then_put_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """That it was still there after we asked does not show that our delete never comes. Here it came, and a person has
+    put the event back before we looked again."""
+    f = Family(tmp_path, kind)
+    live(f)
+    f.delete("events", "e1")
+    f.a.net = "late"
+    f.step(f.link_a)
+    late, f.a.soon, f.a.net = f.a.soon, [], ""
+    only_reads(f, monkeypatch)
+    late[0]()
+    assert not f.a.events
+    f.a.restore()
+    ends(f, LIVES)
 
 
 @pytest.mark.parametrize("then", ["delete here", "delete here + delete A + restore A", "nothing"])
@@ -1547,6 +1567,7 @@ def test_a_list_that_does_not_come_to_its_end(tmp_path: Path, monkeypatch: pytes
     """What the service has seen in the first part of it is saved all the same (`Service.still`)."""
     f = Family(tmp_path)
     a_delete_that_never_arrives(f)
+    f.now += sync_.LATE_SECONDS
     ((i, r),) = f.a.events.items()
 
     def changes(token: str | None) -> Changes:

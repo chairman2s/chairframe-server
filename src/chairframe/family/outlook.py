@@ -687,6 +687,7 @@ class _View:
     unfinished: bool = False  # the marker is there and counts
     zone: str = ""  # of the series, also when it is all day
     kept: dict[str, dict[str, Any]] = field(default_factory=dict)  # dates reported as they were, not as they are
+    back: list[str] = field(default_factory=list)  # cancelled there, put back here, and Outlook did not take that
 
     def unseen(self) -> tuple[str, ...]:
         """Dates that are reported as they were meant, without anything there that says so."""
@@ -964,7 +965,7 @@ class OutlookCalendar:
             state = {}
         state = state if isinstance(state, dict) else {}
         if state.get("of", "" if raw["id"] in self._copies else _mark(raw["id"])) != _mark(raw["id"]):
-            for n in ("todo", "kept"):  # of the event that it is a copy of; the copy is as Outlook shows it
+            for n in ("todo", "kept", "back"):  # of the event that it is a copy of; the copy is as Outlook shows it
                 state.pop(n, None)
         ours = state.get("ours") or {}
         recurrence = raw.get("recurrence")
@@ -1001,6 +1002,11 @@ class OutlookCalendar:
                 s.start, s.end, s.rrule = mine.start, mine.end, mine.rrule
         s.overrides = {d: dict(x.own) for d, x in seen.items() if x.own}
         view.real = _when_key(s, rule)
+        for d, own in (state.get("back") or {}).items():
+            if d in seen and not seen[d].raw and not state.get("todo"):  # still: nobody has cancelled it since
+                view.back.append(d)
+                s.overrides.pop(d)
+                s.overrides |= {d: dict(own)} if own else {}
         if rule and state.get("kept") and ours.get("rrule") and not state.get("todo"):
             mine = replace(s, start=ours["start"], end=ours["end"], rrule=ours["rrule"])
             if _when_key(mine, self._rule(mine)) == view.real:  # else a person changed the series since
@@ -1219,7 +1225,7 @@ class OutlookCalendar:
         pattern = _shift(s.start, s.end, day)
         times = [tuple(before[n]) for n in ("when", "then") if before.get(n)] if before else []
         to_be_at = self._on_the_clock(*_span(to_be, pattern), zone, to_be.get("second") or ())
-        own, reset, had = dict(to_be), [], False
+        own, reset, lacked, had, ours = dict(to_be), [], [], False, False
         for part in (("title",), ("location",), ("notes",), ("start", "end", "second")):
             now = {f: x.own[f] for f in part if f in x.own}
             meant = {f: to_be[f] for f in part if f in to_be}
@@ -1231,12 +1237,15 @@ class OutlookCalendar:
                 its = whose.whose(now, was, wrote=(_plain(meant),))
                 if meant and not now and _plain(meant)[f] == _PLAIN[f](getattr(s, f)):
                     continue  # the series has the same by now
+            ours = ours or its == whose.OURS
             if not now and meant:
-                reset.append(part)
+                (reset if before is None or any(f in before["own"] for f in part) else lacked).append(part)
             elif now and its != whose.PERSON:  # nothing at all, no place or no notes, is what a person may give it too
                 had = had or any(now.values())
             elif now:
                 own = {f: v for f, v in own.items() if f not in part} | now
+        if written or ours:  # else it had no such thing before our change either: nobody took that away
+            reset += lacked
         if reset and (written or ((written is None or before) and (had or not x.own))):
             own = {f: v for f, v in own.items() if not any(f in part for part in reset)}
         return own
@@ -1252,11 +1261,12 @@ class OutlookCalendar:
             updated=_stamp(raw) + self._ahead,
             series=view.series,
             raw={
+                "ical": raw.get("iCalUId") or "",  # as Outlook has it; `uid` is what is in it
                 "read_only": _read_only(raw),
                 "meeting": _meeting(raw),
                 "extras": {n: raw[n] for n in _EXTRAS if raw.get(n) is not None},
                 # What was given up, or cannot be finished, is reported all the same: then the family has to be told
-                "partly": bool(view.kept or view.unfinished),
+                "partly": bool(view.kept or view.back or view.unfinished),
             },
             born="" if copy else _prop(raw, BORN_PROP) or "",
             mark="" if copy else _prop(raw, BORN_PROP) or "",
@@ -1400,13 +1410,16 @@ class OutlookCalendar:
 
     def _give_up(self, event: str) -> dict[str, Any] | None:
         """What is left of a change that Outlook refuses is not tried again, and no longer reported as if it were
-        there. The dates that Outlook dropped with it are reported as they were: nobody took them away."""
+        there. The dates that Outlook dropped with it are reported as they were: nobody took them away. One that is
+        still cancelled there, and was to come back, is reported as it is here: nobody cancels it once more."""
         raw = self._read(event)
         todo = (view := self._view(raw)).state.get("todo") if raw else None
         if not raw or not todo or (view.unfinished and view.rule is None):
             return raw
         kept = _kept(todo["old"], view, todo["old"].keys(), _dropped(todo)) if view.unfinished else {}
-        state = self._state(view.state.get("ours") or {}, kept=kept, of=raw["id"])
+        said = view.series.overrides
+        back = {d: said.get(d, {}) for d, x in view.seen.items() if not x.raw and not said.get(d, {}).get("cancelled")}
+        state = self._state(view.state.get("ours") or {}, kept=kept, of=raw["id"], back=back)
         return self._patch_master(raw, {"singleValueExtendedProperties": [state]})
 
     # -- writing
@@ -1527,8 +1540,11 @@ class OutlookCalendar:
 
     def update(self, remote: Remote, series: Series) -> Remote:
         self.arrived = {}
-        raw = self._read(remote.remote_id)
-        if raw is None or not self._here(raw):
+        # Read last: what somebody does between that and our write may be lost. A delete in between shows after it
+        uid = (remote.raw or {}).get("ical")  # not in what an older version has kept
+        gone = bool(uid) and not self._here({"id": remote.remote_id, "iCalUId": uid})
+        raw = None if gone else self._read(remote.remote_id)
+        if raw is None or (not uid and not self._here(raw)):
             raise Changed("It is no longer in Outlook", gone=True)
         if _etag(raw) != remote.etag:
             raise Changed("It was changed in Outlook")
@@ -1581,8 +1597,8 @@ class OutlookCalendar:
         want, rule = self._normal(series)
         view = self._view(raw)
         patch, moved = self._differences(raw, view, want, rule)
-        marked = bool(view.state.get("todo"))
-        meant = view.state["todo"]["series"] if marked and view.unfinished else None
+        marked = bool(view.state.get("todo") or view.back)
+        meant = view.state["todo"]["series"] if view.state.get("todo") and view.unfinished else None
         cancelled = {d for d, x in view.seen.items() if not x.raw}
         back = {d for d in cancelled if not want.overrides.get(d, {}).get("cancelled")}
         if rule and back:
@@ -1597,7 +1613,7 @@ class OutlookCalendar:
         )
         old = {d: _as_it_is(x, view.series) for d, x in view.seen.items()}
         old |= view.kept
-        if marked and view.unfinished:  # what it was before the change that was cut off
+        if meant:  # what it was before the change that was cut off
             before = view.state["todo"]
             old |= _kept(before["old"], view, before["old"].keys(), _dropped(before))
         if moved and rule:  # should Outlook leave a date at its time: that time as it is read in the series to come
@@ -1607,7 +1623,7 @@ class OutlookCalendar:
                     old[d] = {**old[d], "then": then}
         todo = None
         if need:
-            before_that = marked and view.unfinished and _dropped(view.state["todo"])
+            before_that = meant and _dropped(view.state["todo"])
             texts = {f: _mark_of(f, getattr(want, f)) for f in _TEXTS}
             todo = {"series": _as_json(want), "old": old, "moved": bool(moved or before_that), "texts": texts}
         elif meant and rule:
@@ -1674,10 +1690,10 @@ class OutlookCalendar:
             raw = self._single_dates(raw, view, want, rule, steps, refused, silently)
         # What was refused and went with the old times is still reported: else it looks as if a person took it away
         kept = silently | (_kept(old, self._view(raw), refused.keys(), moved) if refused else {})
-        if marked or kept:
-            raw = self._patch_master(
-                raw, {"singleValueExtendedProperties": [self._state(_ours(want), kept=kept, of=raw["id"])]}
-            )
+        still = {d: want.overrides.get(d, {}) for d in refused if d in view.seen and not view.seen[d].raw}
+        if marked or kept or still:
+            state = self._state(_ours(want), kept=kept, of=raw["id"], back=still)
+            raw = self._patch_master(raw, {"singleValueExtendedProperties": [state]})
         if refused:
             raise Refused(refused[min(refused)])
         return raw
@@ -1963,16 +1979,22 @@ class OutlookCalendar:
 
     @staticmethod
     def _state(
-        ours: dict[str, Any], todo: dict[str, Any] | None = None, kept: dict[str, Any] | None = None, of: str = ""
+        ours: dict[str, Any],
+        todo: dict[str, Any] | None = None,
+        kept: dict[str, Any] | None = None,
+        of: str = "",
+        back: dict[str, Any] | None = None,
     ) -> dict[str, str]:
-        """`of`: the id of the event that `todo` and `kept` are about, as a copy of it gets them too."""
+        """`of`: the id of the event that the others are about, as a copy of it gets them too. `back`: see `_View`."""
         state: dict[str, Any] = {"ours": ours}
-        if of and (todo or kept):
+        if of and (todo or kept or back):
             state["of"] = _mark(of)
         if todo:
             state["todo"] = todo
         if kept:
             state["kept"] = kept
+        if back:
+            state["back"] = back
         return {"id": STATE_PROP, "value": json.dumps(state, ensure_ascii=False, separators=(",", ":"))}
 
     # -- what fits

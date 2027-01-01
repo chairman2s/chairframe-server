@@ -11,6 +11,7 @@ import sys
 from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
+from urllib.parse import quote
 
 import httpx
 import pytest
@@ -1608,3 +1609,20 @@ def test_a_version_that_any_answer_has_shown_since_holds_a_write_back(fake: Outl
     now = o.get(made.remote_id)
     assert now.series.title == ("Theirs" if shown else "Ours")
     assert o.update(now, replace(now.series, title="Later")).series.title == "Later"
+
+
+@pytest.mark.parametrize("filters", [True, False])
+def test_the_event_is_read_last_before_it_is_written(fake, filters):
+    """What somebody does between our last look and our write may be lost."""
+    fake.filters_uid = filters
+    o = link(fake)
+    made = o.create("e1", WEEKLY)
+    o.changes(None)
+    asked, call = [], o._call
+    o._call = lambda method, path, *a, **k: (asked.append((method, path)), call(method, path, *a, **k))[1]
+    o.update(made, replace(made.series, title="Other"))
+    first = next(i for i, (method, _) in enumerate(asked) if method == "PATCH")
+    assert asked[first - 1] == ("GET", f"/me/events/{quote(made.remote_id, safe='')}")
+    old = replace(o.get(made.remote_id), raw=None)  # as an older version has kept it
+    o.update(old, replace(made.series, title="Third"))
+    assert o.get(made.remote_id).series.title == "Third"

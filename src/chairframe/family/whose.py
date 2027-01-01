@@ -86,6 +86,14 @@ def edits(
     return out
 
 
+def cancelled_there(now: Mapping[str, Any], was: Mapping[str, Any]) -> frozenset[str]:
+    """The dates that a person has cancelled in a calendar: this reading of it shows them so, and the one before did
+    not. `now`, `was`: units (sync.units), without what the service only dropped (Remote.unseen). Nothing else gives
+    the sync the right to cancel a date here (`_Run._edit`)."""
+    dead = {n[2:] for n, own in now.items() if n.startswith("o:") and own and own.get("cancelled")}
+    return frozenset(d for d in dead if not (was.get(f"o:{d}") or {}).get("cancelled"))
+
+
 def only_zone(now: Mapping[str, Any], was: Mapping[str, Any], home: str = "UTC") -> bool:
     """Whether an event that does not repeat, and did not, got another zone and still begins and ends when it did. That
     is less than any move of it, and no reason to keep what somebody deletes. `now`, `was`: units (sync.units)."""
