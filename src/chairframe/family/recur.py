@@ -98,6 +98,13 @@ def moments(start: datetime, end: datetime, tz: str, second: Collection[str] = (
     return a, b if b >= a else a + length
 
 
+def ends_first(start: str, end: str, tz: str, second: Collection[str] = ()) -> bool:
+    """Whether this end is before that start, and not only on the clocks, in the night they go back. Of one kind."""
+    if len(start) != len(end) or end >= start:
+        return len(start) == len(end) == 10 and end == start
+    return len(end) == 10 or not ("end" in second or twice(end, tz))
+
+
 def _utc(at: datetime, tz: str, second: bool = False) -> datetime:
     return at.replace(tzinfo=zone(tz), fold=int(second)).astimezone(UTC)
 
@@ -115,6 +122,14 @@ def second(start: str, end: str, tz: str, said: Collection[str] = ()) -> list[st
         if "end" not in out and _utc(b, tz) < begins:
             out.append("end")
     return out
+
+
+def before_a_jump(start: str, end: str, tz: str) -> str:
+    """How an end is written that is to be at that very time, when its start is in the hour that the clocks skip and
+    both are moved on by it (`moments`)."""
+    if min(len(start), len(end)) <= 10 or not tz or (by := _jump(datetime.fromisoformat(start), tz)) <= timedelta():
+        return end
+    return show(datetime.fromisoformat(end) - by, False)
 
 
 def rezoned(own: Mapping[str, Any], old: str, new: str) -> dict[str, Any]:
@@ -440,6 +455,11 @@ def written(rrule: str, **new: str | None) -> str:
     return ";".join(out + [f"{k}={v}" for k, v in new.items() if v is not None])
 
 
+def pattern(rrule: str) -> str:
+    """The rule without its end."""
+    return written(rrule, UNTIL=None, COUNT=None)
+
+
 def until(day: date, timed: bool, tz: str = "") -> str:
     """UNTIL for a series whose last possible date is this one. RFC 5545 wants UTC for an event with a zone; it is the
     end of the day there, so that it holds when the time of day changes."""
@@ -491,50 +511,91 @@ def for_people(rrule: str, start: str, tz: str) -> str:
 
 @dataclass(slots=True)
 class Move:
-    rrule: str  # UNTIL is as it was: see refit
+    rrule: str  # UNTIL and COUNT are as they were: see ended
     start: date  # the new first date
     where: Callable[[date], date | None]  # the new date for one of the pattern's; None: it has none any more
+    days: int = 0  # how far the days went
+    # By month or year: the last day of the month or year in which it is to end, for its last date before. None: each
+    # date has one in its place
+    stop: Callable[[date], date] | None = None
+
+
+def ended(rrule: str, start: str, tz: str, move: Move) -> tuple[str, int]:
+    """The rule of a series that was moved, and how many days its UNTIL goes along. It ends in the month that it ended
+    in, or as many months later as it was moved: "the 31st, ten times" that becomes "the 30th" has more dates until
+    then. UNTIL goes as far as the days, unless a date would be gained or lost by that."""
+    was, p = rule(rrule, start, tz), parse(rrule)
+    if not move.stop or not (p.count or p.until) or was.last >= LAST_DAY:
+        return move.rrule, move.days
+    stop = move.stop((was.between(was.start, was.last + DAY) or [was.start])[-1])
+    new = Rule(parse(pattern(move.rrule)), move.start)
+    dates = new.between(move.start, stop + DAY) or [move.start]
+    if p.count:
+        return written(move.rrule, COUNT=str(len(dates))), 0
+    last, after = was.until + timedelta(days=move.days), new.next(stop + DAY)
+    if last < dates[-1] or (after and last >= after):
+        last = dates[-1]
+    return move.rrule, (last - was.until).days
 
 
 def fits(rrule: str, day: date) -> bool:
     """Whether the rule's own days include this one, were it the first date."""
-    r = Rule(parse(written(rrule, UNTIL=None, COUNT=None)), day)
+    r = Rule(parse(pattern(rrule)), day)
     return day in r._period(0)
 
 
-def moved(rrule: str, start: date, old: date, new: date) -> Move:
+def _or_the_last(p: Parts) -> int:
+    """The day of the month of "the 30th, or the last day of a shorter month" (28, 29 and 30, the last of them). 0: the
+    rule is another."""
+    days, most = sorted(p.bymonthday), max(p.bymonthday, default=0)
+    return most if p.bysetpos == (-1,) and not p.byday and most > 28 and days == [*range(28, most + 1)] else 0
+
+
+def moved(rrule: str, start: date, old: date, new: date) -> Move | None:
     """The series after its date `old` was moved to `new`: "every Tuesday" becomes "every Wednesday", "the 15th" "the
-    17th", "the second Tuesday" "the third Monday". A rule where it is not plain what was meant stays as it is."""
+    17th", "the second Tuesday" "the third Monday", "the 30th or the last day" "the 31st or the last day". None: a rule
+    that cannot go to another day ("the last weekday of the month"), or that does not have `old`."""
     p, n = parse(rrule), (new - old).days
-    stay = Move(rrule, start, lambda d: d)
     if not n:
-        return stay
+        return Move(rrule, start, lambda d: d)
     if p.freq in ("DAILY", "WEEKLY"):
         if p.bymonthday or p.bysetpos:
-            return stay
+            return None
         change: dict[str, str | None] = {}
         if p.byday:
             change["BYDAY"] = ",".join(WEEKDAYS[d] for d in sorted((wd + n) % 7 for _, wd in p.byday))
             if p.interval > 1 and p.freq == "WEEKLY":  # which week a day belongs to must not change
                 change["WKST"] = WEEKDAYS[(p.wkst + n) % 7]
-        return Move(written(rrule, **change), start + timedelta(days=n), lambda d: d + timedelta(days=n))
+        return Move(written(rrule, **change), start + timedelta(days=n), lambda d: d + timedelta(days=n), n)
 
-    if p.bysetpos or p.byyearday or (p.byday and (p.bymonthday or len(p.byday) > 1 or not p.byday[0][0])):
-        return stay
-    monthly = p.freq == "MONTHLY"
+    or_last = _or_the_last(p)
+    if (
+        (p.bysetpos and not or_last)
+        or p.byyearday
+        or (p.byday and (p.bymonthday or len(p.byday) > 1 or not p.byday[0][0]))
+    ):
+        return None
+    monthly, kept = p.freq == "MONTHLY", None
     change = {}
     if p.bymonth and new.month != old.month:
         if old.month not in p.bymonth:
-            return stay
+            return None
         change["BYMONTH"] = ",".join(str(m) for m in sorted({*p.bymonth, new.month} - {old.month}))
     size, old_size = monthrange(new.year, new.month)[1], monthrange(old.year, old.month)[1]
-    if p.bymonthday:
+    if or_last:
+        if old.day != min(or_last, old_size):
+            return None
+        days = [*range(28, new.day + 1)] if new.day > 28 else [new.day]
+        change |= {"BYMONTHDAY": ",".join(map(str, days)), "BYSETPOS": "-1" if new.day > 28 else None}
+    elif p.bymonthday:
         if not _counted(old.day, old_size, p.bymonthday):
-            return stay
+            return None
         same = old.day - old_size - 1 in p.bymonthday and new.day - size - 1 in p.bymonthday  # both the last day
         if not same:
             keep = set(p.bymonthday) - {old.day, old.day - old_size - 1}
             change["BYMONTHDAY"] = ",".join(str(d) for d in sorted({*keep, new.day}))
+            # Which day is which: not by their order, for the one that moves may pass another, or come to the same
+            kept = keep if monthly or p.bymonth else None
     elif p.byday:
         which = p.byday[0][0]
         if monthly or p.bymonth:
@@ -548,31 +609,48 @@ def moved(rrule: str, start: date, old: date, new: date) -> Move:
     before, after = Rule(p, start), Rule(parse(rrule), new)
 
     def period(r: Rule, at: int) -> list[date]:
-        if not monthly:
-            return r.in_year(at) if at <= LAST_DAY.year else []
-        y, m = divmod(at, 12)
-        return r.in_month(y, m + 1) if y <= LAST_DAY.year else []
+        y, m = divmod(at, 12) if monthly else (at, 0)
+        if y > LAST_DAY.year:
+            return []
+        out = r.in_month(y, m + 1) if monthly else r.in_year(y)
+        return out[-1:] if r.p.bysetpos else out
 
     def number(d: date) -> int:
         return d.year * 12 + d.month - 1 if monthly else d.year
 
+    def stop(last: date) -> date:
+        y, m = divmod(number(last) + far, 12) if monthly else (last.year + far, 11)
+        return date(y, m + 1, monthrange(y, m + 1)[1]) if y <= LAST_DAY.year else LAST_DAY
+
     far = number(new) - number(old)
 
     def where(d: date) -> date | None:
-        there, then = period(before, number(d)), period(after, number(d) + far)
-        if d not in there:
-            return d + timedelta(days=n)
-        i = there.index(d)
-        return then[i] if i < len(then) else None
+        there = period(before, number(d))
+        if d not in there:  # the first date, which is none of the rule's: in the same month as before, as that counts
+            last = stop(d)
+            first = last.replace(day=1) if monthly else date(last.year, 1, 1)
+            return min(max(d + timedelta(days=n), first), last)
+        if kept is None:
+            i, then = there.index(d), period(after, number(d) + far)
+            return then[i] if i < len(then) else None
+        left = monthrange(d.year, d.month)[1] + 1 - d.day  # days from the end of its month
+        stays = d.day in kept or -left in kept
+        month = new.month if d.month == old.month and not stays else d.month
+        then = [x for x in period(after, number(d) + (0 if stays else far)) if monthly or x.month == month]
+        if stays and d.day not in kept:
+            return next((x for x in then if monthrange(x.year, x.month)[1] + 1 - x.day == left), None)
+        return next((x for x in then if x.day == (d.day if stays else new.day)), None)
 
-    first, at = where(start), number(start) + far
+    # Of several days in its first month, the one that moves may have passed the first
+    begins = [x for d in {start, *period(before, number(start))} if d >= start and (x := where(d))]
+    first, at = min(begins, default=None), number(start) + far
     while first is None:  # the 31st in a month without one
         at += p.interval
         found = period(after, at)
         if at > number(LAST_DAY):
-            return stay
+            return None
         first = found[0] if found else None
-    return Move(rrule, first, where)
+    return Move(rrule, first, where, n, stop)
 
 
 # ---- what a page shows ----

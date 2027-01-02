@@ -17,6 +17,10 @@ class ServiceDown(Exception):
         self.retry_after, self.undone = retry_after, undone
 
 
+class NotThere(ServiceDown):
+    """The service does not know this one calendar. It may be a passing fault of the service: it is asked again."""
+
+
 def undone(method: str, status: int = 0) -> bool:
     """Whether a request that failed changed nothing: it only reads, or the service says that it did not take it up
     (429: RFC 6585, 4; 503: RFC 9110, 15.6.4). A 500 or a 504 can come after the work was done."""
@@ -52,6 +56,10 @@ class ServerClock:
 
 class Denied(Exception):
     """The person must log in again."""
+
+
+class Closed(Denied):
+    """This one calendar is not there any more, or no longer open to the login: nothing can be in it for us."""
 
 
 class Changed(Exception):
@@ -101,6 +109,7 @@ class Remote:
     stamp: float = field(default=0.0, kw_only=True, compare=False)  # by its clock, and no change of ours. 0: not known
     series: Series | None = None
     raw: Any = None  # as the service gave it, for writing back what we do not understand
+    half: bool = False  # the service did not let us put right what is left of it there: to be asked for again
     untouched: bool = False  # the service itself says that nothing was done to it since it was made
     born: str = ""  # which of our creates made it: another one each time, and the same in a copy that a person makes
     mark: str = ""  # which of our creates made it, when we chose that before we sent it (`Service.creates`)
@@ -170,6 +179,9 @@ class Service(Protocol):
     was_gone: bool
     # Whether an id is that of one event in all the calendars of the login. May be left out: no
     one_mailbox: bool
+    # Whether an id in this calendar is that of the event with that id in another calendar of the login, moved by a
+    # person. May be left out: then nobody can tell.
+    same_id: Callable[[str, str], bool]
     # Set before `create`: what `extras` said of the event that was here in its place, or that it was split from. The
     # new one gets it too. None: nothing.
     extra: Any

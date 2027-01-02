@@ -554,49 +554,6 @@ def _single(reader: _Reader, c: Component, s: Series, d: str, home: str) -> dict
     return own
 
 
-_STAMPS = ("LAST-MODIFIED", "DTSTAMP", "CREATED", "SEQUENCE", ZONE, MARK, WROTE)
-
-
-_PLACE = ("RECURRENCE-ID", "DTSTART", "DTEND", "RRULE", "RDATE", "EXDATE")
-
-
-def saved_again(now: str, before: str) -> bool:
-    """Whether a file has all that it had before, to the letter, but was saved by an app since. An app may write out a
-    date that has nothing of its own."""
-
-    def all_of(c: Component, but: tuple[str, ...] = _STAMPS) -> Any:
-        props = sorted((p.name, p.value, sorted(p.params.items())) for p in c.props if p.name not in but)
-        return props, sorted(map(all_of, c.children))
-
-    def says(raw: str) -> tuple[Any, float]:
-        events = [c for c in parse(raw).children if c.name == "VEVENT"]
-        master = next((c for c in events if not c.get("RECURRENCE-ID")), None)
-        out = []
-        for c in events:
-            if master and c is not master and all_of(c, _STAMPS + _PLACE) == all_of(master, _STAMPS + _PLACE):
-                when = [c.text(n) for n in ("DTSTART", "DTEND")]
-                if when[0] == c.text("RECURRENCE-ID") and _long(*when) == _long(
-                    master.text("DTSTART"), master.text("DTEND")
-                ):
-                    continue
-            out.append(all_of(c))
-        return sorted(out), max(map(_stamp, events), default=0.0)
-
-    try:
-        (new, at), (old, then) = says(now), says(before)
-    except BadCalendar:
-        return False
-    return bool(new) and new == old and at > then
-
-
-def _long(start: str, end: str) -> Any:
-    """How long it is, by the clock."""
-    try:
-        return datetime.fromisoformat(end) - datetime.fromisoformat(start)
-    except ValueError:
-        return start, end
-
-
 def like(raw: str, uid: str, mark: str, now: float) -> str | None:
     """`raw` for a new event that is to have its alarms, colours and the like: under another name, and without what ties
     it to the old one or to other people. None: it cannot be."""

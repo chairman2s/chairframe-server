@@ -22,7 +22,7 @@ import httpx
 
 from . import ical
 from . import series as canonical
-from .model import Changed, Changes, Denied, Remote, Series, ServerClock, ServiceDown, may_have_acted, undone
+from .model import Changed, Changes, Closed, Denied, Remote, Series, ServerClock, ServiceDown, may_have_acted, undone
 
 log = logging.getLogger(__name__)
 
@@ -365,11 +365,16 @@ class CalDav:
             return c
         return self._compare(None)
 
+    @staticmethod
+    def same_id(here: str, there: str) -> bool:
+        """A file keeps its name when it is moved."""
+        return here.rpartition("/")[2] == there.rpartition("/")[2]
+
     def _gone(self, status: int) -> None:
         if status in (404, 410):
-            raise Denied("This calendar is no longer in the account. Link it again.")
+            raise Closed("This calendar is no longer in the account. Link it again.")
         if status == 403:
-            raise Denied("This calendar is no longer shared with this account. Link it again.")
+            raise Closed("This calendar is no longer shared with this account. Link it again.")
 
     def _since(self, sync_token: str) -> Changes | None:
         """RFC 6578. None: the token is too old, or the server cannot do this."""
@@ -469,12 +474,6 @@ class CalDav:
                 out.append(self.get(p) or Remote(p, deleted=True))
         return out
 
-    def _arrived_since(self, now: ical.Resource, data: str, sent: Series, before: str) -> bool:
-        """See `Remote.over`. A change is one file, so all of it has arrived or nothing. Not every app leaves our mark
-        in the file. But no app saves an event in which nothing was changed: when it is as it was before, and yet
-        somebody has saved it, they have taken back what we wrote."""
-        return now.wrote == _wrote(sent, before, self._home()) or ical.saved_again(data, before)
-
     def _remote(self, path: str, etag: str, data: str) -> Remote:
         remote = Remote(path, etag, raw=data)
         try:
@@ -483,7 +482,9 @@ class CalDav:
             return remote
         remote.uid, remote.updated, remote.series = res.uid, res.updated, res.series
         remote.key, remote.mark = res.key, res.mark
-        remote.over = lambda sent, _, before: bool(before) and self._arrived_since(res, data, sent, before)
+        # A change is one file: all of it has arrived, or nothing. A file without our mark that is as it was before may
+        # have been saved with no change in it: that takes nothing back
+        remote.over = lambda sent, _, before: bool(before) and res.wrote == _wrote(sent, before, self._home())
         if res.cancelled:
             remote.deleted, remote.series = True, None
         return remote

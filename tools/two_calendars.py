@@ -47,6 +47,7 @@ class Way(httpx.BaseTransport):
         what = r.choice(("before", "after", "503", "crash", "crash after")) if bad else ""
         t.tell(f"  {request.method} {request.url.path[-60:]} {what}")
         t.faults[what] += bool(what)
+        t.h.outlook.time = max(t.h.outlook.time, t.h.now)
         if what == "before":
             raise httpx.ConnectTimeout("nothing there", request=request)
         if what == "503":
@@ -63,7 +64,16 @@ class Way(httpx.BaseTransport):
 
 
 class TwoCalendars:
-    def __init__(self, path: Path, seed: int, service: str, mirror: tuple[bool, bool], trouble: float, trace: str = ""):
+    def __init__(
+        self,
+        path: Path,
+        seed: int,
+        service: str,
+        mirror: tuple[bool, bool],
+        trouble: float,
+        trace: str = "",
+        tidy: float = 0.25,
+    ):
         self.r = r = random.Random(seed * 1009 + 7)
         self.service, self.mirror, self.trace = service, mirror, trace
         self.trouble, self.per = 0.0, trouble
@@ -77,6 +87,7 @@ class TwoCalendars:
         self.same_id = r.random() < 0.5  # Outlook: a moved event keeps its id, or gets another one
         self.keeps_marks = r.random() < 0.7  # Google: what we wrote into the event goes along
         self.second_dav = fs.FakeDav(h.clock, icloud=h.apple.icloud, page=h.apple.page)
+        h.apple.says_when = self.second_dav.says_when = r.random() < 0.7
         h.google.calendars["cal-2"] = type(h.google.calendars["primary"])(fs.HOME)
         transport = {"google": h.google.transport(), "outlook": h.outlook.client()._transport, "apple": None}[service]
         self.way = Way(self, transport) if transport else None
@@ -87,7 +98,11 @@ class TwoCalendars:
         self.accounts = {c: add(service, c, c, login=service, mirror=m) for c, m in zip(LINKS, mirror, strict=True)}
         self.want: dict[str, dict[str, Any]] = {}  # of each event: what it has to be
         self.gone: set[str] = set()
-        self.n = self.marks = 0
+        self.n = self.marks = self.either = 0
+        self.tidy, self.unsure, self.limits, self.swapped = tidy, set[str](), 0, 0
+        self.moving, self.stands, self.stood = "", [], []  # type: str, list[tuple[str, int]], list[tuple[str, int]]
+        self.told: dict[tuple[str, str], dict[int, Any]] = {}  # what people said of a field, by the one that they had
+        self.settled: dict[tuple[str, str], Any] = {}
 
     def tell(self, what: str) -> None:
         if self.trace:
@@ -153,11 +168,15 @@ class TwoCalendars:
             return self.change(mark, side) if x < 0.85 else self.delete(mark, side)
         if x < 0.45:
             for _ in range(r.choice((1, 1, 1, 2, 3))):  # and back again before we have read it
+                self.h.now += r.choice((3, 20, 300))  # nobody moves two in the same second
                 self.move(mark, side)
                 side = 1 - side
                 if r.random() < 0.35:
                     self.h.now += r.choice((3, 300))
                     self.change(mark, side)
+            if len(two := self.find(side, mark)) == 2 and r.random() < self.tidy:
+                self.h.now += r.choice((3, 300))
+                self.take_one(mark, side, r.choice(two))
         elif x < 0.88:
             self.change(mark, side)
         else:
@@ -200,6 +219,12 @@ class TwoCalendars:
     def change(self, mark: str, side: Any) -> None:
         r, w = self.r, self.want[mark]
         what = r.choice(("title", "location", "notes", "time", "date" if w["rule"] else "title"))
+        e = None
+        if side != "wall":
+            with self.at(side) as p:
+                e = next(e for e in p.all().values() if e.mark == mark)
+            if what == "date" and e.dates.get(fs.pattern(w["rule"], w["start"], fs.HOME)[1], "") is None:
+                what = "title"  # the service took that date away as somebody moved the series
         self.kinds["change" + (", of the past" if w["start"] < "2026-12" else "")] += 1
         put: dict[str, Any] = {}
         if what in ("title", "location", "notes"):
@@ -221,8 +246,11 @@ class TwoCalendars:
                 ((d, title),) = w["date"].items()
                 return self.wall(f"{key}@{d}", {"title": title}, "overrides")
             return self.wall(key, put | ({"tz": fs.HOME, "all_day": False} if what == "time" else {}))
+        assert e
+        one = self.stands.index((e.id, side)) if (e.id, side) in self.stands else -1  # which of those that stand for it
+        for k, v in (put or w["date"]).items():  # a field, or a date that got a title
+            self.told.setdefault((mark, k), {})[one] = v
         with self.at(side) as p:
-            e = next(e for e in p.all().values() if e.mark == mark)
             if what == "date":
                 ((d, title),) = w["date"].items()
                 return p.change_date(e, d, (e.dates.get(d) or fs.on_that(e, d)) | {"title": title})
@@ -230,6 +258,7 @@ class TwoCalendars:
                 put |= {"tz": e.tz, "rule": e.rule}
             p.change(e, put)
             left = p.one(e.id).dates  # the services undo changed dates when a series is moved
+            w["away"] = [*w.get("away", []), *(d for d, x in left.items() if x is None and e.dates.get(d, "") != x)]
             w["date"] = {d: x for d, x in w["date"].items() if (left.get(d) or {}).get("title") == x}
 
     def delete(self, mark: str, side: Any) -> None:
@@ -244,16 +273,71 @@ class TwoCalendars:
         with self.at(side) as p:
             p.remove(next(e for e in p.all().values() if e.mark == mark))
 
+    def take_one(self, mark: str, side: int, e: fs.Ev) -> None:
+        """It is shown twice there, and a person deletes one of the two: the event stays (docs/family.md), as the other
+        one has it or, where we had read them, with what was said in the one that goes."""
+        self.kinds["delete one of two"] += 1
+        new = (e.id, side) not in self.stood
+        at = self.stands.index((e.id, side))
+        self.say(mark, f"{side} deletes one of two, {'just moved' if new else 'which stood there'}: {e.id}")
+        with self.at(side) as p:
+            p.remove(e)
+        self.stands.remove((e.id, side))
+        left = self.find(side, mark)[0]
+        w = self.want[mark]
+        w["home"], w["both"] = side, False
+        w |= {k: " ".join(getattr(left, k).split()) for k in fs.TEXTS}
+        w |= {k: fs.convert(getattr(left, k), left.tz, fs.HOME) for k in ("start", "end")}
+        w["date"] = {d: x["title"] for d, x in left.dates.items() if x and x["title"] != left.title}
+        w["away"] = [*w.get("away", []), *(d for d, x in left.dates.items() if x is None)]
+        # What was said in the one that went may have been read before, or not: nobody is asked for it
+        for k in [k for k in self.told if k[0] == mark]:
+            self.told[k].pop(at, None)
+        # Outlook: where no answer tells this from a delete of the event where it was, it is a limit. Then it may be
+        # gone, but from all sides, and it is counted
+        o, series = self.h.outlook, bool(w["rule"])
+        same = self.same_id or (not o.keeps_deleted_readable and (not series or o.tells_series_deleted))
+        if self.service == "outlook" and same and new:
+            self.unsure.add(mark)
+
+    def begin_moves(self, mark: str) -> None:
+        """Where the event was, and each that stands for it, before somebody moves it about."""
+        self.moving = mark
+        self.was_home, self.was_both = self.want[mark]["home"], self.want[mark].get("both", False)
+        self.stood = [(e.id, i) for i in (0, 1) for e in self.find(i, mark)]
+        self.stands = [*self.stood]
+
     def move(self, mark: str, side: int) -> None:
-        """To the other calendar, as that service does it."""
-        h, e = self.h, self.find(side, mark)[0]
+        """One that stands for it there, to the other calendar. There can be two: what we made of it, and what somebody
+        brought before we read that. What came back to where it was has not been moved. Else the last move counts."""
+        h = self.h
+        if not self.stands or self.moving != mark:
+            self.begin_moves(mark)
+        e = self.r.choice(self.find(side, mark))
         self.kinds["move"] += 1
-        self.say(mark, f"moved from calendar {side} to {1 - side}")
-        self.want[mark]["home"] = 1 - side
+        new = self._move(e, side)
+        if (new, 1 - side) in self.stands:  # a copy with the same UID was there, and it took its place
+            self.stands.remove((new, 1 - side))
+        self.stands[self.stands.index((e.id, side))] = new, 1 - side
+        back = [i for _, i in self.stands] == [i for _, i in self.stood]
+        w = self.want[mark]
+        w["home"] = self.was_home if back else 1 - side
+        # Changed places, and Apple's server does not say when: nobody can know where it is to be, so it stays in both
+        places = sorted(i for _, i in self.stands) == [0, 1] and not back
+        w["both"] = self.was_both if back else places and self.service == "apple" and not h.apple.says_when
+        self.swapped += bool(w["both"] and not back)
+        self.say(mark, f"moved from calendar {side} to {1 - side}, {'as it was' if back else ''}: {self.stands}")
+
+    def _move(self, e: fs.Ev, side: int) -> str:
+        """As that service does it. → its id there"""
+        h, new_id = self.h, e.id
         if self.service == "google":  # events.move: the same id, and it is gone from the first one
             names = ("primary", "cal-2")
             old, new = (h.google.calendars[names[x]] for x in (side, 1 - side))
             rows = [x for x in old.events.values() if e.id in (x["id"], x.get("recurringEventId"))]
+            # What is left of it from when it was there before is no news of the one that comes
+            for x in [x["id"] for x in new.events.values() if e.id in (x["id"], x.get("recurringEventId"))]:
+                del new.events[x]
             for x in copy.deepcopy(rows):
                 if not self.keeps_marks:
                     x.pop("extendedProperties", None)
@@ -269,18 +353,22 @@ class TwoCalendars:
             else:
                 x = o.events[e.id]
                 y = copy.deepcopy(x)
-                y.id, y.calendar, x.calendar = f"AAk{uuid.UUID(int=self.r.getrandbits(128)).hex}", to, "gone"
+                y.id, y.calendar = f"AAk{uuid.UUID(int=self.r.getrandbits(128)).hex}", to
                 o.events[y.id] = y
+                new_id = y.id
                 o._touch(y)
                 o._touch(x)
+                del o.events[x.id]  # its old id finds nothing any more
         else:
             old, new = (h.apple, self.second_dav)[side], (h.apple, self.second_dav)[1 - side]
             text = old.events()[e.id][1]
             uid = next(x for x in text.splitlines() if x.startswith("UID:"))
             same = [i for i, (_, t) in new.events().items() if uid in t.splitlines()]
             self.kinds["move onto a copy with the same UID"] += bool(same)
-            new.put(text, same[0] if same else e.id)
+            new_id = same[0] if same else e.id
+            new.put(text, new_id)
             old.remove(e.id)
+        return new_id
 
     def say(self, mark: str, what: str) -> None:
         if self.trace in ("all", mark):
@@ -308,6 +396,12 @@ class TwoCalendars:
     def check(self) -> None:
         h, wrong = self.h, []
         here = Counter(e.mark for k in h.store.all("events") if (e := fs.read_hub(h.store, k)))
+        for m in sorted(self.unsure & self.want.keys()):
+            if not here[m] and not self.find(0, m) and not self.find(1, m):
+                self.limits += 1
+                del self.want[m]
+                self.gone.add(m)
+        self.unsure.clear()
         for m in self.want:
             if here[m] != 1:
                 wrong.append(("lost" if not here[m] else "double", m, f"{here[m]} times here"))
@@ -321,7 +415,7 @@ class TwoCalendars:
                 must = self.mirror[i] or w["home"] == i
                 if there[m] != 1 and (must or there[m]):
                     wrong.append(("lost" if not there[m] else "double", m, f"{there[m]} times in calendar {i}"))
-                elif there[m] and not must and w["home"] != "wall":
+                elif there[m] and not must and w["home"] != "wall" and not w.get("both"):
                     wrong.append(("put back", m, f"in calendar {i}, which holds only its own, and it was moved out"))
             wrong += [("came back", m, f"in calendar {i}") for m in there if m not in self.want]
         for name, events in sides.items():
@@ -331,25 +425,58 @@ class TwoCalendars:
                 got = {"title": e.title, "location": e.location, "notes": " ".join(e.notes.split())}
                 got |= {k: fs.convert(getattr(e, k), e.tz, fs.HOME) for k in ("start", "end")}
                 want = {k: w[k] for k in got}
+                # Two that stand for it, each changed by somebody before we read either: the one or the other, and the
+                # same on every side
+                for k in got:
+                    either = self.told.get((e.mark, k), {})
+                    if k in ("start", "end"):  # both from the same one
+                        ends = self.told.get((e.mark, "end"), {})
+                        pairs = {(v, ends[one]) for one, v in self.told.get((e.mark, "start"), {}).items()}
+                        either = either if (got["start"], got["end"]) in pairs else {}
+                    if len(either) > 1 and got[k] in either.values():
+                        self.either += 1
+                        want[k] = got[k]
+                        if self.settled.setdefault((e.mark, k), got[k]) != got[k]:
+                            wrong.append(("edit lost", e.mark, f"{name}: {k} is not as on the other sides"))
                 if got != want:
                     wrong.append(("edit lost", e.mark, f"{name}: {got}, not {want}"))
                 if bool(e.rule) != bool(w["rule"]):
                     wrong.append(("edit lost", e.mark, f"{name}: rule {e.rule!r}, not {w['rule']!r}"))
+                if away := [d for d, x in e.dates.items() if x is None and d not in w.get("away", [])]:
+                    wrong.append(("edit lost", e.mark, f"{name}: {away} cancelled by nobody"))
                 for d, title in w["date"].items():
-                    if (e.dates.get(d) or {}).get("title") != title:
+                    has = (e.dates.get(d) or fs.on_that(e, d)).get("title")
+                    either = self.told.get((e.mark, d), {})
+                    if len(either) > 1 and has in either.values():
+                        self.either += 1
+                        title = self.settled.setdefault((e.mark, d), has)
+                    if (e.dates.get(d) or fs.on_that(e, d)).get("title") != title:
                         wrong.append(("edit lost", e.mark, f"{name}: {d} is {e.dates.get(d)}, not {title}"))
         bad = [(a["name"], a["state"], a["problem"]) for a in h.sync.accounts() if a["state"] != "ok"]
         wrong += [("not ok", "", str(bad))] if bad else []
+        for (m, k), v in self.settled.items():
+            if m in self.want:
+                (self.want[m]["date"] if k in self.want[m]["date"] else self.want[m])[k] = v
+        self.told, self.settled, self.stands = {}, {}, []
         if wrong:
             raise fs.Broken(wrong[0][0], "; ".join(f"[{k}] {m} {t}" for k, m, t in wrong[:6]))
 
 
-def run(seed: int, edits: int, service: str = "", mirror: str = "", trouble: float = 0.03, trace: str = "") -> dict:
+def run(
+    seed: int,
+    edits: int,
+    service: str = "",
+    mirror: str = "",
+    trouble: float = 0.03,
+    trace: str = "",
+    tidy: float = 0.25,
+) -> dict:
+    fs.same_every_time(seed)
     r = random.Random(seed)
     service = service or ("google", "outlook", "apple")[seed % 3]
     both = tuple(x == "1" for x in mirror or ("11", "10", "01", "00")[seed // 3 % 4])
-    with tempfile.TemporaryDirectory() as path:
-        t = TwoCalendars(Path(path), seed, service, both, trouble, trace)  # type: ignore[arg-type]
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as path:
+        t = TwoCalendars(Path(path), seed, service, both, trouble, trace, tidy)  # type: ignore[arg-type]
         kind = ""
         try:
             while t.n < edits:
@@ -367,7 +494,8 @@ def run(seed: int, edits: int, service: str = "", mirror: str = "", trouble: flo
         how = "ids kept" if t.same_id else "new ids"
         how = {"outlook": how, "google": "marks kept" if t.keeps_marks else "marks gone"}.get(service, "")
         return {"seed": seed, "service": service, "mirror": both, "how": how, "edits": t.n, "wrong": kind,
-                "kinds": dict(t.kinds), "faults": dict(t.faults)}  # fmt: skip
+                "kinds": dict(t.kinds), "faults": dict(t.faults) | {
+                    "either": t.either, "limit": t.limits, "stays in both": t.swapped}}  # fmt: skip
 
 
 def main() -> int:
@@ -379,10 +507,11 @@ def main() -> int:
     p.add_argument("--mirror", default="", help="11, 10, 01 or 00: which of the two hold all")
     p.add_argument("--trouble", type=float, default=0.03)
     p.add_argument("--trace", default="")
+    p.add_argument("--tidy", type=float, default=0.25, help="how often somebody deletes one of two in a calendar")
     a = p.parse_args()
     bad = 0
     for seed in range(a.seed, a.seed + a.runs):
-        x = run(seed, a.edits, a.service, a.mirror, a.trouble, a.trace)
+        x = run(seed, a.edits, a.service, a.mirror, a.trouble, a.trace, a.tidy)
         bad += bool(x["wrong"])
         print("BROKEN" if x["wrong"] else "fine  ", *(x[k] for k in ("seed", "service", "mirror", "how", "edits")),
               x["wrong"][:400], x["kinds"], x["faults"])  # fmt: skip

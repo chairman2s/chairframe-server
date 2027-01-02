@@ -10,7 +10,7 @@ import shutil
 import sys
 from collections.abc import Iterator
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -1743,6 +1743,96 @@ def test_another_alarm_after_the_split_is_not_judged(house: stress.House) -> Non
     assert not p.passed
 
 
+@pytest.mark.parametrize("lost", [False, True])
+def test_a_date_there_before_two_splits_here(house: stress.House, lost: bool) -> None:
+    """Who changes the date there has heard of neither. It is the third event's by now, and has what they gave it."""
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", "rrule": "FREQ=WEEKLY;COUNT=12", **DINNER})
+    day = list(stress.read_hub(house.store, "wall.1").spans())[6]
+    own = {"start": f"{day}T12:00", "end": f"{day}T13:00"}
+    house.said_here("wall", {"id": "2", "coll": "overrides", "key": f"wall.1@{day}", "set": own})
+    house.settle()
+    assert not verdict(house)
+    p, e = there(house, "google")
+    new = {"start": f"{day}T20:00", "end": f"{day}T21:00"}
+    p.told([e.id], lambda: p.change_date(e, day, stress.on_that(e, day) | new))
+    days = list(e.spans())
+    say(house, "3", "wall.1", split=days[2], to="wall.2", set={"title": "#2 Cup"})
+    say(house, "4", "wall.2", split=days[4], to="wall.3", set={"title": "#3 Tea"})
+    house.settle()
+    assert not verdict(house)
+    if lost:
+        by_nobody(house, "overrides", f"wall.3@{day}", set={"start": f"{day}T22:00", "end": f"{day}T23:00"})
+        house.settle()
+        assert verdict(house)
+
+
+LAST_OF = "BYMONTHDAY=28,29,30;BYSETPOS=-1;COUNT=12"
+WORKDAY = "BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1;COUNT=12"
+
+
+@pytest.mark.parametrize(
+    ("first", "rule", "on", "to", "new", "fine"),
+    [
+        # The 31st: it ends in January 2029 as before, whatever it is written with
+        ("2027-10-31", "COUNT=10", "2029-01-31", "2029-01-30", ("2027-10-30", "COUNT=15"), True),
+        ("2027-10-31", "COUNT=10", "2029-01-31", "2029-01-30", ("2027-10-30", "UNTIL=20290131"), True),
+        ("2027-10-31", "COUNT=10", "2029-01-31", "2029-01-30", ("2027-10-30", "COUNT=10"), False),
+        ("2027-10-31", "COUNT=10", "2027-10-31", "2027-10-30", ("2027-10-30", "COUNT=10"), False),
+        ("2027-10-31", "COUNT=10", "2029-01-31", "2029-02-01", ("2027-11-01", "COUNT=16"), True),
+        ("2027-10-31", "COUNT=10", "2027-10-31", "2027-10-30", None, False),
+        # The last of 28, 29 and 30: the new day, in the same form
+        ("2027-10-30", LAST_OF, "2028-02-29", "2028-02-28", ("2027-10-28", "BYMONTHDAY=28;COUNT=12"), True),
+        ("2027-10-30", LAST_OF, "2027-10-30", "2027-10-31",
+         ("2027-10-31", "BYMONTHDAY=28,29,30,31;BYSETPOS=-1;COUNT=12"), True),
+        ("2027-10-30", LAST_OF, "2027-10-30", "2027-10-31", ("2027-10-31", "COUNT=12"), False),
+        ("2027-10-30", LAST_OF, "2027-10-30", "2027-10-29", ("2027-10-30", LAST_OF), False),
+        # The last day of work: refused, and nothing of it is done
+        ("2027-10-29", WORKDAY, "2027-10-29", "2027-10-28", None, True),
+        ("2027-10-29", WORKDAY, "2027-10-29", "2027-10-28", ("2027-10-29", WORKDAY), False),
+        ("2027-10-29", WORKDAY, "2027-10-29", "2027-10-28", ("2027-10-28", WORKDAY), False),
+        ("2027-10-29", WORKDAY, "2027-11-30", "2027-11-30", ("2027-10-29", WORKDAY), True),
+    ],
+)  # fmt: skip
+def test_all_dates_to_another_day(
+    house: stress.House, monkeypatch: pytest.MonkeyPatch, first: str, rule: str, on: str, to: str, new: Any, fine: bool
+) -> None:
+    """`new` is what the program makes of it: the first date and the rule. None: it says no."""
+    put = {"title": "#1 Dinner", "start": f"{first}T10:00", "end": f"{first}T11:00", "tz": "Europe/Oslo"}
+    say(house, "1", "wall.1", set={**put, "all_day": False, "rrule": f"FREQ=MONTHLY;{rule}"})
+    apply = house.store.apply
+
+    def made(who: str, ops: Any, **kind: Any) -> Any:
+        if new is None:
+            return [{"id": "2", "error": "no", "code": "no"}]
+        put = {"start": f"{new[0]}T12:00", "end": f"{new[0]}T13:00", "rrule": f"FREQ=MONTHLY;{new[1]}"}
+        return apply(who, [{"id": "2", "coll": "events", "key": "wall.1", "set": put}], **kind)
+
+    monkeypatch.setattr(house.store, "apply", made)
+    op = {"id": "2", "coll": "events", "key": "wall.1", "occurrence": on}
+    op["set"] = {"start": f"{to}T12:00", "end": f"{to}T13:00"}
+    if fine:
+        house.said_here("wall", op)
+    else:
+        with pytest.raises(stress.Broken, match="not done"):
+            house.said_here("wall", op)
+
+
+def test_one_of_two_with_a_mark_is_split(house: stress.House) -> None:
+    """The colour of the other one is not that of the later dates."""
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", "rrule": "FREQ=WEEKLY;COUNT=8", **DINNER})
+    house.settle()
+    p, e = there(house, "google")
+    say(house, "2", "wall.3", set={"title": "#1 Dinner", **DINNER})
+    house.settle()
+    (other,) = [x for x in p.all() if x != e.id]
+    p.told([other], lambda: p.g.person.edit(other, colorId="3"))
+    house.settle()
+    say(house, "3", "wall.1", split="2027-05-18", to="wall.2", set={"title": "#2 Cup"})
+    assert not p.passed
+    house.settle()
+    assert not [words for _, words in verdict(house) if "made for" in words]
+
+
 @pytest.mark.parametrize("held", ["a service", "here", "nobody"])
 def test_cancelled_again_when_the_series_goes_on(house: stress.House, held: str) -> None:
     """All in one round: a date is cancelled, the series is cut short before it, and goes on."""
@@ -3264,11 +3354,17 @@ def test_moves_lost_to_a_save_with_only_another_zone(house: stress.House, fault:
     house.settle()
     same = {"start": "2027-10-18T02:00", "end": "2027-10-18T02:30", "tz": "Europe/Oslo"}
     op = {"id": "2", "coll": "events", "key": "wall.1", "set": same, "base": shown}
+    if fault:  # a store that does not look at what the screen had seen
+        apply = house.store.apply
+
+        def blind(who: str, ops: list[dict[str, Any]], **more: Any) -> Any:
+            return apply(who, [{k: v for k, v in o.items() if k != "base"} for o in ops], **more)
+
+        house.store.apply = blind  # type: ignore[method-assign]
     house.said_here("wall", op)
-    wanted = "2027-10-17T20:00" if fault else "2027-10-20T09:00"
-    by_nobody(house, "events", "wall.1", set={**start, "start": wanted, "end": wanted[:14] + "30"})
     house.settle()
-    assert ("edit lost" in {kind for kind, _ in verdict(house)}) is fault
+    found = {kind for kind, _ in verdict(house)}
+    assert found == ({"edit lost"} if fault else set())
 
 
 @pytest.mark.parametrize("fault", [False, True])
@@ -3288,6 +3384,65 @@ def test_a_text_named_for_one_date_is_its_own(house: stress.House, rested: bool,
     by_nobody(house, "overrides", f"wall.1@{day}", set={"notes": "Pie" if fault else "Cake"})
     house.settle()
     assert ("edit lost" in {kind for kind, _ in verdict(house)}) is fault
+
+
+@pytest.mark.parametrize(("end", "fine"), [(21, True), (27, True), (None, False), (28, False), (13, False)])
+@pytest.mark.parametrize("rule", ["FREQ=WEEKLY;INTERVAL=2", "FREQ=DAILY"])
+def test_ended_there_and_another_rule_here(house: stress.House, rule: str, end: int | None, fine: bool) -> None:
+    """Neither had heard of the other. Both stand: the new rule, up to the last day that was given there (the 22nd)."""
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", **DINNER, "rrule": "FREQ=WEEKLY"})
+    house.settle()
+    assert not verdict(house)
+    days = list(stress.read_hub(house.store, "wall.1").spans())
+    p = house.people["google"]
+    (e,) = p.all().values()
+    p.told([e.id], lambda: p.split(e, days[4], None))
+    say(house, "2", "wall.1", set={"rrule": rule})
+    if end is not None:
+        last = datetime.fromisoformat(days[0]) + timedelta(days=end)
+        rule += f";UNTIL={last:%Y%m%d}T215959Z"
+    house.settle()
+    by_nobody(house, "events", "wall.1", set={"rrule": rule})
+    house.settle()
+    assert ("edit lost" in {kind for kind, _ in verdict(house)}) is not fine
+
+
+@pytest.mark.parametrize(("after", "title"), [(3, "#1 Dinner"), (6, "#1 Dinner"), (3, "#1 Lunch")])
+def test_the_old_text_for_a_date_in_google_just_after_ours(house: stress.House, after: int, title: str) -> None:
+    """Within 5 s it cannot be told from what Google leaves there itself. Later, or another text: never lost."""
+    say(house, "1", "wall.1", set={"title": "#1 Dinner", **DINNER, "rrule": "FREQ=WEEKLY;COUNT=9"})
+    house.settle()
+    assert not verdict(house)
+    day = list(stress.read_hub(house.store, "wall.1").spans())[2]
+    say(house, "2", "wall.1", set={"title": "#1 Supper"})
+    house.step("google")
+    house.now += after
+    p = house.people["google"]
+    (e,) = p.all().values()
+    p.told([e.id], lambda: p.change_date(e, day, stress.on_that(e, day) | {"title": title}))
+    house.settle()
+    by_nobody(house, "overrides", f"wall.1@{day}", set={"title": None})
+    house.settle()
+    limit = after == 3 and title == "#1 Dinner"
+    if limit:
+        house.check()
+    else:
+        assert "edit lost" in {kind for kind, _ in verdict(house)}
+    assert house.oracle.limits == ({stress.INSTANT_OLD: 1} if limit else {})
+
+
+def test_what_was_named_of_a_date_is_taken_back(house: stress.House) -> None:
+    """A page saves a date with all that it shows, so nothing is to be seen of it. And then gives the date up."""
+    put = {"title": "#1 Dinner", **DINNER, "rrule": "FREQ=WEEKLY;COUNT=9", "notes": "Cake"}
+    say(house, "1", "wall.1", set=put)
+    house.settle()
+    day = list(stress.read_hub(house.store, "wall.1").spans())[2]
+    one = {"id": "2", "coll": "overrides", "key": f"wall.1@{day}"}
+    house.said_here("phone", one | {"set": {"title": "#1 Dinner", "notes": "Cake"}})
+    house.said_here("phone", one | {"id": "3", "delete": True})
+    say(house, "4", "wall.1", set={"notes": "Pie"})
+    house.settle()
+    assert not verdict(house)
 
 
 @pytest.mark.parametrize("fault", [False, True])

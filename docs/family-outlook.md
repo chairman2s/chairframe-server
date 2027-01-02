@@ -103,6 +103,7 @@ Titles and places are cut at 255 characters in Outlook [15]; the whole text stay
 ### What a person's own change does
 
 - Moving a whole series in Outlook makes Outlook forget its single-date changes. We report that as it is.
+  When it is we who give the series another time or length, we put back what its dates had, one request each. Somebody who changes one of those dates between the two requests keeps what they wrote, and the date keeps what it had besides. One thing is not seen then: just the time that the series had until that moment. It reads as what Outlook left behind, and the date goes along with its series.
 - "This and all later dates" in Outlook ends one series and starts another. The new one is an event of its own here.
 
 ### A person edits a date while a change of ours waits
@@ -121,6 +122,7 @@ if it is a single event after that, a person made it one. Dates that we were to 
 - **Notes that differ by empty lines only** are the same notes, for a date as well as for its marks: Outlook's apps drop one when they save a date again.
 - **What a date had, and was dropped by our own write, counts as its own** when something else has to be decided meanwhile (`Service.recall`): the adapter asks the sync for what the date was known to have before it writes the rest.
 - **Our properties go with a copy that a person makes.** What is still to be done or remembered (`todo`, `kept`, `back`) names the event it is about (`of`), so a copy made just then is what Outlook shows, and does not take over the dates of the original.
+- **Moved to the other linked calendar, and deleted there before we have read either.** We have a copy of our own there, and the event stood beside it for a moment. What Outlook tells of that is what it tells of an event that was deleted where it was. So it counts as a deletion, and our copy goes too. In Google and Apple the event stays (family.md, Sync). Deleting our copy and not the one that was moved is fine here as well.
 - **Bringing back one cancelled date** makes the event a single one for a moment. Graph has no other way, and nothing says that another rule would do it, so that moment cannot be avoided. A person who moves the event in it moves the series: its rule stays, and it goes on from there.
 - **Each part of a date for itself**: title, place, notes, and the times together. What a date shows only as its series does was dropped by us, not by the person who has just changed something else in it: it is still written. What it has of its own is the person's.
 - The dates are written in a fixed order, the cancelled ones first. So a date that is as it is to be shows that those before it have been written: a part that is missing in one of those was taken away by a person, and stays away. Unless the date had no such part before our change either and nothing of ours shows on it: then our write has not come there, and nobody took anything away.
@@ -148,7 +150,7 @@ To try with a real Outlook.com account **and** a Microsoft 365 account, in this 
 7. **Does an event in Deleted Items still answer to its immutable id?** ⇄ Assumed yes; we check that it is in the calendar by its `iCalUId` ⇄. If that filter is
    refused, the calendar's ids are listed, twice, before anything counts as deleted.
 8. **Is delta there for calendars other than the main one in v1.0?** ⇄ Microsoft's pages disagree. If not, the list alone is used.
-9. **All-day events**: ⇄ midnight in the zone asked for, or converted to it. Both are read right.
+9. **All-day events**: ⇄ midnight in the zone asked for, or converted to it. Both are read right. A single date that was saved after the home had moved can have the midnights of another zone than its series: its own `originalStartTimeZone` says which, when both ends are midnight there.
 10. **Zones that are new in Unicode's table** (such as "Alberta Standard Time") may be refused by Exchange; the event then stays on the wall with the reason.
 11. **What is left when the last date of a series is deleted.** Not in the fake.
 12. **Does Outlook take a series whose first date starts in the hour the clocks skip**, and keep its time of day for the other dates? The fake says yes.

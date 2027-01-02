@@ -78,6 +78,26 @@ def test_another_zone_does_not_beat_a_move(tmp_path: Path, one: str, other: str,
     assert (fs.convert(e.start, e.tz, "America/New_York"), e.tz) == (MOVED["start"], "America/New_York")
 
 
+@pytest.mark.parametrize("away", [False, True], ids=["another zone", "moved"])
+@pytest.mark.parametrize("read", [False, True], ids=["both at once", "one by one"])
+@pytest.mark.parametrize("who", ["google", "outlook", "apple"])
+def test_another_zone_here_and_back_again_does_not_beat_a_move(
+    tmp_path: Path, who: str, read: bool, away: bool
+) -> None:
+    """Here the event is as it was when both were the same. Only who had moved it in between has put it back."""
+    h = home(tmp_path, (who,), HERE | IN_OSLO)
+    there = {k: NEW_YORK[k] for k in ("start", "end", "tz", "all_day")}
+    h.say("events", "wall.1", set=there | ({"end": "2027-10-17T21:00"} if away else {}))
+    h.house.now += 600
+    if read and not away:
+        h.house.step(who)
+    h.change(who, MOVED | {"tz": IN_OSLO["tz"], "rule": ""})
+    h.house.now += 600
+    h.say("events", "wall.1", set=IN_OSLO | {"all_day": False})
+    h.house.now += 600
+    assert h.rest().start == (IN_OSLO if away else MOVED)["start"]
+
+
 @pytest.mark.parametrize("rule", ["", "FREQ=WEEKLY;BYDAY=MO,TU,SU", "FREQ=MONTHLY;COUNT=5"])
 @pytest.mark.parametrize("who", ["google", "apple"])
 def test_another_name_of_its_zone_does_not_undo_a_new_rule(tmp_path: Path, who: str, rule: str) -> None:

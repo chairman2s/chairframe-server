@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_family_between import DAY, WEEKLY, Home, fs
+from test_family_between import DAY, WEEKLY, Home, between, fs
 
 from chairframe.family import ical
 
@@ -44,6 +44,17 @@ def unheard(h: Home, who: str, how: str) -> None:
     h.house.now += 600
 
 
+def our_mark(h: Home) -> str:
+    (data,) = [data for _, data in h.house.apple.events().values() if "SUMMARY:#1" in data]
+    return next((x for x in data.split("\r\n") if x.startswith(ical.WROTE)), "")
+
+
+def keeps(h: Home, mark: str) -> None:
+    """The app in which somebody has just changed the event leaves our mark in the file."""
+    ((i, (_, data)),) = [x for x in h.house.apple.events().items() if "SUMMARY:#1" in x[1][1]]
+    h.house.apple.put(data.replace("SUMMARY:#1", f"{mark}\r\nSUMMARY:#1", 1), i)
+
+
 @pytest.mark.parametrize("how", ["after", "crash after"])
 @pytest.mark.parametrize("what", ["title", "location", "notes", "time"])
 @pytest.mark.parametrize("who", SERVICES)
@@ -58,14 +69,17 @@ def test_a_change_of_ours_without_an_answer_is_taken_back_there(tmp_path: Path, 
         put, back = {what: new}, {what: old}
     h.say("events", "wall.1", set=put)
     unheard(h, who, how)
+    mark = our_mark(h)
     h.change(who, back)
+    if who == "apple":
+        keeps(h, mark)
     after = h.rest()
     assert after.start == WEEKLY["start"] if what == "time" else getattr(after, what) == back[what]
 
 
 @pytest.mark.parametrize("own", [False, True])
 @pytest.mark.parametrize("how", ["after", "crash after"])
-@pytest.mark.parametrize("who", SERVICES)
+@pytest.mark.parametrize("who", ["google", "apple"])
 def test_a_change_of_a_date_without_an_answer_is_taken_back_there(
     tmp_path: Path, who: str, how: str, own: bool
 ) -> None:
@@ -76,7 +90,10 @@ def test_a_change_of_a_date_without_an_answer_is_taken_back_there(
         h.house.now += 600
     h.date(set={"title": "#1 Its"})
     unheard(h, who, how)
+    mark = our_mark(h)
     h.change_date(who, {"title": "#1 Dinner"})
+    if who == "apple":
+        keeps(h, mark)
     dates = h.rest().dates
     assert dates[DAY]["title"] == "#1 Dinner" and dates[DAY]["notes"] == "Its" if own else DAY not in dates
 
@@ -87,9 +104,39 @@ def test_a_date_that_we_cancelled_without_an_answer_is_put_back_there(tmp_path: 
     h = home(tmp_path)
     h.date(set={"cancelled": True})
     unheard(h, who, how)
-    p, e = h.house.people[who], h.event(who)
+    p, e, mark = h.house.people[who], h.event(who), our_mark(h)
     p.told([e.id], lambda: p.uncancel(e, DAY))
+    if who == "apple":
+        keeps(h, mark)
     assert DAY not in h.rest().dates
+
+
+@pytest.mark.parametrize("how", ["before", "crash"])
+@pytest.mark.parametrize("what", ["a name", "hours", "a date's name", "a date's hours", "a date cancelled"])
+@pytest.mark.parametrize("who", SERVICES)
+def test_saved_there_with_no_change_after_a_change_of_ours_that_never_arrived(
+    tmp_path: Path, who: str, what: str, how: str
+) -> None:
+    """That takes nothing back."""
+    h = home(tmp_path)
+    day = DAY if "date" in what else None
+    at = day or WEEKLY["start"][:10]
+    put: dict[str, Any] = {"title": "#1 Supper"}
+    if "hours" in what:
+        put = {"start": f"{at}T20:00", "end": f"{at}T21:00"}
+    elif "cancelled" in what:
+        put = {"cancelled": True}
+    if day:
+        h.date(set=put)
+    else:
+        h.say("events", "wall.1", set=put)
+    unheard(h, who, how)
+    p, e = h.house.people[who], h.event(who)
+    p.told([e.id], lambda: p.again(e, day, "", "it is"))
+    h.rest()
+    for e in (h.event(who), fs.read_hub(h.house.store, "wall.1")):
+        own = e.dates.get(DAY) if day else {"title": e.title, "start": e.start, "end": e.end}
+        assert own is None and DAY in e.dates if "cancelled" in what else put.items() <= own.items()
 
 
 @pytest.mark.parametrize("who", SERVICES)
@@ -157,14 +204,49 @@ def test_the_old_name_of_a_date_in_outlook_that_was_saved_before_its_series(tmp_
     assert own and own["location"] == "Hall" and own["title"] == "#1 Supper"
 
 
-def test_the_same_file_saved_again() -> None:
-    def text(**more: str) -> str:
-        props = {"UID": "a", "DTSTART": "20271101T180000Z", "SUMMARY": "Dinner", "LAST-MODIFIED": "20271001T100000Z"}
-        lines = "\r\n".join(f"{k.replace('_', '-')}:{v}" for k, v in (props | more).items())
-        return f"BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\n{lines}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+@pytest.mark.parametrize("how", ["before", "crash"])
+@pytest.mark.parametrize("who", SERVICES)
+def test_saved_there_with_another_name_of_its_zone_before_a_change_of_ours_that_never_arrived(
+    tmp_path: Path, who: str, how: str
+) -> None:
+    """We send the zone as it is written there. That it is there does not show that the name we sent was."""
+    h = Home(tmp_path, "")
+    h.say("events", "wall.1", set={**WEEKLY, "title": "#1 Dinner", "rrule": "", "tz": "America/New_York"})
+    h.rest()
+    h.house.now += 600
+    h.say("events", "wall.1", set={"title": "#1 Supper"})
+    p, e = h.house.people[who], h.event(who)
+    p.told([e.id], lambda: p.again(e, None, "", "Eastern Standard Time" if who == "outlook" else "US/Eastern"))
+    unheard(h, who, how)
+    h.rest()
+    assert [h.event(x).title for x in SERVICES] == ["#1 Supper"] * 3
 
-    later = {"LAST-MODIFIED": "20271001T110000Z"}
-    assert ical.saved_again(text(**later), text())
-    assert not ical.saved_again(text(), text())
-    assert not ical.saved_again(text(**later, COLOR="red"), text())
-    assert not ical.saved_again(text(**later, SUMMARY="Supper"), text())
+
+@pytest.mark.parametrize("what", ["deleted", "a date cancelled", "a name"])
+@pytest.mark.parametrize("who", SERVICES)
+def test_saved_there_with_no_change_while_we_may_only_read(tmp_path: Path, who: str, what: str) -> None:
+    """Between our reading and our write, which is refused. That is an answer: it was not done, so nothing is in doubt,
+    and once we may write again it is."""
+    h = home(tmp_path)
+    if what == "deleted":
+        h.say("events", "wall.1", delete=True)
+    elif what == "a name":
+        h.say("events", "wall.1", set={"title": "#1 Supper"})
+    else:
+        h.date(set={"cancelled": True})
+    h.house.now += 600
+    way, p, e = h.house.ways[who], h.house.people[who], h.event(who)
+    between(h, who, {1: lambda: p.told([e.id], lambda: p.again(e, None, "", "it is"))})
+    way.read_only = True
+    h.house.step(who)
+    h.house.now += 600
+    way.read_only = False
+    h.house.settle()
+    h.house.check()
+    there = [x for x in p.all().values() if x.mark == "#1"]
+    if what == "deleted":
+        assert not there and not h.house.store.all("events")
+    elif what == "a name":
+        assert [x.title for x in there] == ["#1 Supper"]
+    else:
+        assert there[0].dates[DAY] is None

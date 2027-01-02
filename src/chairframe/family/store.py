@@ -334,6 +334,18 @@ class Store:
             )
             return row.fetchone() is not None
 
+    def moved_since(self, key: str, rev: int) -> bool:
+        """Whether somebody has given the event another time after this revision, and not only written the same one by
+        the clocks of another zone (`same_time`). One that is as it was by now was moved and put back."""
+        home = self.settings()["tz"]
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT before, after FROM history WHERE rev>? AND coll='events' AND key=? ORDER BY rev, n", (rev, key)
+            ).fetchall()
+        known = [json.loads(x) for row in rows for x in row if x]
+        # What is no longer kept tells nothing
+        return not known or any(not same_time(_when(known[0]), _when(x), home) for x in known[1:])
+
     def settings(self) -> dict[str, Any]:
         return DEFAULTS | (self.get("settings", "family") or {})
 
@@ -472,6 +484,7 @@ class Store:
             self._save(work)
 
     def _save(self, work: _Work) -> int:
+        work.fit_ends()
         if work.new:
             rows, past = [], []
             wall, who = self._clock(), work.who or self.name_of(work.client)
@@ -843,7 +856,7 @@ class _Work:
                 new = {k: v for k, v in new.items() if k not in _WHEN}
                 if old.gone and all(_reads(old.fields.get(k)) == _reads(v) for k, v in new.items()):
                     return  # and it was deleted: that is no edit to keep it for
-            new = self.in_zone(new, before.get("tz"), before)
+            new = self.in_zone(new, before.get("tz"), before, bool(new.get("rrule", before.get("rrule"))))
         elif coll == "overrides":
             event = self.find("events", key[:-11])
             tz = self.zone_of(event.fields if event else {})
@@ -1013,19 +1026,41 @@ class _Work:
             if not r.gone:
                 self.write(c, k, recur.rezoned(r.fields, was, now), said=False)
 
-    def in_zone(self, new: dict[str, Any], tz: str | None, old: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    def fit_ends(self) -> None:
+        """A date that has only an end of its own, and now begins after it, ends as its series does again. That is what
+        everybody is shown, and so no time that it has of its own."""
+        for event in {k if c == "events" else k[:-11] for c, k in self.new if c in ("events", "overrides")}:
+            above = self.find("events", event)
+            for c, k, r in self.under("events", event) if above and not above.gone else ():
+                own, e = r.fields, above.fields
+                if r.gone or not own.get("end") or own.get("start"):
+                    continue
+                if own.get("all_day") not in (None, bool(e.get("all_day"))):  # of another kind: judged by itself
+                    continue
+                if recur.ends_first(k[-10:] + e["start"][10:], own["end"], self.zone_of(e), own.get("second") or ()):
+                    self.write(c, k, {n: v for n, v in own.items() if n not in ("end", "second")}, said=False)
+
+    def in_zone(
+        self, new: dict[str, Any], tz: str | None, old: Mapping[str, Any] | None = None, repeats: bool = False
+    ) -> dict[str, Any]:
         """Times said in the zone of whoever says them, in that of what they are for. `old`: what it has now. Naming
         its times again as they were shown changes nothing: 02:30 to 03:00 can be 02:30 to the second 02:00, and what a
-        calendar said must stay as it was."""
+        calendar said must stay as it was. Of a series that is the first date. A series has no `second`: one that
+        `repeats` and would end in the second of the hours that come twice is as long by the clock as was said."""
         said = [k for k in ("start", "end") if new.get(k)]
         if not self.tz or not said or "tz" in new:
             return new
         tz, old = tz or self.household(), old or {}
-        if "second" not in new and old.get("start") and old.get("end") and not old.get("rrule"):
-            shown = recur.Expanded(old | {"tz": old.get("tz") or tz}, {}, self.tz).once
+        if "second" not in new and old.get("start") and old.get("end"):
+            shown = recur.Expanded(old | {"tz": old.get("tz") or tz, "rrule": ""}, {}, self.tz).once
             if all(new[k] == recur.show(getattr(shown, k), shown.all_day) for k in said):
                 return new | {k: old[k] for k in said} | ({"second": old["second"]} if old.get("second") else {})
         out = recur.rezoned(new, self.tz, tz)
+        if repeats and len(said) == 2 and "end" in (out.get("second") or ()) and new["end"] > new["start"]:
+            out["end"] = self.as_long(out["start"], new | {"second": None})
+        if said == ["end"] and not repeats and "end" not in (out.get("second") or ()):
+            # A start in the hour that the clocks skip is an hour later than it says, and its end goes along with it
+            out["end"] = recur.before_a_jump(old.get("start") or "", out["end"], tz)
         return out | {"second": out.get("second", [])} if "second" in new else out
 
     def live(self, key: str, base: int | None) -> Record:
@@ -1108,7 +1143,7 @@ class _Work:
             whole = _at(old, first) | {"rrule": recur.rest_from(old["rrule"], old["start"], first, old["tz"])}
         if delete:
             return
-        new = self.in_zone(new, old["tz"])
+        new = self.in_zone(new, old["tz"], repeats=bool(new.get("rrule", old["rrule"])))
         if rrule := new.get("rrule"):
             # A COUNT that is the series' own counts from its beginning: what is left of it is meant.
             count = recur.parse(rrule).count
@@ -1125,10 +1160,10 @@ class _Work:
     def set_all(self, key: str, on: date, new: dict[str, Any], base: int | None) -> None:
         """Said of one date, meant for all: start and end are what that occurrence becomes."""
         old = self.live(key, base).fields
-        new = self.in_zone(new, old["tz"])
         if not old.get("rrule"):
-            self.set("events", key, new, base)
+            self.set("events", key, new, base)  # puts the times in its zone itself
             return
+        new = self.in_zone(new, old["tz"], repeats=bool(new.get("rrule", old["rrule"])))
         there = {k[-10:]: r.fields for _, k, r in self.under("events", key) if not r.gone}
         this = there.get(on.isoformat(), {})
         now = _at(old, on)
@@ -1156,6 +1191,21 @@ class _Work:
             length = b - a
         return recur.show(datetime.fromisoformat(start) + length, len(start) == 10)
 
+    @staticmethod
+    def moved_to(old: dict[str, Any], on: date, day: date, named: bool) -> recur.Move:
+        """The series `old` when its date `on` goes to `day`. `named`: it gets another rule with that."""
+        start = date.fromisoformat(old["start"][:10])
+        if move := recur.moved(old["rrule"], start, on, day):
+            return move
+        alone = on == start and not recur.fits(
+            old["rrule"], on
+        )  # its first date is none of its rule: it goes by itself
+        if alone or named:
+            return recur.Move(old["rrule"], day if on == start else start, lambda d: d)
+        if not recur.occurs_on(old, on):
+            raise Bad("occurrence: the event is not on this date any more", "no_date", field="occurrence")
+        raise Bad("start: for all dates only the time can be changed here, not the day", "day_fixed", field="start")
+
     def shift(
         self, key: str, old: dict[str, Any], on: date, new: dict[str, Any], there: dict[str, dict[str, Any]]
     ) -> None:
@@ -1165,10 +1215,8 @@ class _Work:
         move = recur.Move(old["rrule"], start, lambda d: d)
         if new.get("start"):
             day = date.fromisoformat(new["start"][:10])
-            move = recur.moved(old["rrule"], start, on, day)
-            if on == start and move.start != day:  # not a rule to move, but this date is the series' own first
-                move.start = day
-            begin, days = move.start.isoformat() + new["start"][10:], (day - on).days
+            move = self.moved_to(old, on, day, named=new.get("rrule") is not None)
+            begin = move.start.isoformat() + new["start"][10:]
             new = new | {"start": begin}
             if new.get("end"):
                 end = datetime.fromisoformat(new["end"]) + (move.start - day)
@@ -1177,7 +1225,8 @@ class _Work:
                 all_day = new["all_day"] if new.get("all_day") is not None else len(begin) == 10
                 tz = "" if all_day else new.get("tz") or old["tz"] or self.household()
                 begin = f.as_kind(begin, all_day)
-                new["rrule"] = recur.refit(move.rrule, old["start"], old["tz"], begin, tz, days)
+                rrule, days = recur.ended(old["rrule"], old["start"], old["tz"], move)
+                new["rrule"] = recur.refit(rrule, old["start"], old["tz"], begin, tz, days)
         self.write("events", key, f.whole("events", old, new, self.household()))
         zone = self.zone_of(old)
         moved: dict[str, dict[str, Any]] = {}

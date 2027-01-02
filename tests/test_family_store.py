@@ -4,7 +4,7 @@ import random
 import sqlite3
 import threading
 import time
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 
@@ -364,6 +364,47 @@ def test_an_all_day_series_moves_with_a_date_that_ends_in_the_hour_that_comes_tw
     ok(store, "events", "s", occurrence="2026-10-04", set={"start": "2026-10-05", "end": "2026-10-06"})
     moved = store.overrides("s")["2026-10-26"]
     assert (moved["start"], moved["end"], moved.get("second")) == ("2026-10-26T02:45", "2026-10-26T03:15", None)
+
+
+@pytest.mark.parametrize("day", ["2027-10-29", "2028-04-28", "2028-10-31"])
+def test_all_dates_of_a_rule_that_cannot_go_to_another_day(store, day):
+    """The last weekday of the month, also when it is said of the first one: nothing of the edit is saved."""
+    days = "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1;UNTIL=20281031T225959Z"
+    at = {"start": "2027-10-29T10:00", "end": "2027-10-29T11:00", "tz": "Europe/Oslo"}
+    ok(store, "events", "e", set={"title": "Pay", "rrule": days, **at})
+    was, before = store.get("events", "e"), store.rev
+    to = date.fromisoformat(day) + timedelta(days=1)
+    put = {"title": "Wages", "start": f"{to}T12:00", "end": f"{to}T13:00"}
+    (r,) = store.apply("wall", [{"id": "q", "coll": "events", "key": "e", "occurrence": day, "set": put}])
+    assert r["code"] == "day_fixed" and (store.get("events", "e"), store.rev) == (was, before)
+    ok(store, "events", "e", occurrence=day, set={"title": "Wages", "start": f"{day}T12:00", "end": f"{day}T13:00"})
+    now = store.get("events", "e")
+    assert (now["title"], now["start"], now["rrule"]) == ("Wages", "2027-10-29T12:00", days)
+
+
+@pytest.mark.parametrize(
+    ("start", "rrule", "on", "to", "dates"),
+    [
+        ("2027-10-31", "MONTHLY;COUNT=4", "2028-01-31", "2028-01-30", ["10-30", "11-30", "12-30", "01-30", "03-30"]),
+        ("2027-10-31", "MONTHLY;COUNT=3", "2028-01-31", "2028-02-01", ["11-01", "12-01", "01-01", "02-01"]),
+        ("2027-10-31", "MONTHLY;UNTIL=20280131", "2028-01-31", "2028-02-02", ["11-02", "12-02", "01-02", "02-02"]),
+        ("2027-12-30", "MONTHLY;BYMONTHDAY=28,29,30;BYSETPOS=-1;COUNT=3", "2028-02-29", "2028-02-27",
+         ["12-27", "01-27", "02-27"]),
+        ("2027-12-30", "MONTHLY;BYMONTHDAY=28,29,30;BYSETPOS=-1;COUNT=3", "2028-01-30", "2028-01-31",
+         ["12-31", "01-31", "02-29"]),
+        # Its first date is none of its rule, and stays in its month: the months are counted from there
+        ("2029-01-01", "MONTHLY;INTERVAL=2;BYDAY=-1TH;COUNT=3", "2029-01-25", "2029-01-23",
+         ["01-01", "01-23", "03-27"]),
+    ],
+)  # fmt: skip
+def test_all_dates_to_another_day_of_the_month(store, start, rrule, on, to, dates):
+    """The date that it was said of is always there, and the series ends in the month that it ended in."""
+    ok(store, "events", "e", set={"title": "Pay", "start": start, "rrule": f"FREQ={rrule}"})
+    ok(store, "events", "e", occurrence=on, set={"start": to})
+    e = store.get("events", "e")
+    found = recur.dates(e, date(2027, 1, 1), date(2040, 1, 1))
+    assert [d.isoformat()[5:] for d in found] == dates
+    assert date.fromisoformat(to) in found
 
 
 def test_times_are_the_households_when_the_event_has_another_zone(store):
@@ -820,3 +861,31 @@ def test_a_name_is_no_edit_of_a_time_in_the_night_the_clocks_go_back(store):
     assert store.field_rev("events", "n", ("start", "end", "second")) == before
     ok(store, "events", "n", client="phone", set={"end": "2027-10-31T02:30"})
     assert store.get("events", "n")["second"] == ["start", "end"]
+
+
+@pytest.mark.parametrize(
+    ("home", "said"), [("Asia/Tokyo", "2027-03-28T12:45"), ("Europe/Oslo", "2027-03-28T05:45")], ids=["away", "home"]
+)
+def test_an_end_is_when_it_was_said_though_the_start_is_in_the_hour_that_is_skipped(store, home, said):
+    """02:15 is 03:15 that night, and the end goes along with it: what is said of the end alone is the very time."""
+    night = {"start": "2027-03-28T02:15", "end": "2027-03-28T04:15", "all_day": False, "tz": "Europe/Oslo"}
+    ok(store, "events", "n", set={"title": "Party", **night})
+    ok(store, "settings", "family", set={"tz": home})
+    ok(store, "events", "n", tz=home, set={"end": said})
+    e = store.get("events", "n")
+    assert (e["start"], e["end"]) == ("2027-03-28T02:15", "2027-03-28T04:45")
+    shown = recur.Expanded(e, {}, home).once.end
+    assert recur.show(shown, False) == said
+
+
+@pytest.mark.parametrize("rule", ["", "FREQ=DAILY;COUNT=3"], ids=["once", "series"])
+def test_an_end_that_is_skipped_is_named_as_it_was_shown(store, rule):
+    """02:00 is 03:00 that night. Somebody saves the page with that, for a new title: the times are as they were."""
+    night = {"start": "2027-03-28T01:00", "end": "2027-03-28T02:00", "all_day": False, "tz": "Europe/Oslo"}
+    ok(store, "events", "n", set={"title": "Party", "rrule": rule, **night})
+    before = store.field_rev("events", "n", ("start", "end"))
+    shown = {"start": "2027-03-28T01:00", "end": "2027-03-28T03:00", "all_day": False}
+    ok(store, "events", "n", tz="Europe/Oslo", set={"title": "Ball", **shown})
+    e = store.get("events", "n")
+    assert (e["title"], e["start"], e["end"]) == ("Ball", night["start"], night["end"])
+    assert store.field_rev("events", "n", ("start", "end")) == before

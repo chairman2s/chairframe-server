@@ -49,7 +49,18 @@ import httpx
 
 from . import recur, whose
 from . import series as canonical
-from .model import Changed, Changes, Denied, Remote, Series, ServerClock, ServiceDown, may_have_acted, undone
+from .model import (
+    Changed,
+    Changes,
+    Denied,
+    NotThere,
+    Remote,
+    Series,
+    ServerClock,
+    ServiceDown,
+    may_have_acted,
+    undone,
+)
 from .series import on_the_clock
 from .whose import SOON
 from .winzones import TO_IANA, TO_WINDOWS, windows_zone
@@ -967,7 +978,7 @@ class OutlookCalendar:
             self._filters = False
             return None
         except _Gone:
-            raise ServiceDown("The calendar is no longer in Outlook. Choose another") from None
+            raise NotThere("The calendar is no longer in Outlook. Choose another") from None
 
     def _ids(self) -> set[str]:
         """Every event of the calendar. Listed twice, as the pages count from the front: a delete on the way hides the
@@ -975,7 +986,7 @@ class OutlookCalendar:
         try:
             return {i for _ in range(2) for i in self._list({"$select": "id", "$top": "1000"})}
         except _Gone:
-            raise ServiceDown("The calendar is no longer in Outlook. Choose another") from None
+            raise NotThere("The calendar is no longer in Outlook. Choose another") from None
 
     def _view(self, raw: dict[str, Any]) -> _View:
         try:
@@ -1044,6 +1055,9 @@ class OutlookCalendar:
     def _times(self, raw: dict[str, Any], zone: str, s: Series | None = None) -> _When:
         """`s`: the series it is a date of. A date of an all-day series that has a time has it in the home's zone."""
         if raw.get("isAllDay"):
+            own = _zone(raw.get("originalStartTimeZone")) if s else ""
+            if own and all(_in(raw[k], own).time() == datetime.min.time() for k in ("start", "end")):
+                zone = own  # a date that was saved after the home had moved has the midnights of another zone
             return _day(raw["start"], zone), _day(raw["end"], zone)
         zone = self._tz if s and s.all_day else zone
         return _span_of(raw, zone)
@@ -1259,13 +1273,15 @@ class OutlookCalendar:
                 its = whose.whose(now, was, wrote=(_plain(meant),))
                 if meant and not now and _plain(meant)[f] == _PLAIN[f](getattr(s, f)):
                     continue  # the series has the same by now
-            ours = ours or its == whose.OURS
+            # That it is when its series was tells nothing of what it had besides: a person can say that too
+            tells = part[0] != "start" or not dropped or not before or any(f in before["own"] for f in part)
+            ours = ours or (its == whose.OURS and tells)
             if not now and meant and not dropped and before and any(f in before["own"] for f in part):
                 own = {f: v for f, v in own.items() if f not in part}
             elif not now and meant:
                 (reset if before is None or any(f in before["own"] for f in part) else lacked).append(part)
             elif now and its != whose.PERSON:  # nothing at all, no place or no notes, is what a person may give it too
-                had = had or any(now.values())
+                had = had or (tells and any(now.values()))
             elif now:
                 own = {f: v for f, v in own.items() if f not in part} | now
         if written or ours:  # else it had no such thing before our change either: nobody took that away
@@ -1314,21 +1330,12 @@ class OutlookCalendar:
         )
 
     def _arrived_since(self, view: _View, sent: Series, day: str, before: Any) -> bool:
-        """See `Remote.over`. Our mark is on the series. A change of dates alone leaves none; but nobody saves a date
-        in which nothing was changed: when it is as it was before, and yet somebody has saved it, they have taken back
-        what we wrote."""
-        if not isinstance(before, dict) or "dates" not in before:
+        """See `Remote.over`. Our mark is on the series. A change of dates alone leaves none, and a date that is as it
+        was before, though somebody has saved it since, may have been saved with no change in it: nothing is taken back
+        by that."""
+        if day or not isinstance(before, dict) or "etag" not in before:
             return False
-        if not day:
-            return view.state.get("wrote") == self._mark_of_change(sent, before["etag"])
-        x, said = view.seen.get(day), _said(view.series, view.real)
-        if not x or not x.raw or said != before["said"][1] or self.fits(sent):
-            return False
-        want, rule = self._normal(sent)
-        if said != _said(want, _when_key(want, rule)):
-            return False
-        at, own = before["dates"].get(day) or (before["said"][0], _own_mark(None))
-        return _own_mark(x) == own and _stamp(x.raw) > at
+        return view.state.get("wrote") == self._mark_of_change(sent, before["etag"])
 
     def _mark_of_change(self, series: Series, version: str) -> str:
         """Of one change of ours: what was to be written, over which version."""
@@ -1358,7 +1365,7 @@ class OutlookCalendar:
         try:
             rows = self._list({"$select": fields, "$expand": _PROPS, "$top": "100" if full else "500"})
         except _Gone:
-            raise ServiceDown("The calendar is no longer in Outlook. Choose another") from None
+            raise NotThere("The calendar is no longer in Outlook. Choose another") from None
         self._copies, self._first = _find_copies(rows, set(t.get("copies") or ()), t.get("first"), t["seen"])
         seen = {i: _version(r) for i, r in rows.items()}
 
@@ -1571,7 +1578,7 @@ class OutlookCalendar:
                 self._next(key)
             return None, ""
         except _Gone:
-            raise ServiceDown("The calendar is no longer in Outlook. Choose another") from None
+            raise NotThere("The calendar is no longer in Outlook. Choose another") from None
 
     def _next(self, key: str) -> None:
         if len(self._made) > 5000:
@@ -2202,8 +2209,8 @@ def _ours(s: Series) -> dict[str, Any]:
 def _moved_rule(old: Series, new: Series) -> str:
     """The rule of a series whose first date was moved, as the store does it."""
     first, day = (date.fromisoformat(s.start[:10]) for s in (old, new))
-    rrule = recur.moved(old.rrule, first, first, day).rrule
-    return recur.refit(rrule, old.start, old.tz, new.start, new.tz, (day - first).days)
+    move = recur.moved(old.rrule, first, first, day)
+    return recur.refit(move.rrule if move else old.rrule, old.start, old.tz, new.start, new.tz, (day - first).days)
 
 
 def _what(s: Series) -> str:

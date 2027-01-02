@@ -449,7 +449,8 @@ def _event(old: dict[str, Any], out: dict[str, Any], named: set[str], tz: str) -
     if old.get("rrule") and "rrule" not in named:
         old_day = date.fromisoformat(old["start"][:10])
         if new_day != old_day and not recur.fits(rrule, new_day):
-            rrule = recur.moved(rrule, old_day, old_day, new_day).rrule
+            move = recur.moved(rrule, old_day, old_day, new_day)
+            rrule = move.rrule if move else rrule
         rrule = recur.refit(rrule, old["start"], old.get("tz") or "", start, out["tz"])
     else:
         rrule = recur.refit(rrule, start, out["tz"], start, out["tz"])

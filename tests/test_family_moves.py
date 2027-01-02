@@ -20,24 +20,18 @@ import family_stress as fs  # noqa: E402
 import two_calendars as tc  # noqa: E402
 
 from chairframe.family import outlook, sync  # noqa: E402
+from chairframe.family.model import Closed, Denied, NotThere, ServiceDown  # noqa: E402
 
 WAYS = [("outlook", "same id"), ("outlook", "new id"), ("google", "marks"), ("google", "no marks"), ("apple", "")]
 WAYS += [("apple", "no stamps")]  # the server does not say when a file was written
 MIRRORS = ["11", "10", "01", "00"]
 
 
-class _Nothing(dict[str, float]):
-    def __setitem__(self, key: str, value: float) -> None:
-        pass
-
-
 class Two(tc.TwoCalendars):
     def __init__(self, folder: Path, service: str, mirror: str, way: str = "", scoped: bool = False) -> None:
         super().__init__(folder, 4, service, (mirror[0] == "1", mirror[1] == "1"), 0.0)
         self.same_id, self.keeps_marks, self.h.outlook.scoped = way != "new id", way != "no marks", scoped
-        if way == "no stamps":
-            for dav in (self.h.apple, self.second_dav):
-                dav.saved = _Nothing()
+        self.h.apple.says_when = self.second_dav.says_when = way != "no stamps"
 
     def make(self, side: Any, rule: str = "") -> None:
         w = {"title": "#1 Lunch", "location": "", "notes": "", "start": "2027-05-04T13:00", "end": "2027-05-04T14:00"}
@@ -48,10 +42,18 @@ class Two(tc.TwoCalendars):
         with self.at(side) as p:
             p.create(fs.Ev("", w["title"], "", "", w["start"], w["end"], fs.HOME, rule))
 
-    def moved(self, side: int) -> None:
+    def moved(self, side: int, one: str = "") -> None:
+        """`one`: the id of the one that is moved, when there are two."""
         self.h.now += 300
         self.h.outlook.time = self.h.now
-        self.move("#1", side)
+        if not self.stands:
+            self.begin_moves("#1")
+        real = self.find
+        self.find = lambda s, mark: [e for e in real(s, mark) if one in ("", e.id)]  # type: ignore[method-assign]
+        try:
+            self.move("#1", side)
+        finally:
+            self.find = real  # type: ignore[method-assign]
 
     def edited(self, side: int, which: int = 0, **fields: str) -> None:
         """`which`: of the two that are there until we have read it, the one we had made or the one moved there."""
@@ -164,6 +166,167 @@ def test_a_missing_event_is_not_deleted_before_the_other_calendar_was_read(tmp_p
     t.good()
 
 
+@pytest.mark.parametrize("edits", ["the event", "a date"])
+@pytest.mark.parametrize("service", ["outlook", "google", "apple"])
+def test_an_event_that_is_missing_is_changed_here(tmp_path: Path, service: str, edits: str) -> None:
+    """While the other calendar has yet to be read: the change goes nowhere, and keeps the event, in both calendars."""
+    t = Two(tmp_path, service, "11")
+    t.make("wall", "FREQ=WEEKLY;COUNT=9")
+    t.good()
+    t.h.now += 300
+    with t.at(0) as p:
+        p.remove(next(iter(p.all().values())))
+    t.step(tc.LINKS[0])
+    t.h.now += 300
+    if edits == "the event":
+        t.wall("wall.1", {"location": "Hall"})
+    else:
+        t.wall("wall.1@2027-05-11", {"location": "Hall"}, "overrides")
+    for c in (0, 0, 1, 0, 1):
+        t.step(tc.LINKS[c])
+    for i in (0, 1):
+        with t.at(i) as p:
+            (e,) = p.all().values()
+            assert (e.location if edits == "the event" else e.dates["2027-05-11"]["location"]) == "Hall", i
+
+
+@pytest.mark.parametrize("service", ["outlook", "google", "apple"])
+def test_what_only_we_have_is_changed_of_a_missing_event(tmp_path: Path, service: str) -> None:
+    """Nothing is to be written there for it. That does not make the event one that is there after all: it was deleted,
+    and that is not forgotten."""
+    t = Two(tmp_path, service, "11")
+    t.make(0)
+    t.good()
+    t.delete("#1", 0)
+    t.step(tc.LINKS[0])
+    t.wall(t.key("#1"), {"reminders": [30]})
+    t.step(tc.LINKS[0])
+    t.rest()
+    assert not t.h.store.all("events")
+    assert not any(t.find(i, "#1") for i in (0, 1))
+
+
+@pytest.mark.parametrize("service", ["outlook", "google", "apple"])
+def test_what_waits_for_the_other_calendar_is_no_peace(tmp_path: Path, service: str) -> None:
+    t = Two(tmp_path, service, "11")
+    t.make(0)
+    t.good()
+    t.delete("#1", 0)
+    t.h.now += 300
+    first, other = (t.accounts[c] for c in tc.LINKS)
+    t.h.outlook.time = t.h.now
+    report = t.h.sync.step(first)
+    assert (report.writes, report.hub, report.quiet) == (0, 0, False)
+    t.h.now += 60
+    t.h.sync.step(other)
+    assert t.h.sync.step(first).hub == 1
+
+
+@pytest.mark.parametrize("nth", [0, 1])
+@pytest.mark.parametrize("first", [0, 1])
+@pytest.mark.parametrize("mirror", ["11", "01"])
+@pytest.mark.parametrize("service", ["google", "apple"])
+def test_one_of_two_in_a_calendar_is_deleted_before_we_read_the_move(
+    tmp_path: Path, service: str, mirror: str, first: int, nth: int
+) -> None:
+    """Whichever of the two: the event stays. Of Outlook it cannot be known (docs/family-outlook.md)."""
+    t = Two(tmp_path, service, mirror)
+    t.make(0)
+    t.good()
+    t.moved(0)
+    with t.at(1) as p:
+        two = list(p.all().values())
+        assert len(two) == 2
+        p.remove(two[nth])
+    t.step(tc.LINKS[first])
+    t.rest()
+    assert len(t.h.store.all("events")) == 1
+    with t.at(1) as p:
+        assert len(p.all()) == 1
+    # And it is no reason to keep an event that somebody deletes after that
+    t.h.now += 300
+    with t.at(1) as p:
+        p.remove(next(iter(p.all().values())))
+    t.rest()
+    assert not t.h.store.all("events")
+
+
+@pytest.mark.parametrize("first", [0, 1])
+@pytest.mark.parametrize("service", ["google", "apple"])
+def test_both_of_two_in_a_calendar_are_deleted(tmp_path: Path, service: str, first: int) -> None:
+    t = Two(tmp_path, service, "11")
+    t.make(0)
+    t.good()
+    t.moved(0)
+    with t.at(1) as p:
+        for e in list(p.all().values()):
+            p.remove(e)
+    t.step(tc.LINKS[first])
+    t.rest()
+    assert not t.h.store.all("events")
+
+
+OUTAGES = {  # what the other calendar answers, and whether a missing event waits for it
+    "no answer": (ServiceDown("no answer"), True),
+    "log in again": (Denied("log in"), True),
+    "gone for good": (Closed("no such calendar"), False),
+    "unknown each time": (NotThere("no such calendar"), False),
+}
+
+
+@pytest.mark.parametrize("moved", [True, False])
+@pytest.mark.parametrize("why", OUTAGES)
+@pytest.mark.parametrize("service", ["outlook", "google", "apple"])
+def test_a_missing_event_waits_for_the_other_calendar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, service: str, why: str, moved: bool
+) -> None:
+    """However long that takes, with what only we have of it. Unless there is no such calendar any more."""
+    t = Two(tmp_path, service, "11")
+    t.make(0)
+    t.good()
+    key = t.key("#1")
+    t.wall(key, {"reminders": [30], "countdown": True})
+    t.good()
+    other, (error, waits) = t.accounts["cal-2"], OUTAGES[why]
+    real = sync._Run.go
+
+    def go(run: Any) -> None:
+        if run.a.key == other:
+            raise error
+        real(run)
+
+    t.moved(0) if moved else t.delete("#1", 0)
+    with monkeypatch.context() as m:
+        m.setattr(sync._Run, "go", go)
+        for _ in range(8):
+            t.h.now += 3 * 3600
+            t.step("cal-2")
+            t.step("c")
+        assert bool(t.h.store.all("events")) is waits
+        t.h.now += 30 * 86_400
+        t.step("c")
+        assert bool(t.h.store.all("events")) is waits
+    t.h.sync.logged_in(t.h.sync.account(other).login)
+    t.rest()
+    if moved:
+        now = t.h.store.get("events", t.key("#1"))
+        assert t.key("#1") == key and now["reminders"] == [30] and now["countdown"]
+    else:
+        assert not t.h.store.all("events")
+
+
+def test_an_unlinked_calendar_is_not_waited_for(tmp_path: Path) -> None:
+    t = Two(tmp_path, "apple", "11")
+    t.make(0)
+    t.good()
+    t.delete("#1", 0)
+    t.step("c")
+    assert t.key("#1")
+    t.h.sync.remove_account(t.accounts["cal-2"])
+    t.step("c")
+    assert not t.h.store.all("events")
+
+
 def test_the_other_calendar_is_read_at_once_when_an_event_is_missing(tmp_path: Path) -> None:
     t = Two(tmp_path, "apple", "11")
     t.make(0)
@@ -205,7 +368,7 @@ def test_two_calendars_were_linked_to_one_event_of_outlook(tmp_path: Path, monke
         m.setattr(sync._Run, "_has", lambda *_: False)
         t.make("wall")
         for c in tc.LINKS:
-            tc.TwoCalendars.step(t, c)  # both in the same second of Outlook
+            t.h.sync.step(t.accounts[c])  # both in the same second of Outlook
     with t.h.sync._tx() as db:
         ((one,), (two,)) = db.execute("SELECT remote_id FROM sync_links").fetchall()
     assert one == two
@@ -255,9 +418,7 @@ def test_an_event_is_back_in_the_calendar_that_holds_all(
         t.good()
         ids = [next(iter(t.find(x, "#1"))).id for x in (0, 1)]
         for x in (side, 1 - side):
-            real, t.find = t.find, lambda s, m, i=ids[x], real=t.find: [e for e in real(s, m) if e.id == i]
-            t.moved(x)
-            t.find = real
+            t.moved(x, ids[x])
             if way == "new id":
                 ids[x] = list(t.h.outlook.events)[-1]
             if edited:
@@ -275,9 +436,7 @@ def test_nobody_knows_what_was_moved_last(tmp_path: Path, side: int, first: int)
     t.good()
     ids = [next(iter(t.find(x, "#1"))).id for x in (0, 1)]
     for x in (side, 1 - side):
-        real, t.find = t.find, lambda s, m, i=ids[x], real=t.find: [e for e in real(s, m) if e.id == i]
-        t.moved(x)
-        t.find = real
+        t.moved(x, ids[x])
     t.step(tc.LINKS[first])
     t.rest()
     assert [len(t.find(x, "#1")) for x in (0, 1)] == [1, 1]
@@ -310,9 +469,7 @@ def test_what_we_put_right_is_no_later_move(tmp_path: Path, first: int) -> None:
     t.rest()
     ids = [next(iter(t.find(x, "#1"))).id for x in (0, 1)]
     for x in (0, 1):
-        real, t.find = t.find, lambda s, m, i=ids[x], real=t.find: [e for e in real(s, m) if e.id == i]
-        t.moved(x)
-        t.find = real
+        t.moved(x, ids[x])
         if not x:
             with t.at(1) as p:
                 e = next(e for e in p.all().values() if e.id == ids[0])

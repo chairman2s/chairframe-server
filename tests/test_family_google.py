@@ -183,6 +183,25 @@ def test_only_what_a_person_gave_a_date_that_the_series_lost_is_told(one, theirs
     assert said == ([{"2027-01-19": {"title": "Their title"}}] if theirs else [])
 
 
+@pytest.mark.parametrize("stamps", ["earlier", "equal", "later"])
+def test_a_date_keeps_its_title_when_its_series_gets_another_zone(stamps):
+    """We wrote the date as its series was. The series was renamed since, and the date has the old title for its own.
+    Then somebody names another zone with the same hours, and Google writes the date together with its series."""
+    fake = FakeGoogle(stamps=stamps, rewrites="moved")
+    cal = link(fake)
+    made = cal.create("e1", weekly(overrides={"2027-01-12": {"title": "Cup"}}))
+    cal.update(made, weekly())
+    i = made.remote_id
+    fake.person.edit(i, summary="Handball")
+    own = {"2027-01-12": {"title": "Football"}}
+    assert cal.get(i).series.overrides == own
+    zone = {"timeZone": "America/New_York"}
+    when = {"start": "2027-01-05T11:00:00", "end": "2027-01-05T12:30:00"}
+    fake.person.edit(i, **{n: {"dateTime": at, **zone} for n, at in when.items()})
+    there = link(fake).get(i).series
+    assert (there.tz, there.start, there.overrides) == ("America/New_York", "2027-01-05T11:00", own)
+
+
 def test_a_deleted_key_gets_a_new_id(one):
     cal = link(one)
     ids = set()

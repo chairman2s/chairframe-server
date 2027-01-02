@@ -56,7 +56,7 @@ import httpx
 
 from . import recur
 from . import series as canonical
-from .model import Changed, Changes, Denied, Remote, Series, ServerClock, ServiceDown, may_have_acted, undone
+from .model import Changed, Changes, Closed, Denied, Remote, Series, ServerClock, ServiceDown, may_have_acted, undone
 from .whose import OURS, PARTS, SAME, SOON, follows, whose
 
 log = logging.getLogger(__name__)
@@ -100,6 +100,7 @@ class Refused(Exception):
         self.read_only, self.bad_request = read_only, bad_request
 
 
+_AT_ONCE = 0.02  # seconds: with a series, Google writes its dates; they say nothing of when we wrote them
 _JUST_BEFORE = 60.0  # seconds, by Google's clock: longer than our write of one event is under way
 # What a person can give an event in Google that is no part of ours, and that a new one can be made with
 _EXTRAS = ("colorId", "reminders", "transparency", "visibility")
@@ -415,7 +416,11 @@ class _Group:
         there, out = {_dead(i) for i in self.singles}, set()
         for x in self.outside():
             day = f"{x[1:5]}-{x[5:7]}-{x[7:9]}"
-            if x not in there and day not in self.dates and canonical.has_date(self.series, day):
+            if x in there or not canonical.has_date(self.series, day):
+                continue
+            raw, now = self.dates.get(day, ({}, CANCELLED))
+            # One that we have written since, where it is now, is no longer the one that we cancelled
+            if not raw or (now != CANCELLED and (_private(raw).get(_SAME) or "").split()[:1] == [_dead(raw["id"])]):
                 out.add(x)
         return out
 
@@ -430,7 +435,7 @@ class _Group:
         same = (_private(raw).get(_SAME) or "").split()
         # With another id it has gone along with the series since, and has a later time by that
         later = _stamp(raw) - _stamp(self.master)
-        if same[:1] != [_dead(raw["id"])] or now == CANCELLED or not (sure or 0 <= later <= _JUST_BEFORE):
+        if same[:1] != [_dead(raw["id"])] or now == CANCELLED or not (sure or _AT_ONCE < later <= _JUST_BEFORE):
             return  # much later: somebody has put the date back since, with the texts it had
         if (_private(raw).get(_WROTE) or "").removeprefix(_THEIRS) != self.print(now):
             return  # somebody has changed it since
@@ -1012,8 +1017,12 @@ class GoogleCalendar:
         return page
 
     @staticmethod
-    def _closed(e: Exception) -> Denied:
-        return Denied(f"This calendar is no longer open to the Google account ({e}).")
+    def _closed(e: Exception) -> Closed:
+        return Closed(f"This calendar is no longer open to the Google account ({e}).")
+
+    @staticmethod
+    def same_id(here: str, there: str) -> bool:
+        return here == there
 
     def _home(self) -> str:
         if not self._tz:
@@ -1165,7 +1174,7 @@ class GoogleCalendar:
                 if journal is not None:
                     dates = {d: group.meant(d, journal["dates"]) for d in journal["dates"]}
                     meant = canonical.canon(replace(group.series, overrides=dates), group.home) or meant
-                return self._remote(group, meant)
+                return replace(self._remote(group, meant), half=True)
         raise ServiceDown("The event keeps changing in Google")
 
     def _journalled(self, group: _Group, meant: Series) -> _Group:

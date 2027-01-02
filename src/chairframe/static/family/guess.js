@@ -69,7 +69,14 @@
   function move(rule, on, day) {
     var n = gap(on, day), r = parts(rule), far, dom, was, by;
     function later(d) { return add(d, n); }
+    function near(d) { // the first date, where the rule has none: in the same month (or year) as before, as that counts
+      var x = add(d, n), year = r.FREQ === "YEARLY", m = 12 * +d.slice(0, 4) + +d.slice(5, 7) - 1 + months(on, day), y = +d.slice(0, 4) + +day.slice(0, 4) - +on.slice(0, 4);
+      var a = year ? y + "-01-01" : Math.floor(m / 12) + "-" + ("0" + (m % 12 + 1)).slice(-2) + "-01", b = year ? y + "-12-31" : a.slice(0, 8) + size(a);
+      return x < a ? a : x > b ? b : x;
+    }
     if (!n || !rule) return { rule: rule, where: later };
+    was = +(r.BYMONTHDAY || on.slice(8, 10));
+    if (plain(r) && !r.BYDAY && (r.FREQ === "MONTHLY" || r.FREQ === "YEARLY") && (was !== +on.slice(8, 10) || r.BYMONTH && +r.BYMONTH !== +on.slice(5, 7))) return { rule: rule, where: function (d) { return d; } }; // the first date, which is none of the rule's
     if (r.UNTIL) rule = until(rule, add(last(r), n));
     if (!plain(r)) return { rule: rule, where: later, odd: true };
     if (r.FREQ === "DAILY" || r.FREQ === "WEEKLY") {
@@ -84,18 +91,16 @@
       by = (parseInt(r.BYDAY, 10) === by || dom === 5 ? by : dom) + NAMES[wd(day)];
       return { rule: rule.replace(/BYDAY=[^;]+/, "BYDAY=" + by), where: function (d) {
         var m = 12 * +d.slice(0, 4) + +d.slice(5, 7) - 1 + months(on, day);
-        return numbered(r.BYDAY, d) === d ? numbered(by, Math.floor(m / 12) + "-" + ("0" + (m % 12 + 1)).slice(-2) + "-01") : later(d);
+        return numbered(r.BYDAY, d) === d ? numbered(by, Math.floor(m / 12) + "-" + ("0" + (m % 12 + 1)).slice(-2) + "-01") : near(d);
       } };
     }
-    was = +(r.BYMONTHDAY || on.slice(8, 10));
-    if (was !== +on.slice(8, 10) || r.BYMONTH && +r.BYMONTH !== +on.slice(5, 7)) return { rule: rule, where: function (d) { return d; } };
     dom = day.slice(8, 10);
     far = r.FREQ === "MONTHLY" ? months(on, day) : 12 * (+day.slice(0, 4) - +on.slice(0, 4));
     if (r.BYMONTHDAY) rule = rule.replace(/BYMONTHDAY=\d+/, "BYMONTHDAY=" + +dom);
     if (r.BYMONTH) rule = rule.replace(/BYMONTH=\d+/, "BYMONTH=" + +day.slice(5, 7));
     return { rule: rule, where: function (d) {
       var m, to;
-      if (+d.slice(8, 10) !== was) return later(d); // the first date, where the rule has none
+      if (+d.slice(8, 10) !== was) return near(d);
       m = +d.slice(0, 4) * 12 + (r.FREQ === "MONTHLY" ? +d.slice(5, 7) : +day.slice(5, 7)) - 1 + far;
       to = Math.floor(m / 12) + "-" + ("0" + (m % 12 + 1)).slice(-2) + "-" + dom;
       return add(to, 0) === to ? to : null; // the 31st in a month without one
@@ -271,6 +276,7 @@
         T.over = over;
       }
       if (m.odd || T.lag) T.unsure = true; // a rule we cannot follow, or a time zone of its own
+      if (n && /FREQ=(MONTHLY|YEARLY).*(UNTIL|COUNT)=/.test(was.rrule) && (months(on, to) || Math.max(+on.slice(8, 10), +to.slice(8, 10)) > 28)) T.unsure = true; // it ends in the same month: how many dates that is, the server says
       start = on === day(was.start) || !T.first ? to : m.where(day(was.start));
       T.f = put(copy(was), s, ["start", "end", "rrule"]);
       T.f.rrule = s.rrule === undefined || s.rrule === null ? m.rule : s.rrule;

@@ -44,6 +44,7 @@ class FakeDav:
         self.clock, self.icloud, self.sync, self.ctag, self.page = clock, icloud, sync, ctag, page
         self.calendars: dict[str, dict[str, tuple[str, str]]] = {}  # path → {href: (etag, text)}
         self.names: dict[str, str] = {}
+        self.says_when = True  # `getlastmodified` (RFC 4918, 15.7). Nobody has checked that iCloud gives it
         self.saved: dict[str, float] = {}  # href → when it was written here
         self.read_only: set[str] = set()
         self.log: dict[str, list[tuple[int, str]]] = {}  # path → [(revision, href)], for sync tokens
@@ -261,7 +262,7 @@ class FakeDav:
             etag, text = events[href]
             # As servers do: escaped line ends, or none
             props = f"<getetag>{escape(etag)}</getetag><c:calendar-data>{escape(text)}</c:calendar-data>"
-            if href in self.saved and b"getlastmodified" in r.content:
+            if self.says_when and href in self.saved and b"getlastmodified" in r.content:
                 props += f"<getlastmodified>{formatdate(self.saved[href], usegmt=True)}</getlastmodified>"
             return self._ok(href, props.replace("\r", "&#13;" if self.rev % 2 else ""))
 

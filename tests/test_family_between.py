@@ -14,6 +14,7 @@ import httpx
 import pytest
 
 from chairframe.family import sync
+from chairframe.family.google import _OUTSIDE as OUTSIDE
 
 sys.path[:0] = [str(Path(__file__).parent), str(Path(__file__).parent.parent / "tools")]
 import family_stress as fs  # noqa: E402
@@ -2325,3 +2326,23 @@ def test_somebody_puts_a_date_back_in_google_as_we_move_its_series_and_changes_t
     h.say("events", "wall.1", set={"start": "2027-11-01T18:15", "end": "2027-11-01T18:45"})
     h.house.settle()
     assert DAY in fs.read_hub(h.house.store, "wall.1").spans() and DAY in h.event("google").spans()
+
+
+@pytest.mark.parametrize("rewrites", [x for _, x in GOOGLE])
+def test_a_date_that_we_once_took_out_at_another_hour_is_cancelled_in_google(tmp_path: Path, rewrites: str) -> None:
+    """The series says which dates we cancelled as it had left them out. This one is back since, by another id. What we
+    did to it then tells nothing of a cancel by somebody now."""
+    h = Home(tmp_path, rewrites)
+    h.say("events", "wall.1", set=WEEKLY)
+    h.say("overrides", f"wall.1@{LATER}", set={"title": "#1 Later"})
+    h.rest()
+    h.house.now += 600
+    events = h.house.google.calendars["primary"].events
+    (series,) = [e for e in events.values() if e.get("recurrence")]
+    series["extendedProperties"]["private"][OUTSIDE] = f"x{LATER.replace('-', '')}T190000Z"
+    h.say("overrides", f"wall.1@{LATER}", set={"location": "Hall"})
+    h.rest()
+    h.house.now += 600
+    p, e = h.house.people["google"], h.event("google")
+    p.told([e.id], lambda: p.cancel(e, LATER))
+    assert h.rest().dates[LATER] is None
