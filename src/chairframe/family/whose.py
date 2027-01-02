@@ -104,15 +104,23 @@ def cancelled_there(now: Mapping[str, Any], was: Mapping[str, Any]) -> frozenset
     return frozenset(d for d in dead if not (was.get(f"o:{d}") or {}).get("cancelled"))
 
 
-def only_zone(now: Mapping[str, Any], was: Mapping[str, Any], home: str = "UTC") -> bool:
-    """Whether an event that does not repeat, and did not, got another zone and still begins and ends when it did. That
-    is less than any move of it, and no reason to keep what somebody deletes. `now`, `was`: units (sync.units)."""
-    a, b = now.get("when"), was.get("when")
-    if now.get("rrule") or was.get("rrule") or not all(isinstance(x, list | tuple) and len(x) > 2 for x in (a, b)):
+def same_time(a: Mapping[str, Any], b: Mapping[str, Any], home: str = "UTC") -> bool:
+    """Whether an event is at the same time by both, and only written in another way: in a zone that has the same clocks
+    under another name, or, when it does not repeat, at the same moments by the clocks of another zone. Nobody has said
+    anything with that, whoever wrote it. This is asked here and nowhere else (docs/family.md, Sync). A series that goes
+    by other clocks has other times: they are for every date it has and may get. `a`, `b`: units (sync.units)."""
+    x, y = a.get("when"), b.get("when")
+    if not all(isinstance(w, list | tuple) and len(w) > 2 for w in (x, y)):
         return False
-    if a == b or len(a[0]) == 10 or len(b[0]) == 10:
+    rules = a.get("rrule") or "", b.get("rrule") or ""
+    if x[:2] == y[:2] and len(x[0]) == 10:
+        return rules[0] == rules[1]
+    if 10 in (len(x[0]), len(y[0])) or bool(rules[0]) != bool(rules[1]):
         return False
-    return _whole(a, home) == _whole(b, home)
+    if not rules[0]:
+        return _whole(x, home) == _whole(y, home)
+    zones = x[2] or home, y[2] or home
+    return x[:2] == y[:2] and rules[0] == rules[1] and recur.same_clocks(*zones, int(x[0][:4]))
 
 
 def shows(day: str, own: Mapping[str, Any], when: Any, old: Any, home: str) -> bool:

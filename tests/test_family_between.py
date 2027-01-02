@@ -1175,7 +1175,9 @@ def test_a_date_is_saved_in_google_just_before_its_series_gets_longer(
     h.say("events", "wall.1", set={**WEEKLY, **(day if all_day else {})})
     h.rest()
     h.house.now += 600
-    h.say("events", "wall.1", set={"end": "2027-11-03" if all_day else "2027-11-01T19:45"})
+    h.say(
+        "events", "wall.1", set={"start": "2027-11-01", "end": "2027-11-03"} if all_day else {"end": "2027-11-01T19:45"}
+    )
     does: dict[int, Callable[[], None]] = {1: lambda: h.change_date("google", fields)}
     between(h, "google", does)
     e = h.rest()

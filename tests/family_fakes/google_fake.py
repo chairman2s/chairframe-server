@@ -196,6 +196,8 @@ class FakeGoogle:
         self.person = Person(self)
         self.count = 0  # of changes
         self.oldest_token = 0
+        # "This and following": whether the first part keeps its EXDATE lines. Google does not say: both must be right
+        self.cut_keeps_exdates = True
         self.lists_lag = 0  # so many lists still show each event as it was before its last change
         self.requests: list[tuple[str, str]] = []
         self.fault: Callable[[str, str], str | None] | None = None
@@ -299,12 +301,8 @@ class FakeGoogle:
         if kind == "timeout_after":
             raise TimeoutError
         data = b"" if out is None else json.dumps(out).encode()
-        now = datetime.fromtimestamp(self.now(), UTC)
-        return (
-            status,
-            {"Content-Type": "application/json; charset=UTF-8", "Date": format_datetime(now, usegmt=True)},
-            data,
-        )
+        now = format_datetime(datetime.fromtimestamp(self.now(), UTC), usegmt=True)
+        return status, {"Content-Type": "application/json; charset=UTF-8", "Date": now}, data
 
     def _api(
         self, method: str, path: str, query: list[tuple[str, str]], headers: dict[str, str], body: bytes
@@ -948,7 +946,8 @@ class Person:
         last = _at(start) - timedelta(days=1 if "date" in start else 0, seconds=0 if "date" in start else 1)
         until = f"{last:%Y%m%d}" if "date" in start else f"{last:%Y%m%dT%H%M%SZ}"
         rules = [re.sub(r";(UNTIL|COUNT)=\w+", "", r) + f";UNTIL={until}" for r in m["recurrence"] if "RRULE" in r]
-        rules += [r for r in m["recurrence"] if "RRULE" not in r]  # a date that is left out (EXDATE) stays so
+        if self.g.cut_keeps_exdates:
+            rules += [r for r in m["recurrence"] if "RRULE" not in r]
         later = [x for x in self.g._exceptions(self.cal, m) if _at(x["originalStartTime"]) >= _at(start)]
         self.g._store(self.cal, {**m, "recurrence": rules})
         self.g._store(self.cal, rest)

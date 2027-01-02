@@ -21,6 +21,7 @@ from .winzones import TO_IANA, TO_WINDOWS
 PRODID = "-//ChairFrame//Family calendar//EN"
 ZONE = "X-CHAIRFRAME-TZ"  # the event's own zone, where we had to write its start in UTC
 MARK = "X-CHAIRFRAME-MADE"  # which of our creates made the file
+WROTE = "X-CHAIRFRAME-WROTE"  # which of our changes was the last, see caldav.py
 OUR_UID = "@chairframe"  # ends the UID of every event we made: before it is the event's key
 _MAX_TEXT = 20 * 1024 * 1024
 
@@ -321,6 +322,7 @@ class Resource:
     cancelled: bool = False  # by the organiser: the whole event
     series: Series | None = None
     mark: str = ""
+    wrote: str = ""
 
     @property
     def key(self) -> str | None:
@@ -492,7 +494,7 @@ def read(text: str, home: str = "UTC") -> Resource:
         return res
     if (p := master.get(ZONE)) and start.tz == "UTC" and (z := zone_name(unescape(p.value), home)):
         start = start.to(z)  # one of ours, in UTC to say which of two times it is
-    res.uid, res.mark = master.text("UID"), master.text(MARK)
+    res.uid, res.mark, res.wrote = master.text("UID"), master.text(MARK), master.text(WROTE)
     res.updated = max(_stamp(c) for c in (master, *singles))
     res.cancelled = _cancelled(master)
     if one := master.get("RECURRENCE-ID"):  # one date of someone's series: not the same event as the series
@@ -552,6 +554,49 @@ def _single(reader: _Reader, c: Component, s: Series, d: str, home: str) -> dict
     return own
 
 
+_STAMPS = ("LAST-MODIFIED", "DTSTAMP", "CREATED", "SEQUENCE", ZONE, MARK, WROTE)
+
+
+_PLACE = ("RECURRENCE-ID", "DTSTART", "DTEND", "RRULE", "RDATE", "EXDATE")
+
+
+def saved_again(now: str, before: str) -> bool:
+    """Whether a file has all that it had before, to the letter, but was saved by an app since. An app may write out a
+    date that has nothing of its own."""
+
+    def all_of(c: Component, but: tuple[str, ...] = _STAMPS) -> Any:
+        props = sorted((p.name, p.value, sorted(p.params.items())) for p in c.props if p.name not in but)
+        return props, sorted(map(all_of, c.children))
+
+    def says(raw: str) -> tuple[Any, float]:
+        events = [c for c in parse(raw).children if c.name == "VEVENT"]
+        master = next((c for c in events if not c.get("RECURRENCE-ID")), None)
+        out = []
+        for c in events:
+            if master and c is not master and all_of(c, _STAMPS + _PLACE) == all_of(master, _STAMPS + _PLACE):
+                when = [c.text(n) for n in ("DTSTART", "DTEND")]
+                if when[0] == c.text("RECURRENCE-ID") and _long(*when) == _long(
+                    master.text("DTSTART"), master.text("DTEND")
+                ):
+                    continue
+            out.append(all_of(c))
+        return sorted(out), max(map(_stamp, events), default=0.0)
+
+    try:
+        (new, at), (old, then) = says(now), says(before)
+    except BadCalendar:
+        return False
+    return bool(new) and new == old and at > then
+
+
+def _long(start: str, end: str) -> Any:
+    """How long it is, by the clock."""
+    try:
+        return datetime.fromisoformat(end) - datetime.fromisoformat(start)
+    except ValueError:
+        return start, end
+
+
 def like(raw: str, uid: str, mark: str, now: float) -> str | None:
     """`raw` for a new event that is to have its alarms, colours and the like: under another name, and without what ties
     it to the old one or to other people. None: it cannot be."""
@@ -566,7 +611,7 @@ def like(raw: str, uid: str, mark: str, now: float) -> str | None:
     calendar.drop("METHOD")
     for c in calendar.children:
         if c.name == "VEVENT":
-            c.drop("ORGANIZER", "ATTENDEE", "REQUEST-STATUS", "RELATED-TO", "SEQUENCE", "STATUS", MARK)
+            c.drop("ORGANIZER", "ATTENDEE", "REQUEST-STATUS", "RELATED-TO", "SEQUENCE", "STATUS", MARK, WROTE)
             c.put("UID", escape(uid))
             c.put("CREATED", at)
     master.put(MARK, mark)
@@ -574,7 +619,13 @@ def like(raw: str, uid: str, mark: str, now: float) -> str | None:
 
 
 def write(
-    series: Series, uid: str, raw: str | None = None, home: str = "UTC", now: float | None = None, mark: str = ""
+    series: Series,
+    uid: str,
+    raw: str | None = None,
+    home: str = "UTC",
+    now: float | None = None,
+    mark: str = "",
+    wrote: str = "",
 ) -> str:
     """The resource with the series in it. What `raw` has that a Series does not know (alarms, guests, colours,
     attachments, the way a time is written) stays; what did not change is not touched."""
@@ -622,6 +673,8 @@ def write(
         master.put("RRULE", forms.rule_for_ical(series.rrule, series.start, series.tz))
     master.put("LAST-MODIFIED", at)
     master.put("DTSTAMP", at)
+    if wrote:
+        master.put(WROTE, wrote)
     sequence = master.get("SEQUENCE")
     if raw is None or moved or old.rrule != series.rrule:
         n = int(sequence.value) + 1 if sequence and sequence.value.strip().isdigit() else int(raw is not None)
@@ -648,7 +701,7 @@ def write(
         if own.get("cancelled") or d in kept:
             continue
         c = master.copy()
-        c.drop("RRULE", "RDATE", "EXDATE", "RECURRENCE-ID", ZONE, MARK)
+        c.drop("RRULE", "RDATE", "EXDATE", "RECURRENCE-ID", ZONE, MARK, WROTE)
         kept[d] = c
         calendar.children.append(c)
     for d, c in kept.items():

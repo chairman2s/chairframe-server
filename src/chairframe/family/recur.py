@@ -10,6 +10,7 @@ occurs_on(series, date), dates(series, first, last)     the pattern, without sin
 end_before(rrule, start, date, tz), rest_from(...)      the two halves of "this and all later dates"
 moved(rrule, start, old, new)                           the series after one of its dates was moved to another day
 rezoned(own, old, new)                                  the hours of a date on the clocks of another zone
+same_clocks(zone, zone, year)                           two names of one zone, or two zones with the same rules
 moments(start, end, tz, second)                         when it really begins and ends; twice(at, tz)
 Expanded(fields, overrides, zone).window(a, b)          what a page shows; .near(day): the next one, else the last
 
@@ -52,6 +53,21 @@ def zone(name: str) -> ZoneInfo:
         return ZoneInfo(name)
     except Exception:  # not found, a folder, not a zone file
         raise ValueError(f"no such time zone: {name}") from None
+
+
+@lru_cache(1024)
+def same_clocks(a: str, b: str, year: int) -> bool:
+    """Whether two zones show the same time, from the year before this one on: the same one under two names, or two
+    that go by the same rules by now. Its noons tell: clocks change at night."""
+    if a == b:
+        return True
+    try:
+        one, other = zone(a), zone(b)
+    except ValueError:
+        return False
+    first = datetime(min(max(year - 1, FIRST_DAY.year), LAST_DAY.year - 12), 1, 1, 12)
+    days = (first + n * DAY for n in range(12 * 366))
+    return all(d.replace(tzinfo=one).utcoffset() == d.replace(tzinfo=other).utcoffset() for d in days)
 
 
 def _jump(at: datetime, tz: str) -> timedelta:

@@ -172,6 +172,7 @@ class OutlookFake:
         self.tells_series_deleted = False  # the change list says so (reported not to)
         self.delta_everywhere = True  # also for calendars other than the main one
         self.filters_uid = True
+        self.scoped = False  # a transactionId counts within one calendar, not in the whole mailbox: not documented
         # login
         self.client_id = "client-1"
         self.access: dict[str, float] = {}
@@ -536,7 +537,7 @@ class OutlookFake:
     def _create(self, where: str, body: dict[str, Any]) -> Event:
         if t := body.get("transactionId"):
             for e in self.events.values():
-                if e.transaction == t:
+                if e.transaction == t and (not self.scoped or e.calendar in (where, "deleted")):
                     return e
         self.version += 1
         i = f"AAk{uuid.uuid4().hex}"

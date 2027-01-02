@@ -352,7 +352,7 @@ const TESTS = {
     await until(() => p.evaluate(() => Family.view.events.some((e) => e.invited === 'google')));
     await p.route('**/api/family/ops', (r) => r.abort());
     await p.evaluate((day) => Family.ops([{ coll: 'events', key: 'run', split: day, to: 'mine', set: { title: 'Ours now' } }]), add(d, 1));
-    assert.deepEqual(await p.evaluate(() => Family.view.events.filter((e) => e.event === 'run' || e.event === 'mine').map((e) => [e.event, e.invited || ''])), [['run', 'google'], ['mine', ''], ['mine', '']]);
+    assert.deepEqual(await p.evaluate(() => Family.view.events.filter((e) => e.event === 'run' || e.event === 'mine').map((e) => [e.event, e.invited || ''])), [['run', 'google'], ...Array(Math.min(2, (7 - new Date(d).getUTCDay()) % 7)).fill(['mine', ''])]); // the phone shows this week, to Sunday
     await c.close();
     await edit(...['inv', 'own', 'run'].map((key) => ({ coll: 'events', key, delete: true })));
   },

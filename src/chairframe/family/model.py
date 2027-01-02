@@ -98,6 +98,7 @@ class Remote:
     uid: str = ""  # the iCalendar UID, the same in every service that got the same invitation
     updated: float = 0.0  # Unix seconds, by the service's clock: the last change of any part
     deleted: bool = False
+    stamp: float = field(default=0.0, kw_only=True, compare=False)  # by its clock, and no change of ours. 0: not known
     series: Series | None = None
     raw: Any = None  # as the service gave it, for writing back what we do not understand
     untouched: bool = False  # the service itself says that nothing was done to it since it was made
@@ -109,9 +110,10 @@ class Remote:
     # The parts (whose.PARTS) of which a date that somebody saves can keep a copy of what its series said until then.
     # What it shows of just that, nobody gave it (whose.follows)
     copies: Collection[str] = ()
-    # (`raw` of the last reading): the dates that somebody saved since then, and well after their series was changed.
-    # None: the service cannot tell
-    later: Callable[[Any], Collection[str]] | None = field(default=None, compare=False)
+    # (`raw` of the last reading, whether a write of ours may have arrived since): the dates that somebody saved since
+    # then, and well after their series was changed. True: the service had nothing of this one in that reading, so what
+    # it shows was given to it after that. None: the service cannot tell
+    later: Callable[[Any, bool], Mapping[str, bool]] | None = field(default=None, compare=False)
     # `updated` of each part, where the service tells: "" is the series itself, the others are dates. 0: only ours.
     # The answer to a write may know it less well than the next reading
     times: Mapping[str, float] = field(default_factory=dict, compare=False)
@@ -164,6 +166,10 @@ class Service(Protocol):
     # What `update` has written for certain, also when it ends with an error: dates with their contents, and "" once the
     # series is written. Empty when `update` begins. Should one of these be as it was before, a person has put it back.
     arrived: dict[str, Any]
+    # After `delete`: it was gone already. May be left out
+    was_gone: bool
+    # Whether an id is that of one event in all the calendars of the login. May be left out: no
+    one_mailbox: bool
     # Set before `create`: what `extras` said of the event that was here in its place, or that it was split from. The
     # new one gets it too. None: nothing.
     extra: Any
@@ -191,7 +197,7 @@ class Service(Protocol):
         ...
 
     def delete(self, remote: Remote) -> None:
-        """Raises Changed like update; gone already is fine."""
+        """Raises Changed like update; gone already is fine, and `was_gone` says so."""
         ...
 
     def extras(self, raw: Any) -> Any:

@@ -35,6 +35,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import unquote
 from zoneinfo import ZoneInfo
@@ -85,6 +86,33 @@ INSTANT_CANCEL = (
 # In the instant of a write of ours; no others
 ACCEPTED = (INSTANT, INSTANT_MOVE, INSTANT_CARRIED, INSTANT_CANCEL, INSTANT_OUTLOOK, INSTANT_BLIND)
 ZONES = (HOME, HOME, HOME, HOME, "America/New_York", "Asia/Tokyo", "Europe/London")
+HOMES = ("Europe/Oslo", "Europe/London", "America/New_York", "Asia/Tokyo")  # where a family lives, and moves to
+# The same clocks by other names, as the apps of the services write them: older names, neighbours, the names that
+# Windows has, and paths
+ALIASES = {
+    "Europe/Oslo": ("Europe/Stockholm", "Europe/Berlin", "Arctic/Longyearbyen"),
+    "America/New_York": ("US/Eastern", "America/Toronto"),
+    "Asia/Tokyo": ("Japan",),
+    "Europe/London": ("GB", "Europe/Belfast"),
+}
+WINDOWS = {
+    "Europe/Oslo": ("W. Europe Standard Time", "Romance Standard Time", "Central European Standard Time"),
+    "America/New_York": ("Eastern Standard Time",),
+    "Asia/Tokyo": ("Tokyo Standard Time",),
+    "Europe/London": ("GMT Standard Time",),
+}
+PATHS = ("/freeassociation.sourceforge.net/", "/mozilla.org/20070129_1/", "/citadel.org/20250101_1/")
+OWN_NAMES = {"(UTC+01:00) Amsterdam, Berlin, Bern, Oslo": "Europe/Oslo", "Customized Time Zone": "America/New_York"}
+# For a VTIMEZONE: (name, offset from, offset to, begins, BYMONTH and BYDAY)
+_EU = ("19810329T020000", "3;BYDAY=-1SU"), ("19961027T030000", "10;BYDAY=-1SU")
+CLOCKS = {
+    "Europe/Oslo": (("DAYLIGHT", "+0100", "+0200", *_EU[0]), ("STANDARD", "+0200", "+0100", *_EU[1])),
+    "Europe/London": (("DAYLIGHT", "+0000", "+0100", "19810329T010000", "3;BYDAY=-1SU"),
+                      ("STANDARD", "+0100", "+0000", "19961027T020000", "10;BYDAY=-1SU")),
+    "America/New_York": (("DAYLIGHT", "-0500", "-0400", "20070311T020000", "3;BYDAY=2SU"),
+                         ("STANDARD", "-0400", "-0500", "20071104T020000", "11;BYDAY=1SU")),
+    "Asia/Tokyo": (("STANDARD", "+0900", "+0900", "19510101T000000", ""),),
+}  # fmt: skip
 FIRST, LAST = date(2026, 12, 1), date(2029, 2, 1)  # the years looked at
 DAYS = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
 LONG_DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
@@ -93,6 +121,30 @@ NIGHTS = (date(2027, 3, 28), date(2027, 10, 31), date(2027, 10, 31))  # the cloc
 T0 = 1_798_466_400.0
 LATE = 900.0  # seconds in which a request that got no answer may still be carried out (docs/family.md)
 DAY = timedelta(days=1)
+
+
+def set_home(tz: str) -> None:
+    """Where the family lives. One household at a time in a process."""
+    global HOME
+    HOME = tz
+
+
+def iana(name: str) -> str:
+    """What a file or an app means by this name of a zone."""
+    for z in [z for z, names in WINDOWS.items() if name in names]:
+        return z
+    return OWN_NAMES.get(name) or ("/".join(name.split("/")[-2:]) if name.startswith("/") else name)
+
+
+def vtimezone(name: str) -> list[str]:
+    """As the apps put it in a file, by whatever name they call it there."""
+    z = iana(name)
+    z = next((k for k, names in ALIASES.items() if z in names), z)
+    out = ["BEGIN:VTIMEZONE", f"TZID:{name}"]
+    for kind, a, b, begins, when in CLOCKS[z]:
+        rule = [f"RRULE:FREQ=YEARLY;BYMONTH={when}"] if when else []
+        out += [f"BEGIN:{kind}", f"DTSTART:{begins}", f"TZOFFSETFROM:{a}", f"TZOFFSETTO:{b}", *rule, f"END:{kind}"]
+    return [*out, "END:VTIMEZONE"]
 
 
 class Crash(BaseException):
@@ -551,8 +603,10 @@ def _components(text: str) -> list[dict[str, list[tuple[str, str]]]]:
 def _ics_when(props: str, v: str) -> tuple[str, str]:
     if "T" not in v:
         return f"{v[:4]}-{v[4:6]}-{v[6:8]}", ""
-    zone = re.search(r'TZID="?([^";:]+)', props)
-    return f"{v[:4]}-{v[4:6]}-{v[6:8]}T{v[9:11]}:{v[11:13]}", "UTC" if v.endswith("Z") else zone[1] if zone else HOME
+    zone = re.search(r'TZID=(?:"([^"]+)|([^";:]+))', props)
+    zone = zone and [zone[0], zone[1] or zone[2]]
+    tz = "UTC" if v.endswith("Z") else iana(zone[1]) if zone else HOME
+    return f"{v[:4]}-{v[4:6]}-{v[6:8]}T{v[9:11]}:{v[11:13]}", tz
 
 
 def read_ics(i: str, text: str) -> Ev:
@@ -767,14 +821,18 @@ def _instant(p: tuple[str, dict[str, str], str]) -> datetime:
         return at.replace(tzinfo=UTC)
 
 
-def write_ics(e: Ev, uid: str, now: float, extra: str = "") -> str:
+def write_ics(e: Ev, uid: str, now: float, extra: str = "", zone: str = "") -> str:
+    """`zone`: what the app calls the event's zone, and then it says in the file what that is, too. "Z": no zone, but
+    the moment in UTC."""
     stamp = datetime.fromtimestamp(now, UTC).strftime("%Y%m%dT%H%M%SZ")
 
     def when(name: str, at: str) -> str:
-        if "*" in at or (e.tz == "UTC" and len(at) > 10):  # the zone's name does not tell which of the two
+        if "*" in at or ((e.tz == "UTC" or zone == "Z") and len(at) > 10):  # a zone's name does not tell which of two
             return f"{name}:{convert(at, e.tz, 'UTC').replace('-', '').replace(':', '')}00Z"
         v = at.replace("-", "").replace(":", "")
-        return f"{name};VALUE=DATE:{v}" if len(at) == 10 else f"{name};TZID={e.tz}:{v}00"
+        return f"{name};VALUE=DATE:{v}" if len(at) == 10 else f"{name};TZID={called}:{v}00"
+
+    called = f'"{zone}"' if re.search("[:;,]", zone) else zone or e.tz
 
     def event(x: dict[str, str], more: list[str]) -> list[str]:
         out = ["BEGIN:VEVENT", f"UID:{uid}", f"DTSTAMP:{stamp}", f"LAST-MODIFIED:{stamp}", *more]
@@ -787,7 +845,9 @@ def write_ics(e: Ev, uid: str, now: float, extra: str = "") -> str:
     whole = {"title": e.title, "location": e.location, "notes": e.notes, "start": start, "end": end}
     more = [f"RRULE:{e.rule}"] if e.rule else []
     more += [when("EXDATE", d + clean(e.start)[10:]) for d, x in sorted(e.dates.items()) if x is None]
-    out = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Apple Inc.//macOS 15.0//EN", *event(whole, more)]
+    out = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Apple Inc.//macOS 15.0//EN"]
+    out += vtimezone(zone) if zone and zone != "Z" else []
+    out += event(whole, more)
     for d, x in sorted(e.dates.items()):
         if x is not None:
             out += event(x, [when("RECURRENCE-ID", d + clean(e.start)[10:])])
@@ -946,12 +1006,114 @@ class Wall:
         self.h.called |= {k: m[0] for k, f in self.events.items() if (m := re.match(r"#\d+", f.get("title", "")))}
         self.overrides = {k: store.overrides(k) for k, f in self.events.items() if f.get("rrule")}
 
+    def seen(self, key: str) -> Ev | None:
+        """An event as this page has it."""
+        page = SimpleNamespace(get=lambda _, k: self.events.get(k), overrides=lambda k: self.overrides.get(k, {}))
+        return read_hub(page, key)  # type: ignore[arg-type]
+
+    def put(self, op: dict[str, Any]) -> None:
+        self.n += 1
+        self.outbox.append({"id": f"{self.name}-{self.n}", "base": self.base, **op})
+        if not self.away:
+            self.flush()
+
+    def everyday(self) -> None:
+        """What people do all the time, and changes little or nothing: an event is opened and saved as it is, or with
+        one thing changed and all the rest said again, or a series without an end is given to another every month."""
+        h, r, m = self.h, self.h.r, self.h.maker
+        key = r.choice(sorted(self.events, key=lambda k: (self.events[k].get("title", ""), self.events[k]["start"], k)))
+        e, f, x = self.seen(key), self.events[key], r.random()
+        assert e
+        days = [d for d in list(e.spans())[:40] if e.dates.get(d, 1) is not None] if e.rule else []
+        today = datetime.fromtimestamp(h.now, UTC).date().isoformat()
+        if x < 0.14:
+            endless = r"FREQ=(?!.*(COUNT|UNTIL))"
+            loose = [k for k in self.events if re.search(endless, self.events[k].get("rrule") or "")]
+            return self.again_and_again(r.choice(sorted(loose))) if loose and not self.away else None
+        past = [d for d in days or [e.start[:10]] if d < today]
+        if x < 0.24 and past:
+            h.counts["everyday: a date that is past"] += 1
+            d = r.choice(past)
+            put = {"cancelled": True} if r.random() < 0.3 and days else {r.choice(("location", "notes")): m.words()}
+            return self.put({"coll": "overrides", "key": f"{key}@{d}", "set": put} if days else
+                            {"coll": "events", "key": key, "set": put})  # fmt: skip
+        day = r.choice(days) if days else ""
+        one = e.dates.get(day) or on_that(e, day) if day else {k: getattr(e, k) for k in (*TEXTS, "start", "end")}
+        a, b = (v if isinstance(v, str) else clean(in_zone(datetime.fromtimestamp(v * 60, UTC), HOME))
+                for v in span(one["start"], one["end"], e.tz))  # fmt: skip
+        if b < a:  # over the second of two times: a page cannot say that
+            return None
+        if x < 0.34 and len(e.start) > 10:  # on a journey: the same moment by the clocks there
+            return self.journey(key, e)
+        put = {"start": a, "end": b, "all_day": len(a) == 10}
+        if r.random() < 0.7:
+            put |= {k: one[k] for k in TEXTS}
+        what = "nothing"
+        if (y := r.random()) < 0.2:
+            what = "title"
+            put["title"] = f"{e.mark} {m.words()}"
+        elif y < 0.35 and len(a) > 10:  # longer, or it begins earlier; of the other end nothing is said, or the same
+            what = "one end"
+            end, by = r.random() < 0.6, timedelta(minutes=r.choice((15, 30, 60)))
+            put["end" if end else "start"] = new = plus(b, by) if end else plus(a, -by)
+            if r.random() < 0.5:
+                del put["start" if end else "end"]
+            if risky(new) or risky(a) or risky(b):
+                return None
+        h.counts[f"everyday: saved here, {what} changed"] += 1
+        h.counts["  of these in another zone than the home's"] += f.get("tz") not in (None, "", HOME)
+        if not day:
+            return self.put({"coll": "events", "key": key, "set": put})
+        if (y := r.random()) < 0.55:
+            return self.put({"coll": "overrides", "key": f"{key}@{day}", "set": put})
+        if y < 0.8 and day not in e.dates:
+            return self.put({"coll": "events", "key": key, "occurrence": day, "set": put})
+        if day == next(iter(e.spans())):
+            return self.put({"coll": "events", "key": key, "set": put | {"rrule": f["rrule"]} if y < 0.9 else put})
+        put |= {"title": f"{h.mark()} {m.words()}"}
+        put.setdefault("start", a)
+        put.setdefault("end", b)
+        return self.put({"coll": "events", "key": key, "split": day, "to": f"{self.name}.{h.marks}", "set": put})
+
+    def journey(self, key: str, e: Ev) -> None:
+        tz = self.h.r.choice([z for z in HOMES if z != e.tz])
+        start, end = (convert(settled(v, e.tz), e.tz, tz) for v in (e.start, e.end))
+        if "*" in start + end or (e.rule and start[:10] != e.start[:10]) or any(risky(v) for v in (e.start, e.end)):
+            return
+        self.h.counts["everyday: the same moment in another zone, here"] += 1
+        self.put({"coll": "events", "key": key, "set": {"start": start, "end": end, "tz": tz, "all_day": False}})
+
+    def again_and_again(self, key: str) -> None:
+        """A series that has no end: this and all later dates, and of these again, two to four times in a row."""
+        h, r = self.h, self.h.r
+        for _ in range(r.choice((2, 3, 4))):
+            e = self.seen(key) if key in self.events else None
+            days = [d for d in list(e.spans())[1:25] if d not in e.dates] if e and e.rule else []
+            if not e or not days:
+                return
+            d, put = r.choice(days), {"title": f"{h.mark()} {h.maker.words()}"}
+            if r.random() < 0.5 and len(e.start) > 10:  # and at another time
+                start = convert(on_date(e.start, e.end, d)[0], e.tz, HOME)[:11] + "18:30"
+                put |= {"start": start} if convert(start, HOME, e.tz)[:10] == d else {}
+            h.counts["everyday: this and later, one of several in a row, here"] += 1
+            to = f"{self.name}.{h.marks}"
+            self.put({"coll": "events", "key": key, "split": d, "to": to, "set": put})
+            if self.outbox:
+                return
+            self.look()
+            key = to
+
     def edit(self) -> None:
         r = self.h.r
         if r.random() < 0.06:
             self.away = not self.away
         if not self.away and r.random() < 0.8 and not self.outbox:
             self.look()
+        if self.h.daily and self.events and r.random() < self.h.daily:
+            self.everyday()
+            if not self.away:
+                self.flush()
+            return
         if op := self.make():
             put = op.get("set", {})
             f = self.events.get(op["key"], {}) if op["coll"] == "events" else {}
@@ -1094,8 +1256,80 @@ class There:
         self.passed: dict[str, tuple[str, Any, bool]] = {}
         self.ours: dict[str, int] = {}  # deleted there by the program, and when: what `trash` has of it is that
 
+    def everyday(self, events: dict[str, Ev]) -> None:
+        """The same as on the wall: saved as it is or nearly so, and the zone by any of the names it has."""
+        r, count = self.r, self.h.counts
+        e, x = r.choice(sorted(events.values(), key=lambda e: (e.mark, e.start, e.title))), r.random()
+        if self.locked(e.id):
+            return
+        days = [d for d in list(e.spans())[:40] if e.dates.get(d, 1) is not None] if e.rule else []
+        today = datetime.fromtimestamp(self.h.now, UTC).date().isoformat()
+        past = [d for d in days or [e.start[:10]] if d < today]
+        with self.h.allowed():
+            if x < 0.14:
+                loose = [e for e in events.values()
+                         if re.search(r"FREQ=(?!.*(COUNT|UNTIL))", e.rule) and not self.locked(e.id)]  # fmt: skip
+                if loose:
+                    self.again_and_again(r.choice(sorted(loose, key=lambda e: (e.mark, e.start, e.title))))
+            elif x < 0.24 and past:
+                count[f"everyday: a date that is past, in {self.name}"] += 1
+                d, some = r.choice(past), {r.choice(("location", "notes")): self.m.words()}
+                if not days:
+                    self.told([e.id], lambda: self.change(e, some))
+                elif r.random() < 0.3:
+                    self.told([e.id], lambda: self.cancel(e, d))
+                else:
+                    self.told([e.id], lambda: self.change_date(e, d, (e.dates.get(d) or on_that(e, d)) | some))
+            elif x < 0.34 and len(e.start) > 10:
+                tz = r.choice([z for z in HOMES if z != e.tz])
+                start, end = (convert(settled(v, e.tz), e.tz, tz) for v in (e.start, e.end))
+                if "*" not in start + end and (not e.rule or start[:10] == e.start[:10]) and not risky(e.start):
+                    count[f"everyday: the same moment in another zone, in {self.name}"] += 1
+                    put = {"start": start, "end": end, "tz": tz, "rule": e.rule}
+                    self.told([e.id], lambda: self.change(e, put))
+            else:
+                day = r.choice(days) if days and r.random() < 0.55 else None
+                title = f"{e.mark} {self.m.words()}" if r.random() < 0.25 else ""
+                how = r.choice(self.spellings(e, day))
+                count[f"everyday: saved in {self.name}, {'a title' if title else 'nothing'} changed"] += 1
+                count[f"  the zone as {how}, in {self.name}"] += 1
+                self.save_again(e, day, title, how)
+
+    def spellings(self, e: Ev, day: str | None) -> list[str]:
+        """The ways this service's apps can say the zone of this event, or of one of its dates."""
+        raise NotImplementedError
+
+    def again(self, e: Ev, day: str | None, title: str, how: str) -> None:
+        """It is saved with all it has, and perhaps another title; the times are the same moments."""
+        raise NotImplementedError
+
+    def save_again(self, e: Ev, day: str | None, title: str, how: str) -> None:
+        self.told([e.id], lambda: self.again(e, day, title, how))
+        if how not in ("it is", "nothing of it"):  # it may be written so here too: said() is the same
+            self.h.oracle.spelled |= {(e.mark, f) for f in ("start", "end", "tz", "rule")}
+            self.h.oracle.named.add(e.mark)
+
+    def again_and_again(self, e: Ev | None) -> None:
+        for _ in range(self.r.choice((2, 3, 4))):
+            days = [d for d in list(e.spans())[1:25] if d not in e.dates] if e and e.rule else []
+            if not e or not days:
+                return
+            self.h.counts[f"everyday: this and later, one of several in a row, in {self.name}"] += 1
+            made: list[str | None] = []
+            d, put = self.r.choice(days), {"title": f"{self.h.mark()} {self.m.words()}"}
+
+            def do(e: Ev = e, d: str = d, put: dict[str, str] = put, made: list[str | None] = made) -> str | None:
+                made.append(self.split(e, d, put))
+                return made[0]
+
+            self.told([e.id], do)
+            e = self.one(made[0]) if made and made[0] else None
+
     def edit(self) -> None:
         events = self.all()
+        if self.h.daily and events and self.r.random() < self.h.daily:
+            self.everyday(events)
+            return
         x, n = self.r.random(), len(events)
         if not events or x < self.h.birth(n):
             if self.r.random() < 0.08:
@@ -1344,6 +1578,35 @@ class InGoogle(There):
             self.g.person.edit(i, **self.body({"start": e.start, "end": e.end}, e.tz))
         return i
 
+    def spellings(self, e: Ev, day: str | None) -> list[str]:
+        if len(e.start) == 10:
+            return ["it is"]
+        return ["it is", "offset", "Z", *ALIASES.get(e.tz, ()), *(["no name"] if day or not e.rule else [])]
+
+    def again(self, e: Ev, day: str | None, title: str, how: str) -> None:
+        raw = self.g.person._one(e.id, day) if day else self.g.calendars["primary"].events[e.id]
+        put = {k: copy.deepcopy(raw[k]) for k in ("summary", "location", "description", "start", "end") if k in raw}
+        if title:
+            put["summary"] = title
+        if not day and e.rule and self.r.random() < 0.5:
+            put["recurrence"] = list(raw["recurrence"])
+        for k in ("start", "end"):
+            if "dateTime" in put[k] and how != "it is":
+                at = datetime.fromisoformat(put[k]["dateTime"])
+                tz = put[k].get("timeZone") or self.g.calendars["primary"].tz
+                at = (at if at.tzinfo else at.replace(tzinfo=ZoneInfo(tz))).astimezone(ZoneInfo(tz))
+                new = {"dateTime": at.isoformat(), "timeZone": tz, "date": None}
+                if how == "Z":
+                    new["dateTime"] = f"{at.astimezone(UTC):%Y-%m-%dT%H:%M:%SZ}"
+                elif how == "no name":
+                    new["timeZone"] = None  # type: ignore[assignment]
+                elif how != "offset":
+                    new |= {"dateTime": at.replace(tzinfo=None).isoformat(), "timeZone": how}
+                    if at.fold:
+                        new["dateTime"] = at.isoformat()
+                put[k] = new
+        (self.g.person.edit_date(e.id, day, **put) if day else self.g.person.edit(e.id, **put))
+
     def change(self, e: Ev, put: dict[str, Any]) -> None:
         tz = put.get("tz", e.tz)
         same = put.get("rule") == e.rule != "" or put.pop("until", None) is not None
@@ -1469,6 +1732,32 @@ class InOutlook(There):
             body["recurrence"] = self.m.graph(e.start)
         return self.o.person_makes(**body).id
 
+    def spellings(self, e: Ev, day: str | None) -> list[str]:
+        zone = self.o.events[e.id].zone
+        here = next((z for z in WINDOWS if zone in WINDOWS[z]), "")
+        out = ["it is", "nothing of it", *(z for z in (here, *ALIASES.get(here, ())) if TO_WINDOWS.get(z) == zone)]
+        if not e.dates and len(e.start) > 10 and here:  # another name drops what the dates have
+            out += [z for z in WINDOWS[here] if z != zone]
+        return [*out, "UTC"] if len(e.start) > 10 and (day or not e.rule) else out
+
+    def again(self, e: Ev, day: str | None, title: str, how: str) -> None:
+        x = self.o.events[e.id]
+        s = x.singles.get(date.fromisoformat(day)) if day else None
+        own = {**x.data, **(s.own if s else {})}
+        start, end = (s.start, s.end) if s else x.when(date.fromisoformat(day)) if day else (x.start, x.end)
+        zone = s.zone if s else x.zone
+        body = {"subject": title or own["subject"], "location": {"displayName": own["location"]["displayName"]},
+                "body": dict(own["body"]), "isAllDay": own["isAllDay"]}  # fmt: skip
+        if how == "UTC" and own["isAllDay"]:
+            how = "it is"
+        for k, at in (("start", start), ("end", end)) if how != "nothing of it" else ():
+            if how == "UTC":
+                at = at.replace(tzinfo=ZoneInfo(TO_IANA[zone])).astimezone(UTC).replace(tzinfo=None)
+            body[k] = {"dateTime": at.isoformat(), "timeZone": zone if how == "it is" else how}
+        if x.recurrence and not day and self.r.random() < 0.4:
+            body["recurrence"] = copy.deepcopy(x.recurrence)
+        self.o.person_edits(e.id, day, **body)
+
     def change(self, e: Ev, put: dict[str, Any]) -> None:
         tz = put.get("tz", e.tz)
         body = self.body(put, tz)
@@ -1557,13 +1846,29 @@ class InApple(There):
         if new.partition(";")[0].partition(":")[0] not in text or new == some[0]:
             self.h.apple.put(text.replace("END:VEVENT", f"{new}\r\nEND:VEVENT", 1), i)
 
-    def put(self, i: str, uid: str, e: Ev, extra: str = "") -> None:
+    def put(self, i: str, uid: str, e: Ev, extra: str = "", zone: str = "") -> None:
         there = pattern(e.rule, e.start, e.tz) if e.rule else ()
         e.dates = {d: x for d, x in e.dates.items() if d in there}
         e.strays = []
         if i in self.h.apple.events():  # the app keeps what it has besides
             extra = extra or "\r\n".join(self.more(i).elements())
-        self.h.apple.put(write_ics(e, uid, self.h.now + self.h.skew["apple"], extra), i)
+        self.h.apple.put(write_ics(e, uid, self.h.now + self.h.skew["apple"], extra, zone), i)
+
+    def spellings(self, e: Ev, day: str | None) -> list[str]:
+        if len(e.start) == 10 or e.tz not in CLOCKS:
+            return ["it is"]
+        out = ["it is", e.tz, *ALIASES[e.tz], *WINDOWS[e.tz], *(f"{p}{e.tz}" for p in PATHS)]
+        return [*out, *(n for n, z in OWN_NAMES.items() if z == e.tz), *(["Z"] if not e.rule else [])]
+
+    def again(self, e: Ev, day: str | None, title: str, how: str) -> None:
+        if day:
+            e.dates[day] = (e.dates.get(day) or on_that(e, day)) | ({"title": title} if title else {})
+        elif title:
+            old, e.title = e.title, title
+            for x in e.dates.values():
+                if x and x["title"] == old:
+                    x["title"] = title
+        self.put(e.id, self.uid(e.id), e, zone="" if how == "it is" else how)
 
     def uid(self, i: str) -> str:
         return _unescape(_components(self.h.apple.events()[i][1])[0]["UID"][0][1])
@@ -1677,6 +1982,7 @@ def _own(e: Ev, day: str, name: str) -> Any:
     return span(x["start"], x["end"], e.tz) if name == "time" else squeeze(x[name])[: 255 if name != "notes" else None]
 
 
+TEXTS = ("title", "location", "notes")
 LETTERS = ("title", "location", "notes", "start", "end", "tz", "rule")
 
 
@@ -1722,6 +2028,7 @@ class Oracle:
         self.n, self.trace = 0, trace
         self.clock: Callable[[], float] = lambda: 0.0
         self.edits: Counter[str] = Counter()  # that took effect
+        self.named: set[str] = set()  # events whose zone a person ever called by another name with the same clocks
         self.kinds: Counter[str] = Counter()
         self.ever: set[str] = set()
         self.dropped: set[str] = set()  # somebody deleted it, in any round
@@ -1743,6 +2050,9 @@ class Oracle:
         # (event, date): what the wall or a phone, which still showed that date, said of one that its series does not
         # have any more. docs/family.md: it counts from when the date wakes. "" is a date as its series has it
         self.dreamt: dict[tuple[str, str], dict[str, Any]] = {}
+        # (event, date) -> text: what somebody here named for that date, the same as its series has it or not
+        self.named_here: dict[tuple[str, str], dict[str, str]] = {}
+        self.restated: dict[tuple[str, str], dict[str, str]] = {}  # texts that somebody here named as the date had them
         # event -> date -> field -> (when, what): what a person last gave a date, by our own record, in any round. A
         # date may have it again when it wakes, and nothing older. A time is (start, end, zone), as it is on the clock
         self.given: dict[str, dict[str, dict[str, tuple[int, Any]]]] = {}
@@ -1771,6 +2081,7 @@ class Oracle:
         self.spelled: set[tuple[str, str]] = set()  # written another way by a person, also if it says the same
         # Whose edit of a rule shows in no date of the years looked at: an end taken from a yearly one. It counts though
         self.unshown: dict[str, set[str]] = {}
+        self.zoned: set[tuple[int, str]] = set()  # (when, event): a screen here only saved it in another zone
         self.ends: dict[str, list[str]] = {}  # and what the rule was then. It shows once somebody moves the series
         self.stored: dict[str, dict[str, dict[str, Any]]] = {}  # event -> date -> its record here, seen or not
         self.stepped: set[str] = set()  # events whose first day was moved: the store moves the dates along with it
@@ -1910,6 +2221,8 @@ class Oracle:
                         self.along.add((self.n, mark, part))
                     if day and not same and (self.n, mark, part) not in self.along:
                         self._give(mark, day, name, x, y, side, b)
+                    if not same:
+                        self.named_here.get((mark, day), {}).pop(name, None)
                     (self.echoes.add if same and name != part else self.echoes.discard)((mark, part))
                     shown = None
                     if part == "time" and side != "hub":
@@ -1938,6 +2251,8 @@ class Oracle:
         if got is None or not edits or any(s.side != "hub" for s in edits) or day in first.dates:
             return False
         if self._was_given(mark, part, got, e) or self._moved_with(mark, part, got, back=True):
+            return False
+        if name != "time" and self.restated.get((mark, day), {}).get(name) == got:
             return False
         if name != "time":
             return got in {v.said()[name] for v in states}
@@ -2191,11 +2506,14 @@ class Oracle:
                     out.append(("edit lost to a delete", mark, f"{side} deleted without knowing of {unseen}"))
                 if there and not others and not after and mark not in self.touched:
                     out.append(("back", mark, f"deleted in {side}, changed by nobody else"))
+            elif there and self._again_by_one(mark, dead):
+                out.append(("back", mark, f"deleted once more in {dead[-1][1]}, and nobody else did a thing with it"))
             elif there and not self.said.get(mark) and not self.born.get(mark) and mark not in self.touched:
                 out.append(("back", mark, "deleted, and changed by nobody"))
             if there and not dead:
                 out += self._parts(mark, hub[mark])
                 out += self._unsaid(mark, hub[mark])
+                out += self._named(mark, hub[mark])
                 out += self._letters(mark, hub[mark])
         for mark in (self.exists | self.born.keys()) & self.shared - self.renamed - self.moved.keys():
             self.unjudged["an event in two calendars or split at its first date: only that it is there"] += 1
@@ -2256,6 +2574,48 @@ class Oracle:
                     continue
                 if text not in known | {v[:limit] for v in self._woke(mark, day, f)}:
                     yield "nobody's value", mark, f"{day} {f} is {got!r}, of {sorted(known)}, any of {sorted(family)}"
+
+    def _again_by_one(self, mark: str, dead: list[tuple[int, str, dict[str, Any]]]) -> bool:
+        """Deleted, put back and deleted again, all by the same side, and nobody else touched it: then it is gone."""
+        n, side, _ = dead[-1]
+        born, said = self.born.get(mark, []), [s for ss in self.said.get(mark, {}).values() for s in ss]
+        if mark in self.touched or mark in self.put_back or mark in self.early or not born:
+            return False
+        return all(x[1] == side and x[0] <= n for x in [*born, *dead]) and all(
+            s.side == side and s.n <= n for s in said
+        )
+
+    def name_here(self, mark: str, day: str, op: dict[str, Any], e: Ev) -> None:
+        """docs/family.md says of hours, and the same holds of texts: what somebody names for one date is its own, also
+        when it is what its series says. Until somebody says another thing of it."""
+        if (put := op.get("set")) is None or put.get("cancelled"):
+            self.named_here.pop((mark, day), None)
+            return
+        now = e.said()
+        had = self.named_here.setdefault((mark, day), {})
+        for f in TEXTS:
+            if f in put:
+                had.pop(f, None)
+                text = squeeze(put[f] or "")[: 255 if f != "notes" else None]
+                if put[f] is not None and now.get(f"{day} {f}", now[f]) == text:
+                    had[f] = text
+
+    def _named(self, mark: str, e: Ev) -> Iterator[tuple[str, str, str]]:
+        """Whether each text that somebody here named for one date is there, whatever became of the series since."""
+        said, now, days = self.said.get(mark, {}), e.said(), e.spans() if e.rule else {}
+        odd = self.stepped | self.renamed | self.touched | self.moved.keys() | set(self.moved.values()) | self.shared
+        if mark in odd or mark in self.deleted or mark in self.born or "time" in said:
+            return
+        for (m, day), own in self.named_here.items():
+            if m != mark or day not in days or f"{day} gone" in said or f"{day} gone" in now:
+                continue
+            for f, text in own.items():
+                part = f"{day} {f}"
+                if f not in said or (part in said and (mark, part) not in self.echoes) or (mark, part) in self.raced:
+                    continue
+                self.silent["a date: a text that was named here, its series has another now"] += 1
+                if (got := now.get(f"{day} {f}", now[f])) != text:
+                    yield "edit lost", mark, f"{day} {f} was named here, {text!r}, and is {got!r}: {said[f]}"
 
     def _unsaid(self, mark: str, e: Ev) -> Iterator[tuple[str, str, str]]:
         """What is another than when all was last at rest, or than it was made, and nobody said so. When a side moves
@@ -2323,8 +2683,10 @@ class Oracle:
                 if (b or own) == (a or own) or (day in first.dates and (b or own) == (a or base)):
                     continue
                 x, y = first.dates.get(day), e.dates.get(day)
-                if name == "time" and x and y and (x["start"], x["end"]) == (y["start"], y["end"]):
+                alike = name == "time" and x and y and (x["start"], x["end"]) == (y["start"], y["end"])
+                if alike and (a is not None or own != base):
                     continue  # the same on the clock: the series has another zone
+                # (Else it was saved as it was, at the moment of its series. That is when it was, and the date is not.)
                 # An exception keeps what it copied of its series. Not where it had its own: what a person saved a date
                 # with may be what a write of ours, stopped halfway, had left of it
                 if a is None and (b or own) in [_own(v, day, name) for v in states if v.dates.get(day)]:
@@ -2339,6 +2701,9 @@ class Oracle:
                     self.unjudged[f"a date: {name}, that Outlook keeps when its series is changed"] += 1
                     continue
             if self._dreamt(mark, part, b, e) or self._from_the_split(mark, day, name, b, first):
+                continue
+            if b is not None and self.named_here.get((mark, day), {}).get(name) == b:
+                self.judged["a date: a text that was named here as its series had it"] += 1
                 continue
             if self._was_given(mark, part, b, e) or self._moved_with(mark, part, b, back=True):
                 continue
@@ -2394,6 +2759,15 @@ class Oracle:
                 for f, (n, _) in had.items():
                     v = own.get(f"{day} {f}")
                     had[f] = n, (x["start"], x["end"], hub[mark].tz) if v and f == "time" else v
+        for (m, d), x in [*self.named_here.items()]:
+            if not (e := hub.get(m)):
+                continue  # deleted: who puts it back gets its dates as they were
+            shows = e.said()
+            own = {f: t for f, t in x.items() if shows.get(f"{d} {f}", shows[f]) == t}
+            if e.rule and d in e.spans() and f"{d} gone" not in shows and own:
+                self.named_here[m, d] = own
+            else:
+                del self.named_here[m, d]
         self.dreamt = {
             k: v for k, v in self.dreamt.items() if k[0] in hub and not (hub[k[0]].rule and k[1] in hub[k[0]].spans())
         }
@@ -2409,6 +2783,10 @@ class Oracle:
                 self.silent["to the letter"] += 1
                 a, b = ((x if twice(x, v.tz) else clean(x)) if f in ("start", "end") else x
                         for v in (old, e) for x in (getattr(v, f),))  # fmt: skip
+                if f == "tz" and mark in self.named and clocks(a) == clocks(b):
+                    continue  # which of its names it has on which side is nobody's loss
+                if f == "rule" and a and b and sorted(a.split(";")) == sorted(b.split(";")):
+                    continue  # RFC 5545, 3.3.10: its parts mean the same in any order
                 if a != b:
                     yield "changed by nobody", mark, f"to the letter: {f} was {a!r} and is {b!r}; said: {sorted(parts)}"
 
@@ -2533,6 +2911,15 @@ class Oracle:
         for part, edits in parts.items():
             self.fields += 1
             sides = {s.side for s in edits}
+            if part == "time" and (bare := [s for s in edits if (s.n, mark) in self.zoned]):
+                # docs/family.md: another zone for a single event that still begins and ends when it did is no new time
+                self.judged["a move, and a save here with only another zone"] += 1
+                real = [s for s in edits if s not in bare]
+                if real and now[part] in [s.after for s in bare] and now[part] not in [s.after for s in real]:
+                    out.append(
+                        ("edit lost", mark, f"{part} is {now[part]!r}, as one had it who saved only the zone: {real}")
+                    )
+                    continue
             if (mark, part) in self.loose or any(s.side not in sides for ss in origin.values() for s in ss):
                 self.contested += 1
                 out += self._nobodys(mark, e, part, edits)
@@ -2544,15 +2931,19 @@ class Oracle:
                     continue
             chain = all(b.before == a.after for a, b in itertools.pairwise(edits))
             chain = chain and not (part == "time" and self.unshown.get(mark, set()) - {edits[-1].side})
+            back: list[int] = []
             if len(sides) > 1:  # back to an earlier value: whether the one who did so knew of the other, nobody can say
                 values = [edits[0].before, *(s.after for s in edits)]
-                chain = chain and all(v not in values[:i] for i, v in enumerate(values))
+                back = [i for i, v in enumerate(values) if v in values[:i]]
+                # But one does say it: the last, when they undo what had come to them from another side
+                chain = chain and (not back or (back == [len(edits)] and self._undone(edits)))
             day, _, name = part.rpartition(" ")
             if day:
                 around = {s.side for p, ss in parts.items() if p.startswith(day) for s in ss}
                 if (mark, part) in self.echoes:  # nobody spoke of this date: who changes it with the series may
                     around |= {s.side for s in parts.get(name, ())}
-                chain = chain and len(around | time_sides) == 1
+                alone = not time_sides and not any(p != part and p.startswith(day) for p in parts)
+                chain = chain and (len(around | time_sides) == 1 or (bool(back) and alone))
             if not chain:
                 self.contested += 1
                 out += self._nobodys(mark, e, part, edits)
@@ -2588,7 +2979,7 @@ class Oracle:
                     got = now.get(part)
                     if want is None or got is None:  # as the series has it
                         base = e.spans()[day] if name == "time" else now[name]
-                        want, got = want or base, got or base
+                        want, got = base if want is None else want, base if got is None else got
             if part == "time" and got != want and (got == edits[-1].shown or self._cut_short(parts, want, got)):
                 continue
             if part == "time" and got != want and self._begins_later(mark, edits[-1], got):
@@ -2602,6 +2993,12 @@ class Oracle:
                     continue  # Google wrote over it: the date may keep what a person had given it
                 out.append(("edit lost", mark, f"{part} is {got!r}, not {want!r}: {edits}"))
         return out
+
+    @staticmethod
+    def _undone(edits: list[Said]) -> bool:
+        """Whether the last one took back what another side had said, and had it only from there."""
+        *_, other, last = edits
+        return other.side != last.side and all(s.after != last.before for s in edits[:-1] if s.side == last.side)
 
     def _in_the_instant(self, mark: str, part: str, edits: list[Said], now: dict[str, Any], got: Any) -> bool:
         """Lost because it was said between our last read of the event and a write of ours to its series, which wrote
@@ -2952,6 +3349,22 @@ class Sent:
     prior: Sent | None = None  # of a delete: the one before it, that had no answer. Forgotten with it, unless refused
 
 
+# What each says to who may only read: Google, Calendar API, "Handle API errors" (403 requiredAccessLevel); Graph, error
+# responses; RFC 3744, 7.1.1
+MAY_NOT = {
+    "google": (
+        json.dumps({"error": {"code": 403, "message": "You need to have writer access to this calendar.",
+                              "errors": [{"domain": "calendar", "reason": "requiredAccessLevel"}]}}), "application/json"
+    ),
+    "outlook": (
+        json.dumps({"error": {"code": "ErrorAccessDenied", "message": "Access is denied. Check credentials and try"
+                              " again."}}), "application/json"
+    ),
+    "apple": ('<?xml version="1.0" encoding="utf-8"?><D:error xmlns:D="DAV:"><D:need-privileges/></D:error>',
+              "application/xml"),
+}  # fmt: skip
+
+
 class Trouble(httpx.BaseTransport):
     """The way to a service, where things go wrong. Before each request somebody may do something.
 
@@ -2963,6 +3376,7 @@ class Trouble(httpx.BaseTransport):
         self.late: list[tuple[int, httpx.Request, int]] = []  # when it comes, and how many edits there were
         self.n = 0
         self.plan: Callable[[httpx.Request], str] | None = None  # a test says what goes wrong
+        self.read_only = False  # its owner has taken our right to write away
         self.read: dict[str, int] = {}  # each event of Outlook: how many edits there had been when it was last read
         self.rest()
         self.seen: dict[
@@ -2993,6 +3407,14 @@ class Trouble(httpx.BaseTransport):
         h.requests[self.name, "write" if write else "read"] += 1
         sent = request.extensions["sent"] = self.sent(request) if write else None
         what = self.plan(request) if self.plan else "" if r.random() >= h.trouble else "any"
+        if write and self.read_only and what not in ("before", "crash", "401"):
+            h.faults["a write to a calendar that can only be read"] += 1
+            h.tell(f"{self.name} {request.method} {request.url.path[-50:]} MAY NOT")
+            if sent:
+                self.refused(sent)
+                self.telling.append(("heard", sent))
+            said, kind = MAY_NOT[self.name]
+            return httpx.Response(403, text=said, headers={"Content-Type": kind}, request=request)
         if not what:
             answer = self.told(request, self.give(request))
             if h.options.trace and write:
@@ -3120,7 +3542,11 @@ class Trouble(httpx.BaseTransport):
             i = sent.id = sent.id or answer.json()["id"]
             if i not in had:
                 sent.left, sent.version = self.h.people[self.name].one(i), self.version(i)
+                sent.n = self.h.oracle.n
                 self.made[i] = sent
+                self.known.pop(
+                    i, None
+                )  # Apple's file has the same name as one before it, and of this one nobody was told
 
     def refused(self, sent: Sent) -> None:
         """Only the attempt that was shown not to act is forgotten (docs/family.md): the one before it may still act."""
@@ -3220,7 +3646,8 @@ class Trouble(httpx.BaseTransport):
             return "a delete that had no answer 15 minutes before a person deleted it there too", asked.left
         if n < deleted:
             return "", None  # not told of it after the delete
-        if made and i not in self.known and not asked:
+        before = bool(made and asked and asked.heard and asked.n < made.n)  # of one that was there earlier: done with
+        if made and i not in self.known and (not asked or before):
             if self.name == "google" and first == made.version:
                 return "", None  # Google says when it was made and last changed: nobody has put it back
             why = "a create" + ", killed before it wrote down the answer" * made.answered
@@ -3507,6 +3934,8 @@ class House:
         self.maker, self.oracle = Maker(r, options.gaps), Oracle(options.trace)
         self.oracle.clock, self.oracle.holds = self.clock, self.holds
         self.marks = 0
+        self.rested_at = 0  # the revision here when all was last at rest
+        self.views: dict[str, list[tuple[int, Ev]]] = {}  # an event here -> since when, and how it was
         self.called: dict[str, str] = {}  # the key of each event here that a page of ours has seen: its mark
         self.trouble = 0.0
         self.quiet = True  # nobody does anything during a request
@@ -3537,6 +3966,7 @@ class House:
             HOME, r.choice((0.0, 37.0, -20.0)), self.clock, self.setting["rewrites"], r.choice((7, 50, 250))
         )
         self.google.series_is = self.setting["stamps"]
+        self.google.cut_keeps_exdates = seed % 2 == 1
         # How many of our writes find that somebody has just saved that event
         self.amid = float(options.fixed.get("amid", 0.04))
         # `--set apart=2`: nobody edits while the sync is at work, nor in these seconds before and after: as in a family
@@ -3547,6 +3977,11 @@ class House:
         self.setting["amid"] = str(self.amid)
         if self.apart:
             self.setting["apart"] = str(self.apart)
+        # How much of what people do is saving what is there already, and the like (`everyday`). 0: none, and then a
+        # seed is the run that it was before there was any of this
+        self.daily = float(options.fixed.get("daily", 0.15))
+        self.setting["daily"] = str(self.daily)
+        set_home("Europe/Oslo")
         self.setting["services"] = " ".join(options.services)
         self.dressed = options.fixed.get("dressed", "1") == "1"  # made again without its alarm: a fault, not a count
         self.google_token = "access-0"
@@ -3560,8 +3995,10 @@ class House:
             setattr(o, name, r.random() < 0.7)
         o.tells_series_deleted = r.random() < 0.4
         for name, value in options.fixed.items():
-            if name in ("amid", "dressed", "solo", "apart"):
+            if name in ("amid", "dressed", "solo", "apart", "daily"):
                 pass
+            elif name == "exdates":
+                self.google.cut_keeps_exdates = value == "1"
             elif name in ("rewrites", "stamps"):
                 setattr(self.google, "series_is" if name == "stamps" else name, value)
                 self.setting[name] = value
@@ -3569,6 +4006,7 @@ class House:
                 assert hasattr(o, name)
                 setattr(o, name, value == "1")
         self.setting |= {k: v for k, v in vars(o).items() if isinstance(v, bool)}
+        self.setting["exdates"] = "1" if self.google.cut_keeps_exdates else "0"
         self.apple = FakeDav(self.clock, icloud=r.random() < 0.75, page=r.choice((5, 1000)))
         inner = {
             "google": self.google.transport(),
@@ -3582,7 +4020,7 @@ class House:
         self.store.apply("setup", [{"coll": "settings", "key": "family", "set": {"tz": HOME}}])
         self.store.apply("setup", [{"coll": "people", "key": k, "set": {"name": k}} for k in FOLK])
         for name in self.services:
-            self.sync.add_account(name, "c", name)
+            self.sync.add_account(name, "c", name, login=name)
         self.accounts = {a["service"]: a["key"] for a in self.sync.accounts()}
         people = {"google": InGoogle, "outlook": InOutlook, "apple": InApple}
         self.people = {name: people[name](self) for name in self.services}
@@ -3633,6 +4071,7 @@ class House:
             way.ended(well=False)
         self.store.close()
         self.open()
+        self.look()
         self.trouble = trouble
 
     def service(self, a: Any) -> Any:
@@ -3657,7 +4096,7 @@ class House:
     def adapter(self, a: Any) -> Any:
         client = httpx.Client(transport=self.ways[a.service])
         if a.service == "google":
-            return GoogleCalendar(self, "primary", client=client, sleep=self.sleep)
+            return GoogleCalendar(self, "primary", client=client, sleep=self.sleep, tz=HOME)
         if a.service == "outlook":
             tokens = Tokens("client-1", self.tokens, self.save_tokens, client)
             return OutlookCalendar(tokens, tz=HOME, client=client, now=self.clock, sleep=self.sleep)
@@ -3737,6 +4176,33 @@ class House:
         else:
             self.walls[side == "phone"].edit()
 
+    def look(self) -> None:
+        """What a screen could have seen here, by revision: of the events whose time somebody has changed."""
+        for k, mark in self.called.items():
+            if "time" in self.oracle.said.get(mark, {}) and (e := read_hub(self.store, k)):
+                had = self.views.setdefault(k, [])
+                if not had or had[-1][1] != e:
+                    had.append((self.store.rev, e))
+
+    def _only_zone(self, op: dict[str, Any], a: Ev | None, b: Ev | None) -> None:
+        """Whether whoever sent this had another zone in mind and not another time: by what their screen showed."""
+        key = op["key"]
+        if (
+            not a
+            or not b
+            or a.rule
+            or b.rule
+            or not {"start", "tz"} <= op.get("set", {}).keys()
+            or op.keys() & {"occurrence", "split"}
+        ):
+            return
+        if (base := op.get("base", self.store.rev)) < self.rested_at:
+            return  # what it showed then is not known any more
+        seen = [e for rev, e in self.views.get(key, ()) if rev <= base]
+        old = seen[-1] if seen else self.oracle.agreed.get(a.mark)
+        if old and not old.rule and a.said()["time"] != b.said()["time"] == old.said()["time"] and old.tz != b.tz:
+            self.oracle.zoned.add((self.oracle.n + 1, b.mark))  # `note` counts it now
+
     def said_here(self, who: str, op: dict[str, Any]) -> dict[str, Any]:
         """As POST /api/family/ops does it, and notes what it changed."""
         keys = [op["key"].partition("@")[0], *([op["to"]] if "to" in op else [])]
@@ -3745,10 +4211,11 @@ class House:
         before = {k: read_hub(self.store, k) for k in keys}
         # What is said under the key that an event had before a split may be for the one that goes on
         others = {}
-        if "@" in op["key"] or not before[keys[0]]:
+        if "@" in op["key"] or op.keys() & {"occurrence", "split"} or not before[keys[0]]:
             others = {k: read_hub(self.store, k) for k in self.store.all("events") if k not in keys}
         self.same_people(keys)
         dead, main = self.dead_here.get(keys[0]), keys[0]
+        self.look()
         known = main in self.called
         rev = self.store.rev
         raw = self._raw(op, [*keys, *others])
@@ -3762,6 +4229,7 @@ class House:
             if "occurrence" in op and (a := before[main]) and (b := after[main]) and a.start[:10] != b.start[:10]:
                 by = date.fromisoformat(b.start[:10]) - date.fromisoformat(a.start[:10])
                 self.oracle.walk(b.mark, by.days)
+            self._only_zone(op, before[main], after[main])
             self.oracle.note("hub", before, after, who)
             self.folk |= {k: (self.store.get("events", k) or {}).get("people") for k, e in after.items() if e}
             self.called |= {k: e.mark for es in (before, after) for k, e in es.items() if e}
@@ -3792,11 +4260,15 @@ class House:
                 e = after.get(k) or others.get(k)
                 if x == raw.get(k) or not e or not (b := before.get(k) or others.get(k)):
                     continue
+                if day in e.spans() and "@" in op["key"]:
+                    self.oracle.name_here(e.mark, day, op, e)
                 if day not in e.spans():
                     self.oracle.dream(e.mark, day, op)
                 elif (op.get("set") or {}).keys() - {"cancelled"} and e.said() == b.said():
                     # What it names is what it had: to be seen nowhere, but it is the date's own from now on
                     self.oracle.dreamt[e.mark, day] = self.oracle.dreamt.get((e.mark, day), {}) | op["set"]
+                    texts = {f: squeeze(op["set"][f]) for f in TEXTS if f in op["set"]}
+                    self.oracle.restated.setdefault((e.mark, day), {}).update(texts)
         if "split" in op and (was := before[op["key"]]) and new and not before[op["to"]]:
             for p in self.people.values():
                 for i, e in p.all().items():
@@ -3820,11 +4292,48 @@ class House:
             for f in ("title", "location", "notes"):
                 if f in put and squeeze(getattr(now, f)) != squeeze(put[f]):
                     raise Broken("not done", f"{who} said {op}, the answer was {answer}, and it is {brief(now)}")
+        if answer.get("rev", 0) > rev and "error" not in answer and "kept" not in answer:
+            self.at_that_time(who, op, before, after)
         if "error" in answer:
             self.counts[f"here: {answer['error'][:50]}"] += 1
         if "kept" in answer:
             self.counts["a delete gave way at once"] += 1
         return answer
+
+    def at_that_time(self, who: str, op: dict[str, Any], before: dict[str, Any], after: dict[str, Any]) -> None:
+        """Whether an edit here gave the event the very times that it named: in the home's zone, or in the one that it
+        names with them (docs/family.md, Edits)."""
+        put, (key, _, day) = op.get("set") or {}, op["key"].partition("@")
+        named = [k for k in ("start", "end") if put.get(k)]
+        if not named or not before.get(key) or op["coll"] not in ("events", "overrides"):
+            return
+        tz = put.get("tz") or HOME
+        # A series has no `second` (docs/family.md, Clocks): its times are for every date
+        second = () if op["coll"] == "events" and (e := after.get(key)) and e.rule else put.get("second", ())
+        want = {k: {absolute(clean(put[k]) + x, tz) for x in (("*",) if k in second else ("", "*"))}
+                for k in named}  # fmt: skip
+        if len(named) == 2 and "second" not in put:  # moved on together by the clocks
+            for k, v in zip(named, span(put["start"], put["end"], tz), strict=True):
+                want[k].add(v)
+        got: list[tuple[Any, Any]] = []
+        if op["coll"] == "overrides":
+            for e in after.values():
+                if e and (x := e.dates.get(day)) and day in e.spans():
+                    got.append(span(x["start"], x["end"], e.tz))
+        elif "occurrence" in op and before[key].rule:
+            day = op["occurrence"]
+            if before[key].dates.get(day, 1) is None or day not in before[key].spans() or not (e := after.get(key)):
+                return
+            got = [v for d, v in e.spans().items() if d not in e.dates or e.dates[d]]
+            got += [span(x["start"], x["end"], e.tz) for x in e.dates.values() if x]
+        elif e := after.get(op.get("to", key)):
+            got = [next(iter(e.spans().values()), (None, None))]
+        self.counts["a time said here, looked at"] += bool(got)
+        if named == ["end"] and got and all(str(max(want["end"])) < str(x[0]) for x in got):
+            return  # somebody has moved the start past it since this page looked: the end goes along with that
+        if got and not any(all(x[k == "end"] in want[k] for k in named) for x in got):
+            raise Broken("not done", f"{who} said {op}, and it is {[*map(brief, after.values())]}, was"
+                         f" {[*map(brief, before.values())]}")  # fmt: skip
 
     def _raw(self, op: dict[str, Any], keys: list[str]) -> dict[str, Any] | None:
         """For an edit of one date: the record of that date in each of these events, also when it is asleep."""
@@ -3977,6 +4486,7 @@ class House:
         self.active.remove(name)
         self.by.pop()
         self.ways[name].ended(well=report.state == "ok")
+        self.look()
         if report.state == "ok":
             self.read_at[name] = began
             self.heard[name] = heard | {name: began, "hub": began}
@@ -4022,8 +4532,84 @@ class House:
             if self.r.random() < 0.03:
                 self.counts["lost sync tokens"] += 1
                 self.expire_lists(self.r.choice(self.services))
+            if self.daily and self.r.random() < 0.015:
+                self.may_write(self.r.choice(self.services), False)
+            if (shut := [s for s in self.services if self.ways[s].read_only]) and self.r.random() < 0.3:
+                self.may_write(shut[0], True)
+        for s in self.services:
+            self.may_write(s, True)
         self.settle()
         self.check()
+        if self.daily and (x := self.r.random()) < 0.12:
+            if x < 0.05:
+                self.at_peace("the home's zone changed", self.move_home)
+            else:
+                s = self.r.choice(self.services)
+                self.at_peace(f"{s} unlinked and linked again", lambda: self.link_again(s))
+
+    def may_write(self, name: str, may: bool) -> None:
+        way = self.ways[name]
+        if way.read_only is not may:
+            return
+        way.read_only = not may
+        self.tell(f"{name} CAN {'BE WRITTEN' if may else 'ONLY BE READ'}")
+        self.counts[f"everyday: {name} could only be read for a while"] += not may
+        trouble, self.trouble = self.trouble, 0.0
+        if may and next(a for a in self.sync.accounts() if a["service"] == name)["state"] == "login":
+            self.sync.logged_in(name)  # somebody has answered the page
+        self.trouble = trouble
+
+    def move_home(self) -> None:
+        set_home(self.r.choice([z for z in HOMES if z != HOME]))
+        self.tell(f"HOME is {HOME}")
+        self.store.apply("wall", [{"id": f"home-{self.oracle.n}-{self.now}", "coll": "settings", "key": "family",
+                                   "set": {"tz": HOME}}], tz=HOME)  # fmt: skip
+        for w in self.walls:
+            w.look()
+
+    def link_again(self, name: str) -> None:
+        self.tell(f"UNLINKED {name}")
+        self.sync.remove_account(self.accounts[name])
+        self.accounts[name] = self.sync.add_account(name, "c", name, login=name)
+        # An alarm of an event that was deleted before that is not remembered: nothing of that calendar is
+        self.people[name].bared.clear()
+
+    def at_peace(self, what: str, do: Callable[[], None]) -> None:
+        """All is at rest and right. This changes no event: then each is where and what it was, on every side. Only
+        a date with a time in a series of whole days goes by the clocks of the home (docs/family.md)."""
+
+        def all_() -> dict[str, list[Any]]:
+            out: dict[str, list[Any]] = defaultdict(list)
+            hub = [e for k in self.store.all("events") if (e := read_hub(self.store, k))]
+            for s, es in [("hub", hub), *((s, p.all().values()) for s, p in self.people.items())]:
+                for e in es:
+                    out[e.mark].append((s, frozenset(self.seen("outlook", [e]).items())))
+            return {m: sorted(x, key=lambda x: (x[0], hash(x[1]))) for m, x in out.items()}
+
+        hub = [e for k in self.store.all("events") if (e := read_hub(self.store, k))]
+        odd = self.oracle.shared | self.oracle.renamed | self.oracle_skips.keys()
+        odd |= {e.mark for e in hub if len(e.start) == 10 and any(x and len(x["start"]) > 10 for x in e.dates.values())}
+        self.counts[f"everyday: at peace, {what}"] += 1
+        was, aside = all_(), {m for m, n in Counter(e.mark for e in hub).items() if n > 1}
+        do()
+        self.settle()
+        now = all_()
+        wrong = []
+        for m in sorted(was.keys() | now.keys()):
+            if was.get(m) != now.get(m) and m not in odd | aside:
+                a = [(s, sorted(x, key=str)[:3]) for s, x in was.get(m, []) if (s, x) not in now.get(m, [])]
+                b = [(s, sorted(x, key=str)[:3]) for s, x in now.get(m, []) if (s, x) not in was.get(m, [])]
+                wrong.append(("changed by nobody", m, f"{what}: it was {a}, and is {b}"))
+        hub = [e for k in self.store.all("events") if (e := read_hub(self.store, k))]
+        for s, p in self.people.items():
+            wrong += self.compare(s, hub, p.all())
+        if wrong:
+            raise Different(wrong, self)
+        o = self.oracle
+        o.agreed = {e.mark: e for e in hub}
+        o.exists = set(o.agreed)
+        o.ever |= o.exists
+        self.marked = {e.id: e.mark for e in hub}
 
     def settle(self) -> None:
         self.trouble, self.quiet = 0.0, True
@@ -4134,6 +4720,7 @@ class House:
         self.last_said, self.last_deleted, self.last_races = self.oracle.said, self.oracle.deleted, self.oracle.races
         self.oracle.rest({e.mark: e for e in hub})
         self.oracle.new_round()
+        self.views, self.rested_at = {}, self.store.rev
         self.counts["rounds"] += 1
         self.counts["events compared"] += len(hub)
         if wrong:

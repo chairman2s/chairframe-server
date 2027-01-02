@@ -5,6 +5,10 @@ Outlook keeps an event's zone under the Windows name. The first zone of each lin
 
 from __future__ import annotations
 
+from functools import lru_cache
+
+from . import recur
+
 _ZONES = """
 AUS Central Standard Time: Australia/Darwin Australia/North
 AUS Eastern Standard Time: Australia/Sydney Australia/ACT Australia/Canberra Australia/Melbourne Australia/NSW
@@ -195,6 +199,43 @@ Yakutsk Standard Time: Asia/Yakutsk Asia/Khandyga
 Yukon Standard Time: America/Whitehorse America/Dawson Canada/Yukon
 """
 
+# Older names of these, which apps and files still use (the "backward" file of the tz database)
+_OLD = """
+America/Chicago: CST6CDT
+America/Denver: MST7MDT Navajo
+America/Havana: Cuba
+America/Jamaica: Jamaica
+America/Los_Angeles: PST8PDT
+America/New_York: EST5EDT
+America/Panama: EST
+America/Phoenix: MST
+Africa/Cairo: Egypt
+Africa/Tripoli: Libya
+Asia/Hong_Kong: Hongkong
+Asia/Jerusalem: Israel
+Asia/Seoul: ROK
+Asia/Shanghai: PRC
+Asia/Singapore: Singapore
+Asia/Taipei: ROC
+Asia/Tehran: Iran
+Asia/Tokyo: Japan
+Atlantic/Reykjavik: Iceland
+Etc/GMT: GMT+0 GMT-0 GMT0 Greenwich
+Europe/Athens: EET
+Europe/Brussels: CET MET
+Europe/Dublin: Eire
+Europe/Istanbul: Turkey
+Europe/Lisbon: Portugal WET
+Europe/London: GB GB-Eire
+Europe/Moscow: W-SU
+Europe/Warsaw: Poland
+Pacific/Auckland: NZ
+Pacific/Chatham: NZ-CHAT
+Pacific/Honolulu: HST
+Pacific/Kwajalein: Kwajalein
+UTC: UCT Universal
+"""
+
 TO_IANA: dict[str, str] = {}
 TO_WINDOWS: dict[str, str] = {}
 
@@ -207,6 +248,17 @@ def _load() -> None:
             TO_IANA[windows] = line.split()[0]
         for name in line.split():
             TO_WINDOWS[name] = windows
+    for line in _OLD.strip("\n").splitlines():
+        zone, _, names = line.partition(": ")
+        TO_WINDOWS.update(dict.fromkeys(names.split(), TO_WINDOWS[zone]))
 
 
 _load()
+
+
+@lru_cache(1024)
+def windows_zone(name: str, year: int = 2026) -> str:
+    """What Windows calls a zone. One that is not in the list, as a new one is not, has the name of another with the
+    same clocks. Empty: there is none."""
+    same = (w for w, z in TO_IANA.items() if recur.same_clocks(name, z, year))
+    return TO_WINDOWS.get(name) or next(same, "")

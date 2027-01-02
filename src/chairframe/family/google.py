@@ -929,10 +929,12 @@ class GoogleCalendar:
             raise Changed(str(e), gone=self._read(remote.remote_id) is None) from None
 
     def delete(self, remote: Remote) -> None:
+        self.was_gone = False
         try:
             group = self._current(remote)
         except Changed as e:
             if e.gone:
+                self.was_gone = True
                 return
             raise
         self._may_edit(group.master)
@@ -943,7 +945,7 @@ class GoogleCalendar:
         except _Conflict as e:
             raise Changed(str(e)) from None
         except _Gone:
-            pass
+            self.was_gone = True
 
     def extras(self, raw: Any) -> Any:
         event = (raw or {}).get("event") or {}
@@ -1119,10 +1121,14 @@ class GoogleCalendar:
     def _settled(self, group: _Group) -> Remote:
         """The Remote, after finishing what an update left half done and bringing back what a move left behind."""
         before, self.arrived = self.arrived, {}  # what an update wrote tells nothing here: it may be another event's
+        # Before we finish it, which is a change too. With a journal in it, the last one may have been ours
+        stamp = 0.0 if group.journal() else max(_stamp(x) for x in (group.master, *group.parts()))
         try:
-            return self._settle(group)
+            remote = self._settle(group)
         finally:
             self.arrived = before
+        remote.stamp = stamp
+        return remote
 
     def _settle(self, group: _Group) -> Remote:
         untouched = _untouched(group.master)  # before we finish it: that is a change too
@@ -1195,7 +1201,7 @@ class GoogleCalendar:
             untouched=_untouched(m),
             born=m["id"] if self._key(m) else "",
             copies=PARTS,
-            later=lambda before: self._later(group, before),
+            later=lambda before, _: self._later(group, before),
             over=lambda s, day, before: self._arrived_since(group, s, day, before),
         )
 
@@ -1223,16 +1229,16 @@ class GoogleCalendar:
         """Whether an event or a date is the version that was in the last reading (`Remote.raw`)."""
         return raw.get("etag") in [x.get("etag") for x in _all_of(before) if x.get("id") == raw["id"]]
 
-    def _later(self, group: _Group, before: Any) -> set[str]:
+    def _later(self, group: _Group, before: Any) -> dict[str, bool]:
         """See `Remote.later`. A person may have given a date again just what we wrote there long ago, when it has the
         marks of that write still; else what is as we wrote it is ours."""
         at = (group.said_at() or _stamp(group.master)) + SOON
-        then = [_marks(x) for x in _all_of(before)]
-        out = set()
+        then, ids = [_marks(x) for x in _all_of(before)], {x.get("id") for x in _all_of(before)}
+        out = {}
         for d, (raw, _) in group.dates.items():
             when = _stamp(raw) if _marks(raw) in then else group.said_at(d)
             if when > at and not self._as_read(raw, before):
-                out.add(d)
+                out[d] = any(ids) and raw["id"] not in ids
         return out
 
     def _arrived_since(self, group: _Group, sent: Series, day: str, before: Any) -> bool:

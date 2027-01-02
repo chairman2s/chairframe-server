@@ -32,7 +32,7 @@ from . import recur
 from .ical import OUR_UID
 from .model import OVERRIDE_FIELDS, Changed, Denied, Remote, Series, Service, ServiceDown
 from .series import canon, canon_override, has_date, on_date, on_the_clock, outward
-from .whose import PARTS, cancelled_there, edits, follows, only_zone, same_notes, shows
+from .whose import PARTS, cancelled_there, edits, follows, same_notes, same_time, shows
 
 log = logging.getLogger(__name__)
 
@@ -56,6 +56,7 @@ Units = dict[str, Any]  # parts that merge as one: title, when, location, notes,
 SYNCED = {*OVERRIDE_FIELDS, "all_day", "cancelled"}  # of a single date; what else it has stays here: people, remind, …
 _PENDING: Any = {"?": 1}  # a shadow no value is equal to: that side has yet to get the merged value
 _KEY = re.compile(r"[A-Za-z0-9_@.:-]{1,120}")
+_NAMED = re.compile(r"(\.\.c[0-9a-f]{6}(-\d+)?)?(\.\.\d)?$")  # what a name has after the key: _Run._name, _write
 # What the adapters say of somebody else's invitation. What cannot be changed for another reason is not one.
 _INVITED = (
     "Only the person who made this invitation can change it.",
@@ -68,7 +69,7 @@ CREATE TABLE IF NOT EXISTS sync_accounts (
   person TEXT NOT NULL, mirror INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'new', problem TEXT NOT NULL DEFAULT '',
   synced_at REAL NOT NULL DEFAULT 0, token TEXT, hub_rev INTEGER NOT NULL DEFAULT 0, home TEXT NOT NULL DEFAULT '',
   tries INTEGER NOT NULL DEFAULT 0, next_at REAL NOT NULL DEFAULT 0, answer TEXT NOT NULL DEFAULT '',
-  made_at REAL NOT NULL);
+  made_at REAL NOT NULL, read_at REAL NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS sync_links (
   account TEXT NOT NULL, key TEXT NOT NULL, state TEXT NOT NULL, remote_id TEXT NOT NULL DEFAULT '',
   etag TEXT NOT NULL DEFAULT '', old_etags TEXT NOT NULL DEFAULT '[]', uid TEXT NOT NULL DEFAULT '',
@@ -78,13 +79,15 @@ CREATE TABLE IF NOT EXISTS sync_links (
   next_at REAL NOT NULL DEFAULT 0, linked_at REAL NOT NULL DEFAULT 0, listed INTEGER NOT NULL DEFAULT 0,
   reread INTEGER NOT NULL DEFAULT 0, born TEXT NOT NULL DEFAULT '',
   missed INTEGER NOT NULL DEFAULT 0, known INTEGER NOT NULL DEFAULT 0, sent INTEGER NOT NULL DEFAULT 0,
-  deleting REAL NOT NULL DEFAULT 0, before TEXT NOT NULL DEFAULT '[]',
+  deleting REAL NOT NULL DEFAULT 0, before TEXT NOT NULL DEFAULT '[]', lost REAL NOT NULL DEFAULT 0,
+  moved REAL NOT NULL DEFAULT 0,
   PRIMARY KEY (account, key));
 CREATE INDEX IF NOT EXISTS sync_links_remote ON sync_links (account, remote_id);
 CREATE INDEX IF NOT EXISTS sync_links_uid ON sync_links (uid);
 CREATE INDEX IF NOT EXISTS sync_links_key ON sync_links (key);
 CREATE TABLE IF NOT EXISTS sync_past (
   account TEXT NOT NULL, remote_id TEXT NOT NULL, key TEXT NOT NULL, sr TEXT NOT NULL, at REAL NOT NULL,
+  uid TEXT NOT NULL DEFAULT '', born TEXT NOT NULL DEFAULT '', missing INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (account, remote_id));
 CREATE TABLE IF NOT EXISTS sync_creates (
   account TEXT NOT NULL, mark TEXT NOT NULL, key TEXT NOT NULL, sent TEXT NOT NULL, at REAL NOT NULL,
@@ -210,19 +213,16 @@ def merge(
     `said(unit)`: somebody here has changed that since both sides were the same, and may have put it back.
     `woken(unit)`: that side did not have what the date has here, as its series had left the date out, and nobody has
     said it since: no edit, for a cancel to lose to. `beneath(unit)`: see _merge_date."""
+    before, hub, remote = hub, _written_as(hub, sh, home), _written_as(remote, sr, home)
+    respelt = hub != before  # that is all that somebody here did to its times, and no word against a move of it
     h, r = units(hub) | (asleep or {}), units(remote)
-    here, there = only_zone(h, sh, home), only_zone(r, sr, home)
-    if there and not here and h["when"] != sh.get("when"):  # that side only gave it another zone, and this one a time
-        r = r | {"when": sr["when"]}
-    elif here and not there and r["when"] != sr.get("when"):
-        h = h | {"when": sh["when"]}
 
     def whole(n: str) -> Any:
         """Of a part of the series itself, what it is to be."""
         a, b = h.get(n), r.get(n)
         if a == b or b == sr.get(n):
             return a
-        if a == sh.get(n) and not (said(n) and 0 < updated(n) < hub_time(n, "")):
+        if a == sh.get(n) and not (not (respelt and n == "when") and said(n) and 0 < updated(n) < hub_time(n, "")):
             return b  # here nothing has changed, or it was put back, and they said something else after that
         return a if hub_time(n, "") > updated(n) else b
 
@@ -379,6 +379,7 @@ class Account:
     next_at: float = 0.0
     answer: str = ""
     made_at: float = 0.0
+    read_at: float = 0.0  # when we asked for what we have last dealt with all of
 
 
 @dataclass(slots=True)
@@ -410,6 +411,8 @@ class _Link:
     sent: int = 0  # that of what was sent last
     deleting: float = 0.0  # when we last asked for it to be deleted
     before: list[Units] = field(default_factory=list)  # what the series itself said there since the two last agreed
+    lost: float = 0.0  # when we first saw it missing there, as long as another calendar may have it
+    moved: float = 0.0  # a person moved it here from another calendar: its Remote.stamp then, or 1
 
     def remote(self) -> Remote:
         series = from_units(self.sr) if self.sr else None
@@ -427,6 +430,7 @@ class _Plan:
     remote: Remote | None
     series: Series | None
     asked: bool = False  # for a delete: one before got no answer; for a change: the same one before
+    missing: bool = False  # for a delete: it was gone there already, by no request of ours
 
 
 @dataclass(slots=True)
@@ -518,6 +522,16 @@ class Syncer:
                 db.execute("ALTER TABLE sync_links ADD COLUMN deleting REAL NOT NULL DEFAULT 0")
             if "before" not in {row[1] for row in db.execute("PRAGMA table_info(sync_links)")}:
                 db.execute("ALTER TABLE sync_links ADD COLUMN before TEXT NOT NULL DEFAULT '[]'")
+            if "lost" not in {row[1] for row in db.execute("PRAGMA table_info(sync_links)")}:
+                db.execute("ALTER TABLE sync_links ADD COLUMN lost REAL NOT NULL DEFAULT 0")
+                db.execute("ALTER TABLE sync_links ADD COLUMN moved REAL NOT NULL DEFAULT 0")
+            if "uid" not in {row[1] for row in db.execute("PRAGMA table_info(sync_past)")}:
+                db.execute("ALTER TABLE sync_past ADD COLUMN uid TEXT NOT NULL DEFAULT ''")
+                db.execute("ALTER TABLE sync_past ADD COLUMN born TEXT NOT NULL DEFAULT ''")
+                db.execute("ALTER TABLE sync_past ADD COLUMN missing INTEGER NOT NULL DEFAULT 0")
+            db.execute("CREATE INDEX IF NOT EXISTS sync_past_uid ON sync_past (uid)")
+            if "read_at" not in {row[1] for row in db.execute("PRAGMA table_info(sync_accounts)")}:
+                db.execute("ALTER TABLE sync_accounts ADD COLUMN read_at REAL NOT NULL DEFAULT 0")
             if "at" not in {row[1] for row in db.execute("PRAGMA table_info(sync_sights)")}:
                 db.execute("ALTER TABLE sync_sights ADD COLUMN at REAL NOT NULL DEFAULT 0")
 
@@ -839,6 +853,16 @@ def _made_key(what: str) -> str:
     return "x" + hashlib.sha256(what.encode()).hexdigest()[:24]
 
 
+def _written_as(s: Series, like: Units, home: str) -> Series:
+    """The same event with its time written as in `like`, if that is the same time (whose.same_time), else as it is. So
+    who only gives an event another name of its zone has said nothing, here or in any calendar: each keeps it as it was
+    written there."""
+    if "when" not in like or not same_time(units(s), like, home):
+        return s
+    start, end, tz, *second = like["when"]
+    return replace(s, start=start, end=end, tz=tz, second=list(second[0]) if second else [])
+
+
 def _as_known(there: Series, sr: Units) -> Series:
     """The second of two times has no other form than UTC in some calendars, and a program that rewrites the event may
     leave out which zone it has. The same moments in UTC are no news.
@@ -871,11 +895,12 @@ def _as_seen(there: Series, unseen: Iterable[str], link: _Link, home: str) -> Se
 
 def _as_meant(there: Series, remote: Remote, link: _Link, home: str) -> Series:
     """Without what its dates only show because their series said so before (whose.follows). One that was saved later
-    and has nothing else that is new has been given just that: why else was it saved?"""
+    has been given that when the service had nothing of it before, or when nothing else of it is new: why else was it
+    saved?"""
     now = units(there)
     once = [u for u in (link.sr, *link.before, *link.intents) if "when" in u]
     dates = dict(there.overrides)
-    later = remote.later(link.raw) if remote.later else ()
+    later = remote.later(link.raw, bool(link.intents)) if remote.later else {}
     for d in there.overrides if link.sr else ():
         own, had, here = dates[d], link.sr.get(f"o:{d}") or {}, link.sh.get(f"o:{d}", {})
         if link.pending and here != _PENDING:  # what it had there alone was still to go with the series
@@ -891,7 +916,7 @@ def _as_meant(there: Series, remote: Remote, link: _Link, home: str) -> Series:
 
         if not own.get("cancelled") and not had.get("cancelled") and (gone := follows(had, old)):
             rest = _without(own, {f for part in gone for f in PARTS[part]})
-            if d not in later or any(had.get(f) != v for f, v in rest.items()):
+            if d not in later or (not later[d] and any(had.get(f) != v for f, v in rest.items())):
                 dates[d] = rest
     return replace(there, overrides={d: own for d, own in dates.items() if own})
 
@@ -961,6 +986,7 @@ class _Run:
         self.in_a_row = 0
         self.dropped: set[str] = set()  # copies of ours taken away in this round: the list still has them
         self.again = False  # something was left lying: read the same news once more next time
+        self.read_at = a.read_at  # when we last asked for the news, and came to all of it
         self.young: set[str] = set()  # ids of what was made in this step: after the list was, though the id was in it
         self.absent: dict[str, int] = {}  # id → the revision of the hub when we asked, and first heard that it is gone
 
@@ -986,6 +1012,7 @@ class _Run:
         self.service.asleep = self._sleeping
         self.service.server_clock.now = self.s.clock
         self.service.recall = self._recall
+        self.read_at = s.clock()
         try:
             changes = self.service.changes(a.token)
         finally:
@@ -1102,6 +1129,7 @@ class _Run:
                     self._settle(key, None)  # the news that it was deleted is long past
         for key in dict.fromkeys([*keys, *pending]):
             self._settle(key, UNSEEN)
+        self._give_back()
         if self.again:
             self._finish(a.token, rev)
         else:
@@ -1111,7 +1139,8 @@ class _Run:
                     "UPDATE sync_links SET listed=0 WHERE account=? AND remote_id=?", [(a.key, i) for i in back]
                 )
                 db.executemany(
-                    "UPDATE sync_links SET listed=1 WHERE account=? AND remote_id=?", [(a.key, i) for i in listed]
+                    "UPDATE sync_links SET listed=1 WHERE account=? AND remote_id=? AND NOT lost",
+                    [(a.key, i) for i in listed],
                 )
                 self._finish(changes.token, rev)
 
@@ -1453,16 +1482,24 @@ class _Run:
         with s._tx() as db:
             link = s._link(db, "account=? AND remote_id=? AND state='live'", a.key, remote.remote_id)
             if link:
+                if remote.mark and remote.mark != link.born and self._moved_from(db, remote, link.key):
+                    link.made, link.linked_at = False, s.clock()  # a file with the UID of ours has taken its place
+                    s._save(db, link)
                 return link.key
             key = remote.key if remote.key and _KEY.fullmatch(remote.key) else ""
-            key = re.sub(r"\.\.\d$", "", key)  # see _write
+            key = _NAMED.sub("", key)  # see _name and _write
+            from_other = self._moved_from(db, remote, key)
+        if from_other:
+            return self._moved_here(from_other, remote, gone)
+        with s._tx() as db:
             # One that was deleted there and put back has its id still, whatever became of it here
             past = db.execute(
                 "SELECT key, sr FROM sync_past WHERE account=? AND remote_id=?", (a.key, remote.remote_id)
             ).fetchone()
             key = past[0] if past else key  # its mark can be that of the event it was copied from
-            if key and not past and s._link(db, "account=? AND key=?", a.key, key) is None:
-                # Linked for the first time, or anew: then a copy that came in before is known by the key it got
+            if key and not past:
+                # A copy that came in before is known by the key it got. That matters when the calendar is linked anew:
+                # it can have our mark like the first one, and either may be listed first
                 own = (_made_key(remote.uid), _made_key(f"{remote.uid} {a.calendar} {remote.remote_id}"))
                 key = next((k for k in own if remote.uid and s.store.record("events", k)), key)
             if not key and remote.uid:
@@ -1568,6 +1605,142 @@ class _Run:
                     (here, here, a.key, key),
                 )
         return key
+
+    def _siblings(self, db: sqlite3.Connection) -> list[tuple[str, str, float]]:
+        """The other linked calendars of the same login: an event can be moved there. → key, state, read_at"""
+        found = db.execute(
+            "SELECT key, state, read_at FROM sync_accounts WHERE service=? AND login=? AND key!=?",
+            (self.a.service, self.a.login, self.a.key),
+        )
+        return [tuple(r) for r in found.fetchall()]
+
+    def _moved_from(self, db: sqlite3.Connection, remote: Remote, key: str) -> _Link | None:
+        """The link of the same event in another calendar of this login: a person has moved it here, or it is in both.
+        The same one: the UID says so, and of what we made also its mark, where it still has one: older
+        versions gave it one UID in two calendars."""
+        if not remote.uid:
+            return None
+        mark, live, past = remote.mark or remote.born, [], []
+        siblings = [account for account, *_ in self._siblings(db)]
+        for account in siblings:
+            if link := self.s._link(db, "account=? AND uid=? AND state='live'", account, remote.uid):
+                live.append(link)
+        for account in [*siblings, self.a.key] if siblings else []:
+            rows = db.execute(
+                "SELECT at, remote_id, key, sr, born, missing FROM sync_past WHERE account=? AND uid=?",
+                (account, remote.uid),
+            )
+            for at, remote_id, k, sr, born, missing in rows.fetchall():
+                was = json.loads(sr)
+                link = _Link(account, k, "gone", remote_id, uid=remote.uid, born=born, sh=was, sr=was)
+                link.linked_at, link.missed = at, bool(missing)
+                past.append(link)
+        if past and (own := self.s._link(db, "account=? AND uid=? AND state='live'", self.a.key, remote.uid)):
+            own.linked_at = max(own.linked_at, self.a.read_at)  # it was here when we last read all
+            past.append(own)
+        for link in [*live, *sorted(past, key=lambda k: -k.linked_at)]:
+            if not key or (link.key == key and (not mark or not link.born or link.born == mark)):
+                if link.account == self.a.key and (link.state == "live" or link.remote_id == remote.remote_id):
+                    return None  # it was here last, and somebody has put it back, or it went and came between two looks
+                return link
+        return None
+
+    def _moved_here(self, other: _Link, remote: Remote, gone: set[str]) -> str:
+        """It stays the event that it is here, with what each side has said since the other calendar was read. What we
+        had made of it here goes."""
+        s, a, key = self.s, self.a, other.key
+        with s._tx() as db:
+            old, hub = s._link(db, "account=? AND key=?", a.key, key), self._hub(key)
+        there = None
+        if old and old.state == "live" and old.remote_id not in gone:
+            there = self._ask(old.remote_id)
+        if there and old:
+            if there.etag != old.etag:
+                return ""  # what is new in the one we have here comes first
+            if old.made:
+                self.report.writes += 1
+                try:
+                    self.service.delete(there)
+                except Changed:
+                    return ""
+                self.dropped.add(old.remote_id)
+            elif hub is None:
+                return ""  # that one goes first
+            else:  # the event itself is here, and this is what we had made of it there
+                self._save_from_second(key, other.sr, remote)
+                with s._tx() as db:  # there it is made again. Saved first, or this delete could look like a person's
+                    self._past(db, other.remote_id, key, other.sr, other, missing=True)
+                    db.execute(
+                        "UPDATE sync_links SET state='new', remote_id='', etag='', old_etags='[]', uid='', sh='{}',"
+                        " sr='{}', intents='[]', pending=1, next_at=0, lost=0 WHERE account=? AND key=? AND uid=?",
+                        (other.account, key, other.uid),
+                    )
+                    db.execute(
+                        "DELETE FROM sync_links WHERE account=? AND key=? AND state='new'"
+                        " AND NOT (SELECT mirror FROM sync_accounts a WHERE a.key=sync_links.account)",
+                        (other.account, key),
+                    )
+                self.report.writes += 1
+                with contextlib.suppress(Changed):
+                    self.service.delete(remote)
+                    self.dropped.add(remote.remote_id)
+                return ""
+        elif old:
+            gone.discard(old.remote_id)
+        with s._tx() as db:
+            if old and old.state == "live" and old.sr:
+                self._past(db, old.remote_id, key, old.sr, old, there is None)
+            new = _Link(a.key, key, state="live", remote_id=remote.remote_id, uid=remote.uid, linked_at=s.clock())
+            new.moved = max(remote.stamp, 1.0)  # 1: nobody says when
+            # Deleted here because it was missing there: then it was not deleted, and comes in again. But it was missing
+            # there before somebody deleted it here: then it is to go here too
+            if hub or other.state == "live" or other.missed:
+                new.sh, new.sr, new.known = dict(other.sh), dict(other.sr), other.known
+            s._save(db, new)
+            people = (hub.record.get("people") or []) if hub else []
+            if hub and a.person and a.person not in people and not remote.key and not (old and old.sr):
+                # As when it is seen here for the first time. Nobody there has said it: it is no edit of theirs
+                self._edit([{"coll": "events", "key": key, "set": {"people": [*people, a.person]}}], remote.updated)
+            # A list of changes there may not say that it is gone. So it is asked for by itself
+            where = (other.account, key)
+            db.execute("UPDATE sync_links SET listed=0 WHERE account=? AND key=? AND state='live'", where)
+            db.execute("UPDATE sync_accounts SET next_at=0 WHERE key=? AND state='ok'", where[:1])
+        s._bell.set()
+        return key
+
+    def _give_back(self) -> None:
+        """A person moved the one of an event in a calendar that holds all to this one, which holds only its own, and
+        had it as well; and moved that the other way, all before we had read either. What was moved last says where the
+        event is to be now: when it was not moved here, the one here goes. When nobody can know, it stays in both."""
+        with self.s._tx() as db:
+            links = [self.s._link(db, "account=? AND key=?", self.a.key, key) for key in self._exchanged(db)]
+        for link in links:
+            try:
+                there = self._ask(link.remote_id)
+                if (there and there.etag != link.etag) or self._hub(link.key) is None:
+                    continue
+                self.report.writes += 1
+                if there:
+                    self.service.delete(there)
+            except _PASS:
+                raise
+            except Exception as e:  # somebody has just changed it, or it cannot be deleted: it stays
+                log.info("family sync: %s: an event stays where it was moved from: %s", self.a.service, e)
+                continue
+            with self.s._tx() as db:
+                self._past(db, link.remote_id, link.key, link.sr)
+                db.execute("DELETE FROM sync_links WHERE account=? AND key=?", (self.a.key, link.key))
+
+    def _exchanged(self, db: sqlite3.Connection) -> list[str]:
+        """The events of which the one here is to go, see `_give_back`."""
+        found = db.execute(
+            "SELECT x.key FROM sync_links x JOIN sync_links y ON y.key=x.key AND y.account!=x.account"
+            " JOIN sync_accounts a ON a.key=y.account WHERE x.account=? AND x.state='live' AND x.moved>1 AND NOT x.made"
+            " AND NOT x.pending AND a.mirror AND a.service=? AND a.login=? AND y.state='live' AND y.moved>x.moved"
+            " AND NOT y.made AND NOT y.pending AND a.read_at>x.linked_at",  # there still, after that
+            (self.a.key, self.a.service, self.a.login),
+        )
+        return [] if self.a.mirror else [key for (key,) in found.fetchall()]
 
     # one event
 
@@ -1684,12 +1857,38 @@ class _Run:
             link = self.s._link(db, "account=? AND key=?", self.a.key, key)
         return self._ask(link.remote_id) if link and link.state == "live" and not link.etag else UNSEEN
 
+    def _has(self, db: sqlite3.Connection, account: str, remote_id: str) -> bool:
+        """Whether this very event is known to be in another calendar, where one id is one event in all of them."""
+        row = db.execute(
+            "SELECT 1 FROM sync_links WHERE account=? AND state='live' AND remote_id=?", (account, remote_id)
+        )
+        return getattr(self.service, "one_mailbox", False) and row.fetchone() is not None
+
+    def _name(self, key: str) -> str:
+        """The name of an event that we make, of which the service makes its id: another one in each calendar of a
+        login, and another one when that one was moved away. A person can move an event to where we have made one of
+        it, and then the two must not be one. The same as long as nothing was moved: a create can be asked for twice."""
+        with self.s._tx() as db:
+            first = db.execute(
+                "SELECT MIN(rowid)=(SELECT rowid FROM sync_accounts WHERE key=?) FROM sync_accounts"
+                " WHERE service=? AND login=?",
+                (self.a.key, self.a.service, self.a.login),
+            ).fetchone()[0]
+            (moved,) = db.execute(
+                "SELECT COUNT(*) FROM sync_past WHERE account=? AND key=? AND missing", (self.a.key, key)
+            ).fetchone()
+        if (first and not moved) or len(key) > 100:
+            return key
+        tag = hashlib.sha256(self.a.calendar.encode()).hexdigest()[:6]
+        return f"{key}..c{tag}" + (f"-{moved}" if moved else "")
+
     def _write(self, key: str, plan: _Plan) -> Remote | None:
         if plan.kind == "delete":
             assert plan.remote
             self.service.deletes = lambda: self._deletes(key)
             try:
                 self.service.delete(plan.remote)
+                plan.missing = getattr(self.service, "was_gone", False) and not plan.asked
             finally:
                 self.service.deletes = None
             return None
@@ -1699,13 +1898,16 @@ class _Run:
             self.service.used = lambda remote_id: self._used(key, remote_id)
             self.service.creates = lambda mark, remote_id: self._creates(key, mark, remote_id)
             self.service.extra = self._extra(key)
+            name = self._name(key)
             for n in range(1, 10):  # a copy there may carry our key, and is an event of its own here
-                got = self.service.create(key if n == 1 else f"{key[:110]}..{n}", plan.series)
+                got = self.service.create(name if n == 1 else f"{name[:110]}..{n}", plan.series)
                 with self.s._tx() as db:
                     row = db.execute(
                         "SELECT 1 FROM sync_links WHERE account=? AND remote_id=? AND state='live' AND key!=?",
                         (self.a.key, got.remote_id, key),
                     ).fetchone()
+                    # Nor is it ours when the service gives us the one that we made in another calendar
+                    row = row or next((x for x, *_ in self._siblings(db) if self._has(db, x, got.remote_id)), None)
                 if row is None:
                     return got
             raise RuntimeError("every name for it is taken")
@@ -1741,7 +1943,7 @@ class _Run:
             assert link
             link.tries, link.why, link.next_at, link.pending, link.reread = 0, "", 0.0, False, False
             if got is None:
-                self._gone(db, link)
+                self._gone(db, link, plan.missing)
                 return True
             link.made = link.made or link.state == "new"
             self._know(db, link, got)
@@ -1781,15 +1983,26 @@ class _Run:
         link.remote_id, link.etag, link.raw = remote.remote_id, remote.etag, remote.raw
         link.uid, link.updated = remote.uid or link.uid, remote.updated
         link.old_etags = [e for e in link.old_etags if e != link.etag]
-        link.missed = False
+        link.missed, link.lost = False, 0.0
         self._dealt_with(db, remote.remote_id)
 
-    def _past(self, db: sqlite3.Connection, remote_id: str, key: str, sr: Any) -> None:
-        now = self.s.clock()
+    def _past(
+        self,
+        db: sqlite3.Connection,
+        remote_id: str,
+        key: str,
+        sr: Any,
+        link: _Link | None = None,
+        missing: bool = False,
+    ) -> None:
+        """`link`: of the one it was, which a person may move to another calendar. `missing`: it was so before anybody
+        deleted it here."""
+        now, of = self.s.clock(), (link.uid, link.born) if link else ("", "")
         db.execute("DELETE FROM sync_past WHERE at<?", (now - _PAST,))
         db.execute(
-            "INSERT OR REPLACE INTO sync_past (account, remote_id, key, sr, at) VALUES (?,?,?,?,?)",
-            (self.a.key, remote_id, key, json.dumps(sr), now),
+            "INSERT OR REPLACE INTO sync_past (account, remote_id, key, sr, at, uid, born, missing)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            (link.account if link else self.a.key, remote_id, key, json.dumps(sr), now, *of, missing),
         )
 
     def _made(self, key: str, remote_id: str, born: str) -> None:
@@ -1882,15 +2095,15 @@ class _Run:
                 link = _Link(self.a.key, key, sh=dict(sent), sr=dict(sent), known=self.s.store.rev)
                 self._merge(link, key, hub, remote, there, units(there))
 
-    def _gone(self, db: sqlite3.Connection, link: _Link) -> None:
+    def _gone(self, db: sqlite3.Connection, link: _Link, missing: bool = False) -> None:
         if link.remote_id and link.sr:  # someone may put it back
-            self._past(db, link.remote_id, link.key, link.sr)
+            self._past(db, link.remote_id, link.key, link.sr, link, missing)
         if link.raw is not None:
             now, extras = self.s.clock(), json.dumps(self.service.extras(link.raw), ensure_ascii=False)
             db.execute("DELETE FROM sync_extras WHERE at<?", (now - _PAST,))
             db.execute("INSERT OR REPLACE INTO sync_extras VALUES (?,?,?,?)", (link.account, link.key, extras, now))
         link.state, link.pending, link.why, link.intents, link.reread = "gone", False, "", [], False
-        link.sh, link.sr, link.raw, link.rewrites, link.before = {}, {}, None, {}, []
+        link.sh, link.sr, link.raw, link.rewrites, link.before, link.lost = {}, {}, None, {}, [], 0.0
         self.s._save(db, link)
 
     def _extra(self, key: str) -> Any:
@@ -2007,11 +2220,16 @@ class _Run:
 
     def _lost(self, db: sqlite3.Connection, link: _Link, hub: _Hub | None) -> _Plan | None:
         """It is gone there."""
-        if hub is None or self._deleted_there(db, link, hub, self.absent.get(link.remote_id)):
-            self._gone(db, link)
+        if hub is None:
+            self._gone(db, link, missing=True)
             return None
         kept = self._elsewhere(db, link)
-        self._gone(db, link)
+        if not kept and self._may_be_elsewhere(db, link):
+            return None
+        if not kept and self._deleted_there(db, link, hub, self.absent.get(link.remote_id)):
+            self._gone(db, link)
+            return None
+        self._gone(db, link, kept)
         if kept and not self.a.mirror:
             return None
         link.state, link.etag = "new", ""
@@ -2019,11 +2237,36 @@ class _Run:
 
     def _elsewhere(self, db: sqlite3.Connection, link: _Link) -> bool:
         """Moved to another calendar, or one of two people who were invited has thrown theirs away: not deleted."""
-        elsewhere = db.execute(
-            "SELECT MAX(linked_at) FROM sync_links WHERE key=? AND account!=? AND state='live' AND NOT made",
+        others = db.execute(
+            "SELECT account, linked_at, uid, born FROM sync_links WHERE key=? AND account!=? AND state='live'"
+            " AND NOT made",
             (link.key, link.account),
-        ).fetchone()[0]
-        return elsewhere is not None and (elsewhere >= self.a.synced_at or not self.a.mirror)
+        ).fetchall()
+        same = {account for account, *_ in self._siblings(db)}
+        if link.moved and link.key in self._exchanged(db):
+            return True  # it was we who took it away, see _give_back
+        return any(self._has(db, account, link.remote_id) for account in same) or any(
+            bool(uid) and uid == link.uid and (not born or not link.born or born == link.born)
+            if account in same  # there it is known for certain
+            else at >= self.a.synced_at or not self.a.mirror
+            for account, at, uid, born in others
+        )
+
+    def _may_be_elsewhere(self, db: sqlite3.Connection, link: _Link) -> bool:
+        """A person may have moved it to a calendar that we have not read since. Until then it is not deleted."""
+        now = self.s.clock()
+        if not 0 < link.lost <= now:
+            link.lost = now
+        # One that does not answer is not waited for all day, and not at all when a person has to do something first
+        states = ("new", "ok") if now - link.lost >= STUCK_SECONDS else ("new", "ok", "away")
+        others = [(key, at) for key, state, at in self._siblings(db) if state in states]
+        if all(at >= link.lost for _, at in others):
+            return False
+        link.listed = False  # it is asked for again in the next round
+        self.s._save(db, link)
+        db.executemany("UPDATE sync_accounts SET next_at=0 WHERE key=? AND state='ok'", [(key,) for key, _ in others])
+        self.s._bell.set()
+        return True
 
     def _deleted_there(self, db: sqlite3.Connection, link: _Link, hub: _Hub, asked: int | None) -> bool:
         """A person has deleted it there: then it goes here too, unless it was changed here since. Or put back here
@@ -2038,19 +2281,19 @@ class _Run:
 
     def _changed_since(self, link: _Link, hub: _Hub) -> bool:
         """Whether somebody changed it here since both sides were the same. That a date woke up is no change of it."""
-        known = dict(link.sh)
-        if only_zone(now := units(hub.series), known, self.home):
-            known["when"] = now["when"]
-        for d, own in hub.series.overrides.items():
+        known, now = dict(link.sh), _written_as(hub.series, link.sh, self.home)
+        for d, own in now.overrides.items():
             if known.get(n := f"o:{d}") in (None, _PENDING):
                 record = self.s.store.record("overrides", f"{link.key}@{d}")
                 if record and record.rev <= link.known:
                     known[n] = own
-        return changed(hub.series, known)
+        return changed(now, known)
 
     def _both(
         self, db: sqlite3.Connection, link: _Link, hub: _Hub | None, remote: Remote, there: Series
     ) -> _Plan | None:
+        for like in (link.sr, *link.intents) if link.sr else [units(hub.series)] if hub else []:
+            there = _written_as(there, like, self.home)
         there = _as_known(_as_seen(there, remote.unseen, link, self.home), link.sr)
         shown = units(there)
         there = _as_meant(there, remote, link, self.home) if remote.copies else there
@@ -2108,9 +2351,9 @@ class _Run:
             changed_since = {} in link.intents and link.etag != remote.etag and not self._still_there(db, link)
             unsure = unseen or link.missed or changed_since
             unsure = unsure and not older
-            same = link.sr | ({"when": r["when"]} if link.sr and only_zone(r, link.sr, self.home) else {})
-            as_it_was = link.state != "gone" and link.sr and not changed(there, same)
-            as_it_was = as_it_was or (older and bool(was_here) and not changed(there, was_here))
+            as_it_was = link.state != "gone" and link.sr and not changed(there, link.sr)
+            old = older and bool(was_here) and not changed(_written_as(there, was_here, self.home), was_here)
+            as_it_was = as_it_was or old
             if as_it_was and not unsure:
                 if link.why and link.next_at > self.s.clock() and link.etag == remote.etag:
                     return None  # it was refused; later
@@ -2156,6 +2399,7 @@ class _Run:
         late_yet = {} in link.intents and link.etag == remote.etag
         self._know(db, link, remote)
         now = self._read(link.key)
+        got = _written_as(got, r, self.home)
         todo = self._agree(link, units(got) | _asleep(now, there, self.home), shown)
         for n in [n for n in todo if r.get(n) != shown.get(n) and units(got).get(n) == r.get(n)]:
             # A date that only goes along with its series there: to be written (`sr` is what it shows until then), but
@@ -2332,7 +2576,7 @@ class _Run:
             self.home,
         )
         want = _must(canon(from_units(merged), self.home))
-        got = hub.series
+        want, got = _written_as(want, units(hub.series), self.home), hub.series
         if want != got or (first and not remote.key and self.a.person):
             got = self._bring(key, hub, want, first and not remote.key, remote.at, link, cancelled=cancelled)
         self._edit(self._hidden_hours(key, merged, want, asked), remote.updated, zone_of(merged, self.home))
@@ -2365,6 +2609,8 @@ class _Run:
         return out
 
     def _send(self, db: sqlite3.Connection, link: _Link, series: Series, remote: Remote | None) -> _Plan | None:
+        there = canon(remote.series, self.home) if remote and remote.series else None
+        series = _written_as(series, units(there), self.home) if there else series
         out = outward(series)
         # A meeting of someone else's: the adapter writes nothing, and says so in words
         locked = remote.raw.get("read_only") if remote and isinstance(remote.raw, dict) else ""
@@ -2418,7 +2664,15 @@ class _Run:
             tries=0,
             next_at=s._next_poll(),
             answer="",
+            read_at=a.read_at if self.again else self.read_at,
         )
+        with s._tx() as db:  # who waits to hear whether an event was moved here
+            waits = "SELECT 1 FROM sync_links k WHERE k.account=? AND k.state='live' AND k.lost>0 AND k.lost<=?"
+            others = [] if self.again else self._siblings(db)
+            waiting = [x for x, *_ in others if db.execute(waits, (x, self.read_at)).fetchone()]
+            db.executemany("UPDATE sync_accounts SET next_at=0 WHERE key=? AND state='ok'", [(x,) for x in waiting])
+        if waiting:
+            s._bell.set()
 
     # deletions in bulk
 

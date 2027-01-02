@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import logging
@@ -9,7 +10,7 @@ import re
 import secrets
 import time
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
@@ -20,6 +21,7 @@ from xml.sax.saxutils import escape as xml_escape
 import httpx
 
 from . import ical
+from . import series as canonical
 from .model import Changed, Changes, Denied, Remote, Series, ServerClock, ServiceDown, may_have_acted, undone
 
 log = logging.getLogger(__name__)
@@ -108,6 +110,14 @@ def _responses(root: Element) -> list[_Response]:
 # -- HTTP --------------------------------------------------------------------------------------------------------------
 
 
+def _wrote(series: Series, over: str, home: str) -> str:
+    """The mark of one change of ours: what was to be written, over which file. Should the answer be lost, it says that
+    the change arrived, also when a person has taken it back since."""
+    s = canonical.canon(series, home) or series
+    said = json.dumps([getattr(s, f.name) for f in fields(Series)], sort_keys=True)
+    return hashlib.sha256(f"{said} {over}".encode()).hexdigest()[:16]
+
+
 def _near(host: str, first: str) -> bool:
     """Whether a password for `first` may go to `host`: the same, or a sibling as in caldav.icloud.com → p52-caldav…"""
     if host == first:
@@ -144,6 +154,14 @@ def _retry_after(r: httpx.Response) -> float | None:
         return min(max(0.0, parsedate_to_datetime(v).timestamp() - time.time()), 86400.0) if v else None
     except (TypeError, ValueError):
         return None
+
+
+def _http_date(text: str) -> float:
+    """0: there is none."""
+    try:
+        return parsedate_to_datetime(text).timestamp()
+    except ValueError:
+        return 0.0
 
 
 def _path(href: str) -> str:
@@ -426,7 +444,8 @@ class CalDav:
         status, root, _ = self._dav.xml(
             "REPORT",
             self._url,
-            f"<c:calendar-multiget {_NS}><d:prop><d:getetag/><c:calendar-data/></d:prop>{hrefs}</c:calendar-multiget>",
+            f"<c:calendar-multiget {_NS}><d:prop><d:getetag/><d:getlastmodified/><c:calendar-data/></d:prop>{hrefs}"
+            "</c:calendar-multiget>",
         )
         self._gone(status)
         if status != 207 or root is None:
@@ -439,6 +458,7 @@ class CalDav:
                 out.append(Remote(path, deleted=True))
             elif data:
                 out.append(self._remote(path, r.text(f"{D}getetag"), data))
+                out[-1].stamp = _http_date(r.text(f"{D}getlastmodified"))
                 if self.seen:
                     self.seen(out[-1])
             else:
@@ -449,6 +469,12 @@ class CalDav:
                 out.append(self.get(p) or Remote(p, deleted=True))
         return out
 
+    def _arrived_since(self, now: ical.Resource, data: str, sent: Series, before: str) -> bool:
+        """See `Remote.over`. A change is one file, so all of it has arrived or nothing. Not every app leaves our mark
+        in the file. But no app saves an event in which nothing was changed: when it is as it was before, and yet
+        somebody has saved it, they have taken back what we wrote."""
+        return now.wrote == _wrote(sent, before, self._home()) or ical.saved_again(data, before)
+
     def _remote(self, path: str, etag: str, data: str) -> Remote:
         remote = Remote(path, etag, raw=data)
         try:
@@ -457,6 +483,7 @@ class CalDav:
             return remote
         remote.uid, remote.updated, remote.series = res.uid, res.updated, res.series
         remote.key, remote.mark = res.key, res.mark
+        remote.over = lambda sent, _, before: bool(before) and self._arrived_since(res, data, sent, before)
         if res.cancelled:
             remote.deleted, remote.series = True, None
         return remote
@@ -554,7 +581,8 @@ class CalDav:
             if fresh.etag != remote.etag:
                 raise Changed
             raw = fresh.raw
-        data = ical.write(series, remote.uid, raw, self._home(), self.server_clock.now())
+        wrote = _wrote(series, raw, self._home())
+        data = ical.write(series, remote.uid, raw, self._home(), self.server_clock.now(), wrote=wrote)
         r = self._put(remote.remote_id, data, {"If-Match": remote.etag})
         if r.status_code in (404, 410):
             raise Changed(gone=True)
@@ -565,15 +593,18 @@ class CalDav:
         return self._written(remote.remote_id, data, r)
 
     def delete(self, remote: Remote) -> None:
+        self.was_gone = False
         if self.deletes:
             self.deletes()
         r = self._dav.request("DELETE", remote.remote_id, headers={"If-Match": remote.etag} if remote.etag else {})
         if r.status_code in (409, 412):
             if self.get(remote.remote_id) is None:  # 412 is also the answer for one that is not there
+                self.was_gone = True
                 return
             raise Changed
         if r.status_code not in (200, 202, 204, 404, 410):
             self._refuse(r)
+        self.was_gone = r.status_code in (404, 410)
 
     def extras(self, raw: Any) -> Any:
         return raw or None  # the whole file, with what single dates have

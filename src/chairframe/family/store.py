@@ -35,6 +35,7 @@ from typing import Any
 from . import chores, recur
 from . import fields as f
 from .fields import Bad
+from .whose import same_time
 
 log = logging.getLogger(__name__)
 
@@ -78,6 +79,15 @@ CREATE TABLE history (
 ) WITHOUT ROWID;
 CREATE INDEX history_first ON history (rev) WHERE n = 0;
 """
+
+
+_WHEN = ("start", "end", "all_day", "tz", "second", "rrule")  # of an event, what goes together
+
+
+def _when(e: Mapping[str, Any]) -> dict[str, Any]:
+    """For whose.same_time."""
+    second = [e["second"]] if e.get("second") else []
+    return {"when": [e.get("start"), e.get("end"), e.get("tz") or "", *second], "rrule": e.get("rrule") or ""}
 
 
 def _reads(value: Any) -> Any:
@@ -829,6 +839,10 @@ class _Work:
         if old and old.gone and coll in _BY_DATE and old.seen(base, self.client):
             before = {}
         if coll == "events":
+            if old and self.only_zone(key, new, old, base):
+                new = {k: v for k, v in new.items() if k not in _WHEN}
+                if old.gone and all(_reads(old.fields.get(k)) == _reads(v) for k, v in new.items()):
+                    return  # and it was deleted: that is no edit to keep it for
             new = self.in_zone(new, before.get("tz"), before)
         elif coll == "overrides":
             event = self.find("events", key[:-11])
@@ -879,6 +893,22 @@ class _Work:
             above = self.find("events", key[:-11])
             if above is None or not above.fields.get("rrule") or not recur.occurs_on(above.fields, key[-10:]):
                 raise Bad("key: the event is not on this date any more", "no_date", field="key")
+
+    def only_zone(self, key: str, new: dict[str, Any], old: Record, base: int | None) -> bool:
+        """Whether somebody saves the time that their screen has, only in another zone, while the event was moved or
+        deleted: they have said nothing of that (docs/family.md, Sync, `same_time`)."""
+        if self.merging or base is None or not new.get("tz") or old.seen(base, self.client):
+            return False
+        # As it was before the first change that they have not seen
+        was = self.store._db.execute(
+            "SELECT before FROM history WHERE rev>? AND client!=? AND coll='events' AND key=? ORDER BY rev, n LIMIT 1",
+            (base, self.client, key),
+        ).fetchone()
+        if not was or not was[0]:
+            return False
+        had = json.loads(was[0])
+        moved = old.gone or any(not f.same(old.fields.get(k), had.get(k)) for k in _WHEN)
+        return bool(moved) and new["tz"] != had.get("tz") and same_time(_when(had | new), _when(had), self.household())
 
     def lives(self, coll: str, key: str) -> bool:
         return (r := self.find(coll, key)) is not None and not r.gone

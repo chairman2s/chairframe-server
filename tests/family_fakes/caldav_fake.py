@@ -10,6 +10,7 @@ import re
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
+from email.utils import formatdate
 from functools import lru_cache
 from urllib.parse import unquote
 from xml.sax.saxutils import escape
@@ -43,6 +44,7 @@ class FakeDav:
         self.clock, self.icloud, self.sync, self.ctag, self.page = clock, icloud, sync, ctag, page
         self.calendars: dict[str, dict[str, tuple[str, str]]] = {}  # path → {href: (etag, text)}
         self.names: dict[str, str] = {}
+        self.saved: dict[str, float] = {}  # href → when it was written here
         self.read_only: set[str] = set()
         self.log: dict[str, list[tuple[int, str]]] = {}  # path → [(revision, href)], for sync tokens
         self.rev = 0
@@ -126,6 +128,7 @@ class FakeDav:
         self.rewrite(calendar)
         self.rev += 1
         self.calendars[cal][href] = (f'"e{self.rev}"', ical.serialise(calendar))
+        self.saved[href] = self.clock()
         self.log[cal].append((self.rev, href))
 
     def handle(self, r: httpx.Request) -> httpx.Response:
@@ -258,6 +261,8 @@ class FakeDav:
             etag, text = events[href]
             # As servers do: escaped line ends, or none
             props = f"<getetag>{escape(etag)}</getetag><c:calendar-data>{escape(text)}</c:calendar-data>"
+            if href in self.saved and b"getlastmodified" in r.content:
+                props += f"<getlastmodified>{formatdate(self.saved[href], usegmt=True)}</getlastmodified>"
             return self._ok(href, props.replace("\r", "&#13;" if self.rev % 2 else ""))
 
         if root.tag == f"{C}calendar-multiget":
