@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <string name="admin_about">Lar appen slå av skjermen om natten. Den ber ikke om noe annet.</string>
+  <string name="to_photos">‹  Bilder</string>
+  <string name="to_calendar">‹  Kalender</string>
+  <string name="loading">Laster …</string>
+  <string name="photo_server">ChairFrame-serveren</string>
+  <string name="cannot_reach">Når ikke %1$s\n%2$s\n\nPrøver igjen.</string>
+  <string name="hint_touch">Hold en finger på skjermen for menyen.</string>
+  <string name="hint_remote">Hold inne OK, eller trykk Meny, for menyen.</string>
+  <string name="no_address">Ingen server ennå.</string>
+  <string name="looking">Leter etter ChairFrame-serveren …</string>
+  <string name="not_found">Fant ingen ChairFrame-server</string>
+  <string name="not_found_help">Er serveren på, og er skjermen på samme nettverk som den? Skjermen leter videre.</string>
+  <string name="look_again">Let igjen</string>
+  <string name="type_address">Skriv adressen</string>
+  <string name="which_server">Hvilken server?</string>
+  <string name="what_for">Hva skal skjermen vise?</string>
+  <string name="for_both">Familiekalenderen, og bilder når ingen bruker den</string>
+  <string name="for_calendar">Familiekalenderen, alltid</string>
+  <string name="for_photos">Bilder</string>
+  <string name="not_saved">Serveren svarte ikke. Prøv igjen fra menyen.</string>
+  <string name="no_calendar">Denne serveren har ikke familiekalender ennå: oppdater den.</string>
+  <string name="menu_page_again">Vis siden fra Home Assistant igjen</string>
+  <string name="menu_shows">Hva skjermen viser</string>
+  <string name="menu_reload">Last inn på nytt</string>
+  <string name="menu_server">Serverens adresse</string>
+  <string name="menu_allow_off">Tillat å slå av skjermen om natten</string>
+  <string name="menu_start">Start sammen med rammen</string>
+  <string name="menu_no_start">Ikke start sammen med rammen</string>
+  <string name="menu_wifi">Wi-Fi</string>
+  <string name="menu_settings">Android-innstillinger</string>
+  <string name="menu_restart">Start rammen på nytt</string>
+  <string name="menu_frameo">Åpne Frameo</string>
+  <string name="menu_leave">Gå ut av ChairFrame</string>
+  <string name="restart_sure">Starte på nytt nå? Rammen er borte i omtrent ett minutt.</string>
+  <string name="restart">Start på nytt</string>
+  <string name="close">Lukk</string>
+  <string name="cancel">Avbryt</string>
+  <string name="save">Lagre</string>
+</resources>

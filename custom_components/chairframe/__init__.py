@@ -18,9 +18,10 @@ from homeassistant.util import dt as dt_util
 
 from . import wake
 from .api import Eo1Error, Frame, Server
-from .const import CONF_FRAME, CONF_FRAME_TOKEN, CONF_NOTIFY_KEY, CONF_SERVER, DOMAIN, EO1, LANDSCAPE
+from .const import CONF_FAMILY_TOKEN, CONF_FRAME, CONF_FRAME_TOKEN, CONF_NOTIFY_KEY, CONF_SERVER, DOMAIN, EO1, LANDSCAPE
 from .coordinator import Eo1ConfigEntry, Eo1Data, FrameCoordinator, ServerCoordinator
 from .entity import server_id
+from .family import FamilyApi, FamilyCoordinator, Reminders
 
 PLATFORMS = [
     Platform.BUTTON,
@@ -32,6 +33,7 @@ PLATFORMS = [
     Platform.SENSOR,
     Platform.SWITCH,
 ]
+FAMILY_PLATFORMS = [Platform.CALENDAR, Platform.TODO]  # only when the family calendar has let us in
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
@@ -369,8 +371,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: Eo1ConfigEntry) -> bool:
         # unavailable until it answers
         await data.frame_coordinator.async_refresh()
 
+    if token := entry.data.get(CONF_FAMILY_TOKEN):
+        data.family = FamilyCoordinator(hass, entry, FamilyApi(hass, server.base, token))
+        await data.family.async_refresh()  # not first_refresh, for the same reason
+
     entry.runtime_data = data
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    await hass.config_entries.async_forward_entry_setups(entry, _platforms(entry))
+    if data.family:
+        await Reminders(hass, entry, data.family).start()
     wake.follow(hass, entry)
 
     @callback
@@ -400,4 +408,12 @@ def _follow_the_server(hass: HomeAssistant, entry: Eo1ConfigEntry) -> None:
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: Eo1ConfigEntry) -> bool:
-    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    return await hass.config_entries.async_unload_platforms(entry, _platforms(entry))
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: Eo1ConfigEntry) -> None:
+    await Reminders.forget(hass, entry)
+
+
+def _platforms(entry: Eo1ConfigEntry) -> list[Platform]:
+    return PLATFORMS + FAMILY_PLATFORMS if entry.runtime_data.family else PLATFORMS

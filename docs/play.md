@@ -36,6 +36,10 @@ page.
 An open page loads itself again when the server has a newer one: `/api/frame/state` tells the page (`client=page`) its
 version in `page`.
 
+## The family calendar
+
+A device can show the family calendar instead of the photos, or both: [`family-screens.md`](family-screens.md).
+
 ## Night and dashboard
 
 Under **Devices**: when the screen is off, and a Home Assistant dashboard to swipe to. Only the

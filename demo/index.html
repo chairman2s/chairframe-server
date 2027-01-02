@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Family wall calendar</title>
+<meta name="claude:search" content="A working family wall calendar to try: a week view with a colour for each person, chores with stars, dinners and shopping lists, filled with an invented family. Switch between wall, phone, TV and e-ink screens, turn a photographed school note into dates, and see what is tested, what is pretend and what the owner must provide. White page with solid colour blocks and yellow for today.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="page.css"></head><body>
+<header><h1>Family wall calendar</h1><p>Works now with an invented family. Touch it, change it: every screen below shares the same week.</p></header>
+<div class="tabs" role="tablist" aria-label="Screen"></div>
+<div id="stage"></div>
+<p class="hint" id="hint"></p>
+<section class="notes"><div><h2>Turn a school note into dates</h2>
+<p>Pick one of these invented notes, or a photo of your own. The text is read in your browser and the photo goes nowhere. Each date waits for your yes before it is saved.</p>
+<div class="row"><button id="own" class="dark">Use my own photo</button><input type="file" id="ownfile" accept="image/*" hidden></div></div>
+<div class="papers" id="papers"></div></section>
+<section class="need"><h2>What I need from you</h2><ol id="need"></ol></section>
+<section class="state"><div><h2>Checked so far</h2><ul id="checks"></ul></div><div><h2>Still pretend on this page</h2><ul id="pretend"></ul><h2 class="next">Being built now</h2><ul id="next"></ul></div></section>
+<footer id="foot"></footer>
+<script src="server.js"></script><script src="server-cal.js"></script><script src="server-home.js"></script><script src="status.js"></script><script src="page.js"></script></body></html>

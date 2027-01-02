@@ -75,6 +75,7 @@ class Link:
     shown: str = ""  # the picture on its panel
     address: str = ""  # where it answered
     asked_from: str = ""  # where it last asked from: its new address, or that of something in between
+    vouched: bool = False  # connected by someone who has the family calendar: this is really that frame
     show: Show | None = None  # not saved
 
     def to_dict(self) -> dict[str, Any]:
@@ -87,6 +88,7 @@ class Link:
             "shown": self.shown,
             "address": self.address,
             "asked_from": self.asked_from,
+            "vouched": self.vouched,
         }
 
     @classmethod
@@ -103,6 +105,7 @@ class Link:
             str(d.get("shown", "")),
             str(d.get("address", "")),
             str(d.get("asked_from", "")),
+            d.get("vouched") is True,
         )
 
     def view(self) -> dict[str, Any]:
@@ -110,7 +113,8 @@ class Link:
         return {
             "battery": self.battery,
             "wakes_at": self.wakes_at,
-            "shown": self.shown.split("-", 1)[0] or None,  # the id of what is on its panel
+            # The id of what is on its panel. Not of a page of the calendar: whoever knows that can fetch the page.
+            "shown": None if is_page(self.shown) else self.shown.split("-", 1)[0] or None,
             "serial": self.serial,
             "address": self.address or None,
             "show": {"id": self.show.id, "state": self.show.state, "detail": self.show.detail} if self.show else None,
@@ -142,9 +146,11 @@ def early(display_seconds: float) -> float:
 # ---- connecting one ----
 
 
-def connect(address: str, server: str, token: str, now: float) -> tuple[str, tuple[int, int], int | None]:
+def connect(
+    address: str, server: str, token: str, now: float, may: Callable[[str], None] = lambda serial: None
+) -> tuple[str, tuple[int, int], int | None]:
     """Tells the frame at this address to ask us for its pictures. It must be awake. Answers its serial number, its
-    panel in pixels, upright, and its battery."""
+    panel in pixels, upright, and its battery. `may` hears its serial number before anything is changed on it."""
     try:
         ip = ipaddress.IPv4Address(address.strip())
     except ValueError:
@@ -158,6 +164,7 @@ def connect(address: str, server: str, token: str, now: float) -> tuple[str, tup
         raise CannotConnect("something else than a Bloomin8 frame answers there") from None
     if not serial or not all(100 <= n <= 5000 for n in size):
         raise CannotConnect("something else than a Bloomin8 frame answers there")
+    may(serial)
     wanted = {"upstream_on": True, "upstream_url": server, "token": token, "cron_time": utc(now + FIRST_WAKE)}
     if _ask(str(ip), "PUT", "/upstream/pull_settings", wanted).get("upstream_on") is not True:
         raise CannotConnect("the frame did not accept this server")
@@ -212,18 +219,34 @@ class ShowNow:
         self._lock = threading.Lock()
         self._running: set[str] = set()  # serial numbers
 
-    def start(self, link: Link, picture: Callable[[], Path | None], sent: Callable[[str], None]) -> None:
-        """`picture`: what to send, asked for when the frame is awake. `sent`: it has this one now."""
+    def start(
+        self,
+        link: Link,
+        picture: Callable[[], Path | None],
+        sent: Callable[[str], None],
+        private: Callable[[], bool] = lambda: False,
+    ) -> None:
+        """`picture`: what to send, asked for when the frame is awake. `sent`: it has this one now. `private`: it goes
+        only to a frame that knows our token; a serial number anybody can say."""
         with self._lock:
             if link.serial in self._running:
                 return  # what is on then is what it gets
             self._running.add(link.serial)
             link.show = Show(uuid.uuid4().hex[:12])
-        threading.Thread(target=self._run, args=(link, link.show, picture, sent), name="show-now", daemon=True).start()
+        threading.Thread(
+            target=self._run, args=(link, link.show, picture, sent, private), name="show-now", daemon=True
+        ).start()
 
-    def _run(self, link: Link, show: Show, picture: Callable[[], Path | None], sent: Callable[[str], None]) -> None:
+    def _run(
+        self,
+        link: Link,
+        show: Show,
+        picture: Callable[[], Path | None],
+        sent: Callable[[str], None],
+        private: Callable[[], bool],
+    ) -> None:
         try:
-            sent(self._deliver(link, show, picture))
+            sent(self._deliver(link, show, picture, private))
             end = replace(show, state="sent")
         except CannotConnect as e:
             end = replace(show, state="failed", detail=str(e))
@@ -234,11 +257,15 @@ class ShowNow:
             link.show = end
             self._running.discard(link.serial)
 
-    def _deliver(self, link: Link, show: Show, picture: Callable[[], Path | None]) -> str:
+    def _deliver(self, link: Link, show: Show, picture: Callable[[], Path | None], private: Callable[[], bool]) -> str:
         end = time.monotonic() + SHOW_FOR
         while True:
             try:
                 link.address = self._find(link)
+                if private():
+                    said = _ask(link.address, "GET", "/upstream/pull_settings").get("token")
+                    if not secrets.compare_digest(str(said).encode("utf-8", "replace"), link.token.encode()):
+                        raise CannotConnect("it cannot show that it is the frame that was let in: connect it again")
                 link.show = replace(show, state="sending")
                 path = picture()
                 if path is None:
@@ -289,12 +316,26 @@ def picture_name(key: str, size: tuple[int, int], orientation: Orientation) -> s
     return f"{key}-{RECIPE}-{size[0]}x{size[1]}_{end}.jpg"
 
 
+def page_name(size: tuple[int, int], orientation: Orientation) -> str:
+    """A page of the family calendar: never the same, and nobody can guess it. RECIPE 0 is only for these."""
+    return picture_name(secrets.token_hex(10), size, orientation).replace(f"-{RECIPE}-", "-0-", 1)
+
+
+def is_page(name: str) -> bool:
+    return "-0-" in name
+
+
 def make_picture(src: Path, dst: Path, size: tuple[int, int], orientation: Orientation) -> None:
     """`size`: the panel, upright. Raises OSError or what Pillow raises when the source cannot be read."""
     landscape = orientation is Orientation.LANDSCAPE
     with Image.open(src) as im:
         out = for_panel(im, exif_orientation(im), (size[1], size[0]) if landscape else size)
-    if landscape:  # always stored upright; the frame turns an _L picture back
+    save(out, dst, orientation)
+
+
+def save(out: Image.Image, dst: Path, orientation: Orientation) -> None:
+    """`out`: as people see it."""
+    if orientation is Orientation.LANDSCAPE:  # always stored upright; the frame turns an _L picture back
         out = out.transpose(Image.Transpose.ROTATE_270)
     buf = io.BytesIO()
     # Baseline: the frame cannot read a progressive one. Full colour: it makes the dots for its six inks itself, and

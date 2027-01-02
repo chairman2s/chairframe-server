@@ -14,6 +14,9 @@ html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor
 /* The EO1's videos are stored turned 90 degrees clockwise: turned back here */
 .layer video.turned { top: 50%; left: 50%; width: 100vh; height: 100vw;
   -webkit-transform: translate(-50%, -50%) rotate(-90deg); transform: translate(-50%, -50%) rotate(-90deg); }
+/* The family calendar, over the photos and under a notification (docs/family-screens.md) */
+#calendar { position: absolute; top: 0; left: 0; width: 100%; height: 100%; border: 0; z-index: 1; visibility: hidden; background: #000; }
+#calendar.on { visibility: visible; }
 #overlay { position: absolute; left: 4vmin; bottom: 4vmin; z-index: 1; display: none; color: #fff; line-height: 1.1;
   font-family: Roboto, "Helvetica Neue", Arial, sans-serif; text-shadow: 0 0 .06em rgba(0,0,0,.9), 0 .03em .35em rgba(0,0,0,.75); }
 /* a soft shade in the corner, so the text stays readable on a bright photo; it goes past the screen's edges */
@@ -187,6 +190,98 @@ html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor
     if (note) noteTimer = setTimeout(function () { setNote(null); }, n.left_ms); // also if the server is away
   }
 
+  // ---- the family calendar: a page of its own, kept while the photos show, so it comes back at once ----
+
+  var cal = null;          // the server's last word: {url, photos_after_ms}; null: this frame shows only photos
+  var calFrame = null;     // the iframe
+  var calUp = false;       // it is what people see
+  var calTimer = 0, calTry = 0;
+  var lastUse = 0;         // when someone last touched it, or a key
+  if (/[?&]idle=1/.test(location.search)) lastUse = -1; // a screen saver: nobody is there
+
+  function calWindow() { // null: it did not load, and what is there is the browser's own page
+    try { return calFrame && calFrame.contentDocument && calFrame.contentWindow.location.host ? calFrame.contentWindow : null; }
+    catch (e) { return null; }
+  }
+  function tellCalendar() { // so it can rest behind the photos, and be at today when it comes back
+    var w = calWindow();
+    if (w) w.postMessage({ chairframe: calUp ? "shown" : "hidden" }, location.origin);
+  }
+  function used() {
+    lastUse = new Date().getTime();
+    photosLater();
+  }
+  function photosLater() {
+    clearTimeout(calTimer);
+    if (!cal || !cal.photos_after_ms) return;
+    var left = lastUse < 0 ? 0 : Math.max(0, lastUse + cal.photos_after_ms - new Date().getTime());
+    calTimer = setTimeout(function () { putCalendar(false); }, left);
+  }
+  function putCalendar(up) {
+    if (up === calUp) return;
+    calUp = up;
+    calFrame.className = up ? "on" : "";
+    document.documentElement.style.cursor = up ? "auto" : "";
+    tellCalendar();
+    if (up) { used(); focusCalendar(); }
+    else window.focus();
+    again(0); // the photos are fetched when they show, and let go when they do not
+  }
+  function focusCalendar() { var w = calWindow(); if (w && calUp && w.document.activeElement !== null) w.focus(); }
+
+  function loadCalendar() {
+    clearTimeout(calTry);
+    calFrame.src = cal.url + (location.search.match(/[?&]screen=(wall|tv|phone|eink)(?=&|$)/) || [""])[0].replace("?", "&");
+  }
+  function calendarLoaded() {
+    var w = calWindow();
+    if (!w || w.location.href === "about:blank") { if (cal) calTry = setTimeout(loadCalendar, RETRY_MS); return; }
+    var kinds = ["touchstart", "touchmove", "mousedown", "wheel", "keydown", "input"];
+    for (var i = 0; i < kinds.length; i++) w.addEventListener(kinds[i], used, true);
+    tellCalendar();
+    focusCalendar();
+  }
+  function setCalendar(c) {
+    if (!c) {
+      if (!calFrame) return;
+      cal = null;
+      clearTimeout(calTimer); clearTimeout(calTry);
+      calFrame.parentNode.removeChild(calFrame);
+      calFrame = null; calUp = false;
+      document.documentElement.style.cursor = "";
+      return;
+    }
+    var after = cal ? cal.photos_after_ms : null, url = cal ? cal.url : "", first = !cal;
+    cal = c;
+    if (first) {
+      calFrame = document.createElement("iframe");
+      calFrame.id = "calendar";
+      calFrame.onload = calendarLoaded;
+      document.body.insertBefore(calFrame, byId("overlay"));
+      if (lastUse >= 0 || !cal.photos_after_ms) { calUp = true; calFrame.className = "on"; document.documentElement.style.cursor = "auto"; }
+      if (lastUse >= 0) lastUse = new Date().getTime();
+    }
+    if (url !== c.url) loadCalendar();
+    if (first || after !== c.photos_after_ms) {
+      if (!c.photos_after_ms) putCalendar(true);
+      photosLater();
+    }
+  }
+
+  // A key while the photos show only brings the calendar back; otherwise it is the calendar's, also when this page has the focus
+  document.addEventListener("keydown", function (e) {
+    if (!cal) return;
+    e.preventDefault();
+    if (!calUp) { putCalendar(true); return; }
+    var w = calWindow();
+    used();
+    if (!w) return;
+    w.focus();
+    var copy = new w.KeyboardEvent("keydown", { key: e.key, code: e.code, shiftKey: e.shiftKey, bubbles: true, cancelable: true });
+    try { Object.defineProperty(copy, "keyCode", { value: e.keyCode }); Object.defineProperty(copy, "which", { value: e.keyCode }); } catch (x) {}
+    (w.document.activeElement || w.document.body).dispatchEvent(copy);
+  });
+
   document.addEventListener("click", function () {
     var t = new Date().getTime();
     if (t - lastTap < 400) return; // a double tap counts once
@@ -198,6 +293,7 @@ html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor
       again(0);
       return;
     }
+    if (cal && !calUp) { lastTap = t; putCalendar(true); return; }
     if (!over) return;
     lastTap = t;
     setHidden(!hidden);
@@ -217,14 +313,18 @@ html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor
       try { s = r.status === 200 && JSON.parse(r.responseText); } catch (e) { s = null; }
       if (!s) { again(RETRY_MS); return; }
       if (s.page && s.page !== VERSION && new Date().getTime() - started > 60000) { // the server was updated
-        location.reload();
-        return;
+        // not under the hands of someone who uses the calendar
+        if (!calUp || new Date().getTime() - lastUse > 60000) { location.reload(); return; }
       }
       if (typeof s.turned === "boolean") turned = s.turned;
-      show(s.blank ? null : s.item, s.transition || 0);
-      setOverlay(s.overlay);
+      setCalendar(s.calendar);
+      var card = !!s.item && String(s.item.id).indexOf("note-") === 0; // a notification's picture: over the calendar too
+      if (calFrame) calFrame.style.zIndex = card ? "-1" : "";
+      // Behind the calendar no photos and videos: a frame with 1 GB of memory has enough to do
+      show(s.blank || (calUp && !card) ? null : s.item, s.transition || 0);
+      setOverlay(calUp ? undefined : s.overlay);
       setNote(s.notification || null);
-      if (s.next && s.next.type === "image" && (!ahead || ahead.getAttribute("src") !== s.next.url)) {
+      if (!calUp && s.next && s.next.type === "image" && (!ahead || ahead.getAttribute("src") !== s.next.url)) {
         ahead = new Image();
         ahead.src = s.next.url;
       }

@@ -31,6 +31,7 @@ LABEL org.opencontainers.image.title="ChairFrame-Server" \
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core \
+      tesseract-ocr tesseract-ocr-nor tesseract-ocr-eng \
  && rm -rf /var/lib/apt/lists/*
 
 # The depth model for living photos: Depth Anything V2 Small (Apache 2.0), pinned and checked

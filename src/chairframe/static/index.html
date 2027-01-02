@@ -242,6 +242,12 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
         </div>
         <div class="small muted">Wake the frame with its button or the Bloomin8 app, type its IP address (the app shows it), and press Connect. It then gets its pictures from this server instead of Bloomin8's.</div>
       </div>
+      <div class="row" id="devShowsRow">
+        <label for="devShows">On the screen</label>
+        <select id="devShows"></select>
+        <div class="field sub" id="devAfterRow"><label for="devAfter">Photos after</label><input id="devAfter" type="number" min="1" max="240" inputmode="numeric"><span>minutes without a touch or a key</span></div>
+        <div class="small muted" id="devShowsHint"></div>
+      </div>
       <fieldset class="row" id="devFeatures">
         <legend>Features</legend>
         <ul class="list" id="devList"></ul>
@@ -1118,11 +1124,30 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
     ["living", "Living photos", "Photos that move gently in 3D. Off: their stills play."],
     ["special_days", "Special days", "Scenes and albums for birthdays, Christmas and the like."],
     ["notifications", "Notifications", "Messages and pictures from Home Assistant."],
+    ["reminders", "The calendar's reminders", "Over the photos. Everyone on your network can then read them. Turn this on in a browser that has the family calendar."],
     ["clock", "Clock and date", "In the bottom left corner. Tap the frame's screen to hide or show it there."],
     ["weather", "Weather", "Beside the clock. It comes from Home Assistant."],
     ["night", "Screen off at night", "Needs the ChairFrame app on the frame."],
     ["dashboard", "Home Assistant dashboard", "Swipe left on the frame to see it. Needs the ChairFrame app."],
   ];
+  // What is on the screen (docs/family-screens.md). E-ink sleeps between its pages, so it shows one or the other.
+  const SHOWS = [["photos", "Photos"], ["calendar", "The family calendar"], ["both", "The family calendar and photos"]];
+  function renderShows(x, st) {
+    const why = x.cannot && x.cannot.calendar, eink = x.type === "eink";
+    $("devShowsRow").hidden = !x.id;
+    $("devShows").replaceChildren(...SHOWS.filter(([id]) => !(eink && id === "both")).map(([id, t]) => { const o = el("option", "", t); o.value = id; return o; }));
+    $("devShows").value = x.shows || "photos"; $("devShows").disabled = !!why;
+    $("devAfter").value = st.photos_after || 10;
+    $("devShowsHint").dataset.why = why || (!eink ? "" : x.let_in === false && x.bloomin8
+      ? "This frame has not been let in, so it shows no calendar. In a browser that has the family calendar, wake the frame and press Connect again."
+      : "Choose the calendar in a browser that has it: that lets the frame in. A new page just after midnight, at 6, 12, 16 and 19.");
+    showsChanged();
+  }
+  function showsChanged() {
+    const v = $("devShows").value;
+    $("devAfterRow").hidden = v !== "both";
+    $("devShowsHint").textContent = $("devShowsHint").dataset.why || (v === "photos" ? "" : "The first time, the screen shows a code: type it on a phone that has the calendar, under More, Screens and phones.");
+  }
   let dev = null, devAt = 0, devEditing = null; // devEditing: the device in the form, {} for one to add, null: closed
   const typeTitle = (id) => { const t = dev && dev.types.find((x) => x.id === id); return t ? t.title : id; };
 
@@ -1133,11 +1158,13 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
     $("showNow").hidden = $("showState").hidden = !b;
     if (!b) return;
     const busy = !!show && (show.state === "waking" || show.state === "sending");
-    $("showNow").disabled = !has || busy || !!$("showNow").dataset.busy;
-    const there = has && b.shown === s.now.id;
+    const cal = s.device.shows === "calendar"; // the family's page: made when the frame asks, not what plays here
+    $("showNow").disabled = !(has || cal) || busy || !!$("showNow").dataset.busy;
+    const there = !cal && has && b.shown === s.now.id;
     $("showState").textContent = busy ? (show.state === "waking" ? "Waking the frame. This can take a minute…" : "Sending it…")
       : there ? (show && show.state === "sent" ? "Sent. The panel needs about half a minute." : "This is on the frame.")
       : show && show.state === "failed" ? `It is not on the frame: ${show.detail}.`
+      : cal ? (show && show.state === "sent" ? "Sent. The panel needs about half a minute." : `The frame gets a new calendar page when it wakes: ${wakes(b.wakes_at)}.`)
       : `The frame gets it when it wakes: ${wakes(b.wakes_at)}.`;
   }
   function showBloomin8(x) {
@@ -1173,6 +1200,7 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
       if (x.new) top.append(el("span", "mark wait", "New"));
       const facts = [x.orientation === "landscape" ? "Landscape" : "Portrait"];
       if (x.screen) facts.push(x.screen.replace("x", "×"));
+      if (x.shows && x.shows !== "photos") facts.push(x.shows === "both" ? "Calendar and photos" : x.let_in === false ? "Calendar, not let in yet" : "Calendar");
       facts.push(x.seen_at ? `seen ${ago(x.seen_at)}` : "not seen since the server started");
       if (x.bloomin8) {
         if (x.bloomin8.battery != null) facts.push(`battery ${x.bloomin8.battery} %`);
@@ -1214,6 +1242,7 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
     $("devShape").value = x.orientation || "landscape"; $("devShape").disabled = !!x.builtin;
     $("devRemove").hidden = !x.id || x.builtin;
     $("devFeatures").hidden = !x.id;
+    renderShows(x, st);
     $("devSave").textContent = x.id ? "Save" : "Add";
     $("devList").replaceChildren(...(x.id ? FEATURES.map((f) => featureRow(f, x, st)) : []));
     $("devForm").hidden = false;
@@ -1245,6 +1274,13 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
   }
   function readFeatures(x) { // null: something is wrong, and the page says what
     const out = {};
+    if (!x.cannot.calendar) {
+      out.shows = $("devShows").value;
+      if (out.shows === "both") {
+        out.photos_after = Number($("devAfter").value);
+        if (!Number.isInteger(out.photos_after) || out.photos_after < 1 || out.photos_after > 240) { banner("Photos after: 1 to 240 minutes."); $("devAfter").focus(); return null; }
+      }
+    }
     for (const [id] of FEATURES) if (!x.cannot[id]) out[id] = $("f-" + id).checked;
     if ("night" in out) {
       const a = $("f-night_from").value, b = $("f-night_to").value;
@@ -1295,6 +1331,7 @@ select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; 
     }
     if (await devAct("DELETE", `/api/ui/devices/${encodeURIComponent(devEditing.id)}`)) closeDevice();
   });
+  $("devShows").addEventListener("change", showsChanged);
   $("devType").addEventListener("change", () => { $("devEink").hidden = $("devType").value !== "eink"; });
   $("devIp").addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); $("devConnect").click(); } });
   $("devConnect").addEventListener("click", async () => {

@@ -71,6 +71,8 @@ uv run ruff check . && uv run ruff format --check .
 | `NOTIFY_KEY` | none | The key Home Assistant posts notifications with; none: notifications are off ([`notifications.md`](docs/notifications.md)) |
 | `DEPTH_MODEL` | in the image | The depth model (ONNX) for living photos; empty: they are off. The Docker image has it |
 | `FRAME_TOKEN`, `FRAME_ADDRESS` | none | The frame's access code and its IP address (both needed): a notification then shows at once instead of at the next poll. The code is only ever sent to that address |
+| `FAMILY_OPEN` | off | `1`: the family calendar lets in everyone on the network ([`family.md`](docs/family.md)) |
+| `FAMILY_HOSTS` | none | More names the family calendar is reached by, such as `family.example.com` behind a proxy |
 | `LOG_LEVEL`, `ACCESS_LOG` | `INFO`, off | |
 
 ## Home Assistant

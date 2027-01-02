@@ -4,6 +4,7 @@ renditions themselves."""
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import io
@@ -11,14 +12,15 @@ import ipaddress
 import json
 import logging
 import re
+import shutil
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import partial
 from importlib.resources import files
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
@@ -26,16 +28,28 @@ from fastapi.responses import FileResponse, HTMLResponse, Response
 from PIL import Image
 from pydantic import AwareDatetime, BaseModel, Field, model_validator
 
-from . import __version__, bloomin8, frame_agent, notify, overlay, qrcard, skycard, uploads, weathercard
+from . import __version__, bloomin8, discovery, frame_agent, notify, overlay, qrcard, skycard, uploads, weathercard
 from .catalog import Catalog, NotAPhoto, Status
 from .config import Config
 from .devices import BadDevice, Device, Devices, UnknownDevice
-from .features import SERVER_FEATURES, DeviceType, why_not
+from .features import SERVER_FEATURES, DeviceType, Shows, why_not
 from .models import NO_LABEL, Label, Orientation
 from .notifiers import NOTIFIERS
 from .occasions import BadOccasion
-from .player import MAX_DISPLAY, MAX_TRANSITION, MIN_DISPLAY, MIN_TRANSITION, Player, UnknownAlbum
+from .player import (
+    MAX_DISPLAY,
+    MAX_PHOTOS_AFTER,
+    MAX_TRANSITION,
+    MIN_DISPLAY,
+    MIN_PHOTOS_AFTER,
+    MIN_TRANSITION,
+    Player,
+    UnknownAlbum,
+)
 from .render import LANDSCAPE_PICTURE, H, W
+
+if TYPE_CHECKING:
+    from .family.api import Family
 
 log = logging.getLogger(__name__)
 
@@ -52,6 +66,7 @@ class AlbumSwitch(BaseModel):
 
 
 MAX_PICTURE_BYTES = 10 * 1024 * 1024
+PAGE_SECONDS = 900  # how long a page of the calendar can be fetched: the frame does so at once
 QR_SECONDS = 300  # on the frame; its code works for longer (uploads.py)
 
 
@@ -187,10 +202,19 @@ class Settings(BaseModel):
     night_from: str | None = Field(None, pattern=_TIME)
     night_to: str | None = Field(None, pattern=_TIME)
     dashboard: str | None = Field(None, max_length=500, pattern=_WEB_ADDRESS)
+    shows: Shows | None = None
+    photos_after: int | None = Field(None, ge=MIN_PHOTOS_AFTER, le=MAX_PHOTOS_AFTER)
     videos: bool | None = None
     living: bool | None = None
     special_days: bool | None = None
     notifications: bool | None = None
+    reminders: bool | None = None
+
+
+class ShowsPost(BaseModel):
+    """docs/family-screens.md: what people chose on the frame itself, at its first start."""
+
+    shows: Shows
 
 
 class PagePost(BaseModel):
@@ -253,12 +277,23 @@ def create_app(
     sent_here, codes = uploads.Uploads(config, catalog), uploads.Codes(clock or time.time)
     reached_at: dict[str, str] = {}  # device -> the address it reaches the server at, for the QR code
 
+    frames_find_us = discovery.Responder(config.port)
+
+    def family_ready(family: Family) -> None:
+        app.state.family = family
+        family.reminders.frames = reminder_frames
+
+    def family_anew() -> None:
+        for d in devices.all():
+            d.player.set_settings(reminders=False)
+
     def status_of(d: Device) -> Response:
         return _json(d.player.status() | {"device": devices.view(d)})
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         config.cache_dir.mkdir(parents=True, exist_ok=True)
+        shutil.rmtree(config.cache_dir / "note", ignore_errors=True)  # no notification is showing any more
         sent_here.clean()
         catalog.load()
         occasions.load()
@@ -266,16 +301,23 @@ def create_app(
         if background:
             catalog.start()
             occasions.start()
+            frames_find_us.start()
+            if calendar:
+                calendar.start()
         log.info("serving %s on port %d", config.photos_dir, config.port)
         try:
             yield
         finally:
+            frames_find_us.stop()
+            if calendar:
+                calendar.stop()
             occasions.stop()
             catalog.stop()  # joins the threads (if any) and saves the catalog
             devices.save()
 
     app = FastAPI(title="ChairFrame-Server", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.catalog, app.state.player, app.state.devices = catalog, player, devices
+    app.state.family = None
     static = files("chairframe") / "static"
     play_page = (static / "play.html").read_bytes()
     play_version = hashlib.sha256(play_page).hexdigest()[:12]  # when it changes, open pages load the new one
@@ -315,6 +357,9 @@ def create_app(
         if page:
             state["page"] = play_version
             state["turned"] = frame_show.orientation is Orientation.PORTRAIT  # how its videos are stored
+            if frame_show.on_screen is not Shows.PHOTOS:  # docs/family-screens.md
+                after = frame_show.photos_after * 60_000 if frame_show.on_screen is Shows.BOTH else None
+                state["calendar"] = {"url": f"/family?device={asking.id}", "photos_after_ms": after}
         if page and frame_show.notes.showing(start=False) is None:
             clock, weather_on = frame_show.has("clock"), frame_show.has("weather")
             weather = latest_weather.view() if weather_on else None
@@ -327,13 +372,26 @@ def create_app(
         dashboard beside the photos, and the page to show instead of them now (null: none)."""
         d = devices.asking(device, scr, name, request.client.host if request.client else None)
         s, page = d.player, devices.page(d)
-        return _json(
-            {
-                "night": {"from": s.night_from, "to": s.night_to} if s.has("night") else None,
-                "dashboard": s.dashboard if s.has("dashboard") else None,
-                "page": {"id": page.id, "url": page.url} if page else None,
-            }
-        )
+        answer: dict[str, Any] = {
+            "night": {"from": s.night_from, "to": s.night_to} if s.has("night") else None,
+            "dashboard": s.dashboard if s.has("dashboard") else None,
+            "page": {"id": page.id, "url": page.url} if page else None,
+        }
+        if s.on_screen is not Shows.PHOTOS:
+            answer["shows"] = s.on_screen.value
+        return _json(answer)
+
+    @app.post("/api/frame/shows")
+    def frame_shows(
+        request: Request, body: ShowsPost, scr: str | None = None, device: str | None = None, name: str = ""
+    ) -> Response:
+        """The app asks people at its first start, and in its menu, what the screen is for."""
+        d = devices.asking(device, scr, name, request.client.host if request.client else None)
+        if why := why_not(d.player.kind, d.player.orientation, "calendar"):
+            raise HTTPException(409, why)
+        choose_shows(request, d, body.shows)
+        d.player.set_settings(shows=body.shows)
+        return _json({"shows": d.player.on_screen.value})
 
     @app.get("/api/frame/playlist")
     def frame_playlist(scr: str | None = None, device: str | None = None) -> Response:
@@ -360,13 +418,19 @@ def create_app(
     def eink_picture(name: str) -> FileResponse:
         if not _EINK_NAME.match(name):
             raise HTTPException(404)
-        return _rendition_file(config.cache_dir / "eink" / name)
+        path = config.cache_dir / "eink" / name
+        if bloomin8.is_page(name) and _age(path) > PAGE_SECONDS:
+            raise HTTPException(404)
+        return _rendition_file(path)
 
     @app.get("/media/{folder}/{name}")
     def rendition(folder: str, name: str) -> FileResponse:
         if folder not in ("img", "vid", "note") or not _RENDITION_NAME.match(name):
             raise HTTPException(404)
-        return _rendition_file(config.cache_dir / folder / name)
+        path = config.cache_dir / folder / name
+        if folder == "note" and _age(path) > 2 * notify.MAX_SECONDS:  # it says what was on the frame then
+            raise HTTPException(404)
+        return _rendition_file(path)
 
     @app.get("/media/occ/{folder}/{name}")
     def scene_file(folder: str, name: str) -> FileResponse:
@@ -397,7 +461,7 @@ def create_app(
             link.asked_from = request.client.host
         if (level := bloomin8.battery(battery)) is not None:
             link.battery = level
-        found = eink_offer(d)
+        found = eink_offer(d, request.headers.get("host", ""))
         if found is None:
             link.wakes_at = now + bloomin8.EMPTY_WAKE
             body = bloomin8.answer(204, "nothing to show", link.wakes_at)
@@ -413,10 +477,44 @@ def create_app(
         devices.remember()
         return _json(body)
 
-    def eink_offer(d: Device) -> tuple[str, float] | None:
+    def eink_calendar(d: Device, folder: Path, size: tuple[int, int], host: str) -> tuple[str, float] | None:
+        """The family's page, made now. A new one each time, also when nothing changed: it says when it was made and
+        when the next one comes. None: it cannot be made, and the frame tries again in a while."""
+        now, way = now_is(), d.player.orientation
+        try:
+            from .family import eink, recur
+
+            family = calendar.family if calendar else None
+            assert family and d.bloomin8
+            said = family.store.settings()
+            if family.access.set_up and not family.access.eink(d.bloomin8.token):
+                wake = eink.next_update(now, recur.zone(said["tz"]))
+                page = eink.start_page(f"http://{_for_phones(host) or host}/", size, way, said["lang"], let_in=True)
+            elif family.access.set_up:
+                tz = recur.zone(said["tz"])
+                wake, day = eink.next_update(now, tz), eink.page_day(now, tz)
+                view = family.view.read(day, day + timedelta(days=eink.DAYS_AFTER + 1))
+                made, nxt = datetime.fromtimestamp(now, tz), datetime.fromtimestamp(wake, tz)
+                page = eink.page(view, size, way, made, said["lang"], nxt, day)
+            else:
+                wake = now + bloomin8.EMPTY_WAKE
+                page = eink.start_page(f"http://{_for_phones(host) or host}/family", size, way, said["lang"])
+            name = bloomin8.page_name(size, way)
+            bloomin8.save(page, folder / name, way)
+        except Exception:  # whatever it is, the frame needs an answer: without the next time it never wakes again
+            log.exception("no calendar page for %s", d.name)
+            return None
+        for old in folder.glob("*-0-*.jpg"):  # they say when the house is empty: gone as soon as they were fetched
+            if old.name != name and _age(old) > PAGE_SECONDS:
+                old.unlink(missing_ok=True)
+        return name, wake - now
+
+    def eink_offer(d: Device, host: str) -> tuple[str, float] | None:
         """The picture for the frame now, made for its panel, and how many seconds it stays."""
         folder, show = config.cache_dir / "eink", d.player
         w, h = sorted(int(n) for n in d.screen.split("x"))
+        if show.on_screen is Shows.CALENDAR and calendar and calendar.family:
+            return eink_calendar(d, folder, (w, h), host)
         for _ in range(5):  # past files that cannot be made into a picture
             found = show.for_sleeper(bloomin8.early(show.cycle.display_seconds))
             if found is None:
@@ -447,6 +545,7 @@ def create_app(
         """The frame shows the picture, or could not."""
         d = devices.with_token(x_access_token)
         if d and d.bloomin8 and d.bloomin8.offered and d.bloomin8.offered[0] == pull_id[:100]:
+            page_done(d.bloomin8.offered[1])
             if success == "1":
                 d.bloomin8.shown = d.bloomin8.offered[1]
             else:
@@ -454,6 +553,76 @@ def create_app(
             d.bloomin8.offered = None
             devices.remember()
         return _json({"status": 200, "message": "ok"})
+
+    def page_done(name: str) -> None:
+        """The frame has it: nobody else needs a page of the calendar."""
+        if bloomin8.is_page(name):
+            (config.cache_dir / "eink" / name).unlink(missing_ok=True)
+
+    # ---- who may give a frame something of the family's (docs/family.md, What a guest sees) ----
+
+    def let_in(request: Request) -> bool:
+        """Whether whoever asks has the family calendar."""
+        try:
+            only_let_in(request)
+            return True
+        except HTTPException:
+            return False
+
+    def only_let_in(request: Request) -> None:
+        family = calendar.family if calendar else None
+        if family is None:
+            raise HTTPException(503, "the family calendar cannot be opened just now")
+        if not family.access.set_up and not family.access.open:
+            raise HTTPException(409, "the family calendar is not set up yet: open /family first")
+        try:
+            family.access.check(request)
+        except HTTPException as e:
+            if e.status_code != 401:
+                raise
+            raise HTTPException(
+                401, "only a browser that has the family calendar can do this: open /family here, and let it in"
+            ) from None
+
+    def takes_eink_out(d: Device) -> None:
+        if calendar and calendar.family and d.bloomin8:
+            calendar.family.access.take_eink_out(d.bloomin8.token)
+
+    def eink_let_in(d: Device) -> bool:
+        access = calendar.family.access if calendar and calendar.family else None
+        return bool(access and access.set_up and d.bloomin8 and access.knows_eink(d.bloomin8.token))
+
+    def nothing_there_yet() -> bool:
+        return bool(calendar and calendar.family and not calendar.family.access.set_up)
+
+    def choose_shows(request: Request, d: Device, shows: Shows) -> None:
+        """A frame with a browser asks for the calendar with a cookie of its own. E-ink has none: the person who chooses
+        the calendar for it lets it in, and so has to be in. It is then known by its token, until it is taken out."""
+        if d.player.kind is not DeviceType.EINK:
+            return
+        if shows is Shows.PHOTOS:
+            takes_eink_out(d)
+            return
+        if nothing_there_yet() or eink_let_in(d):
+            return
+        if d.player.on_screen is Shows.CALENDAR and not (d.bloomin8 and d.bloomin8.vouched and let_in(request)):
+            return  # as it was: the web UI sends it along with every other setting
+        only_let_in(request)
+        if d.bloomin8:
+            if not d.bloomin8.vouched:
+                raise HTTPException(
+                    409, "wake the frame and press Connect first: it was connected by a browser without the calendar"
+                )
+            calendar.family.access.let_eink_in(d.bloomin8.token, d.name)
+
+    def described() -> dict[str, Any]:
+        """GET /api/ui/devices."""
+        out = devices.describe()
+        for view in out["devices"]:
+            if view["type"] == DeviceType.EINK.value and view["shows"] == Shows.CALENDAR.value:
+                with contextlib.suppress(UnknownDevice):
+                    view["let_in"] = nothing_there_yet() or eink_let_in(devices.get(view["id"]))
+        return out
 
     @app.post("/api/ui/devices/{id_}/bloomin8")
     def ui_bloomin8(request: Request, id_: str, body: Bloomin8Post) -> Response:
@@ -464,22 +633,42 @@ def create_app(
         host = _for_phones(request.headers.get("host", ""))
         if host is None or not re.match(r"\d+\.\d+\.\d+\.\d+(:|$)", host):
             raise HTTPException(409, "open this page with the server's IP address: the frame cannot look up names")
-        link = bloomin8.Link()
+        gives = d.player.on_screen is Shows.CALENDAR and not nothing_there_yet()
+        if gives:
+            only_let_in(request)
+        link = bloomin8.Link(vouched=let_in(request))
+
+        def sleepers() -> list[Any]:
+            return [o for o in devices.all() if o.bloomin8]
+
+        def may(serial: str) -> None:
+            """A frame that has the calendar is not moved, nor given another token, by someone who has not."""
+            if not link.vouched and any(o.bloomin8.serial == serial and eink_let_in(o) for o in sleepers()):
+                only_let_in(request)
+
         try:
-            link.serial, size, link.battery = bloomin8.connect(body.address, f"http://{host}", link.token, now_is())
+            link.serial, size, link.battery = bloomin8.connect(
+                body.address, f"http://{host}", link.token, now_is(), may
+            )
         except bloomin8.CannotConnect as e:
             raise HTTPException(409, str(e)) from None
+        for other in sleepers():  # it is that frame, moved to this device
+            if other.bloomin8.serial == link.serial:
+                takes_eink_out(other)
+        takes_eink_out(d)
         link.address = body.address.strip()
         link.wakes_at = now_is() + bloomin8.FIRST_WAKE
         if d.bloomin8 is None and d.player.cycle.display_seconds == config.default_display_seconds:
             d.player.set_settings(display_seconds=bloomin8.DISPLAY_SECONDS)
         devices.connected(id_, link, size)
-        return _json(devices.describe())
+        if gives:
+            calendar.family.access.let_eink_in(link.token, d.name)
+        return _json(described())
 
     show_now = bloomin8.ShowNow()
 
     @app.post("/api/ui/devices/{id_}/show", status_code=202)
-    def ui_show(id_: str) -> Response:
+    def ui_show(request: Request, id_: str) -> Response:
         """Show now: sends the frame what its show is at, as soon as it is awake."""
         d = chosen(id_)
         if d.bloomin8 is None:
@@ -487,17 +676,20 @@ def create_app(
         if not (d.bloomin8.address or d.bloomin8.asked_from):  # connected before the server remembered it
             raise HTTPException(409, "the server does not know the frame's address yet: connect it again")
 
+        host = request.headers.get("host", "")
+
         def picture() -> Path | None:
-            found = eink_offer(d)
+            found = eink_offer(d, host)
             return config.cache_dir / "eink" / found[0] if found else None
 
         def sent(name: str) -> None:
             if d.bloomin8:
                 d.bloomin8.shown, d.bloomin8.offered = name, None
                 devices.remember()
+            page_done(name)
 
-        show_now.start(d.bloomin8, picture, sent)
-        r = _json(devices.describe())
+        show_now.start(d.bloomin8, picture, sent, lambda: d.player.on_screen is Shows.CALENDAR)
+        r = _json(described())
         r.status_code = 202
         return r
 
@@ -585,6 +777,47 @@ def create_app(
         else:
             poke_frame()
         return _json({"tag": note.tag, "place": place})
+
+    class ReminderFrame:
+        """A frame as family/reminders.py sees it. Those that only show the calendar have reminders on the page."""
+
+        def __init__(self, d: Device) -> None:
+            self.id, self._d = d.id, d
+
+        def post(self, tag: str, title: str, message: str, seconds: float) -> bool:
+            try:
+                queue(self._d, message, urgent=False, title=title[:200], seconds=seconds, tag=tag)
+                return True
+            except HTTPException:  # too many are waiting
+                return False
+
+        def waiting(self, tag: str) -> bool:
+            return any(n.tag == tag for n in self._d.player.notes.waiting())
+
+        def showing(self, tag: str) -> bool:
+            note = self._d.player.notes.showing()
+            return note is not None and note.tag == tag
+
+        def clear(self, tag: str) -> None:
+            self._d.player.notes.clear(tag)
+            self._d.player.note_changed()
+
+    def reminder_frames() -> list[ReminderFrame]:
+        return [
+            ReminderFrame(d)
+            for d in devices.all()
+            if d.player.has("reminders") and d.player.on_screen is not Shows.CALENDAR
+        ]
+
+    calendar = _family(
+        config,
+        family_ready,
+        family_anew,
+        clock or time.time,
+        lambda r: _for_phones(r.headers.get("host", "")) or _for_phones(*reached_at.values()),
+    )
+    if calendar:
+        app.router.routes.append(calendar.route)
 
     @app.delete("/api/notify", dependencies=[Depends(notify_key)])
     def notify_clear_all(device: str | None = None) -> Response:
@@ -857,7 +1090,7 @@ def create_app(
 
     @app.get("/api/ui/devices")
     def ui_devices() -> Response:
-        return _json(devices.describe())
+        return _json(described())
 
     @app.post("/api/ui/devices", status_code=201)
     def ui_device_add(body: DeviceNew) -> Response:
@@ -865,7 +1098,7 @@ def create_app(
             d = devices.add(body.name, body.type, body.orientation)
         except BadDevice as e:
             raise HTTPException(422, str(e)) from None
-        r = _json(devices.describe() | {"added": d.id})
+        r = _json(described() | {"added": d.id})
         r.status_code = 201
         return r
 
@@ -877,7 +1110,7 @@ def create_app(
             raise HTTPException(404, "no such device") from None
         except BadDevice as e:
             raise HTTPException(422, str(e)) from None
-        return _json(devices.describe())
+        return _json(described())
 
     @app.delete("/api/ui/devices/{id_}/page")
     def ui_page_stop(id_: str) -> Response:
@@ -885,17 +1118,19 @@ def create_app(
             devices.clear_page(id_)
         except UnknownDevice:
             raise HTTPException(404, "no such device") from None
-        return _json(devices.describe())
+        return _json(described())
 
     @app.delete("/api/ui/devices/{id_}")
     def ui_device_remove(id_: str) -> Response:
         try:
+            d = devices.get(id_)
             devices.remove(id_)
+            takes_eink_out(d)
         except UnknownDevice:
             raise HTTPException(404, "no such device") from None
         except BadDevice as e:
             raise HTTPException(409, str(e)) from None
-        return _json(devices.describe())
+        return _json(described())
 
     @app.post("/api/ui/albums/{name:path}")
     def ui_album(name: str, body: AlbumSwitch, d: Device = the_chosen) -> Response:
@@ -976,7 +1211,11 @@ def create_app(
         return occasions_view()
 
     @app.put("/api/ui/settings")
-    def ui_settings(body: Settings, d: Device = the_chosen) -> Response:
+    def ui_settings(request: Request, body: Settings, d: Device = the_chosen) -> Response:
+        if body.reminders and not d.player.reminders_on:
+            only_let_in(request)
+        if body.shows is not None:
+            choose_shows(request, d, body.shows)
         d.player.set_settings(**body.model_dump())
         return status_of(d)
 
@@ -985,6 +1224,39 @@ def create_app(
         return _json({"started": catalog.request_rescan()})
 
     return app
+
+
+def _family(
+    config: Config,
+    ready: Callable[[Any], None],
+    anew: Callable[[], None],
+    clock: Callable[[], float],
+    phone_host: Callable[[Request], str | None],
+) -> Any:
+    """The family calendar (family/opening.py). Whatever is wrong with it, the photos go on."""
+    try:
+        from .family.opening import Opening
+
+        return Opening(
+            config.data_dir,
+            ready=ready,
+            anew=anew,
+            open_=config.family_open,
+            hosts=config.family_hosts,
+            clock=clock,
+            phone_host=phone_host,
+        )
+    except Exception:
+        log.exception("no family calendar")
+        return None
+
+
+def _age(path: Path) -> float:
+    """Seconds since the file was made, by the clock that made it; one that is gone is as old as can be."""
+    try:
+        return abs(time.time() - path.stat().st_mtime)
+    except OSError:
+        return float("inf")
 
 
 def _for_phones(*hosts: str) -> str | None:

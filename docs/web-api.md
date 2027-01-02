@@ -35,7 +35,8 @@ Everything the page shows, in one call. The page polls it every 5 s.
   },
   "settings": {"display_seconds": 900, "transition_seconds": 3.0, "clock": false, "weather": false,
                "night": false, "night_from": "23:00", "night_to": "07:00", "dashboard": "",
-               "videos": true, "living": true, "special_days": true, "notifications": true},
+               "shows": "photos", "photos_after": 10,
+               "videos": true, "living": true, "special_days": true, "notifications": true, "reminders": false},
   "offline": {"items": 120, "bytes": 98304000, "budget_bytes": 157286400},
   "scan": {"last_at": 1764866000.0, "running": false},
   "frame": {"address": "192.168.1.41", "seen_at": 1764866790.0, "control_url": "http://192.168.1.41:2324/"},
@@ -70,11 +71,15 @@ album. `{name}` is URL-encoded (album names have spaces).
 
 Body: any of the `settings` in `status`. `display_seconds` 10–86400, `transition_seconds` 0–10. `clock` and `weather`:
 over the art on the player page ([`play.md`](play.md)). `night`, `night_from` and `night_to` (`HH:MM`): when the
-Android app has the screen off. `dashboard`: an `http` or `https` address it shows beside the photos, or empty.
+Android app has the screen off. `shows` (`photos`, `calendar`, `both`) and `photos_after` (1–240 minutes):
+[`family-screens.md`](family-screens.md). `dashboard`: an `http` or `https` address it shows beside the photos, or empty.
 Returns the new `status`. 422 on values out of range.
 
 `videos`, `living`, `special_days` and `notifications`: whether the device shows them. What its type cannot do is stored
 but has no effect. With `notifications` off, what is waiting goes away and `POST /api/notify` answers `"place": null`.
+
+`reminders`: the [family calendar's reminders](family.md#what-a-guest-sees) as notifications, off at first. Turning it on, and choosing the calendar for an e-ink device, takes a browser that has
+the calendar: 401 for others, 409 when there is no calendar yet or the frame has to be connected again, 503 when the calendar cannot be opened.
 
 Photos sent from phones and programs, and the QR code: [`uploads.md`](uploads.md).
 
@@ -87,8 +92,8 @@ Photos sent from phones and programs, and the QR code: [`uploads.md`](uploads.md
   "devices": [
     {"id": "landscape", "name": "Living room", "type": "lcd", "orientation": "landscape", "new": false, "builtin": true,
      "screen": "1280x800", "width": 1280, "height": 800, "display": "colour", "address": "192.168.1.206", "seen_at": 1797530000.0, "play": "/play?device=landscape",
-     "add_photos": true,
-     "features": {"videos": true, "living": false, "special_days": true, "notifications": true, "clock": true,
+     "add_photos": true, "shows": "photos",
+     "features": {"videos": true, "living": false, "special_days": true, "notifications": true, "reminders": false, "clock": true,
                   "weather": true, "night": true, "dashboard": true},
      "cannot": {"living": "Living photos are made from portrait pictures only."}}
   ],
@@ -112,7 +117,7 @@ Changes:
 
 - `POST /api/ui/devices/{id}/bloomin8`: `{"address": "192.168.1.50"}` connects the Bloomin8 frame that is awake there
   ([`bloomin8.md`](bloomin8.md)). Answers the list, where `bloomin8` is then
-  `{"battery", "wakes_at", "shown", "serial", "address", "show"}` (else `null`); `shown` is the `id` of the picture on its panel. 409,
+  `{"battery", "wakes_at", "shown", "serial", "address", "show"}` (else `null`); `shown` is the `id` of the picture on its panel (`null` for the calendar). An e-ink device with `shows`: `calendar` has `let_in`: whether it gets it. 409,
   with the reason: not an E-ink device, the frame does not answer, or this page was opened by a name.
 - `POST /api/ui/devices/{id}/show` (202): Show now. The server sends the frame its picture as soon as it is awake, for at
   most two minutes. `show` in the list is then `{"id", "state", "detail"}`, with the state `waking`, `sending`, `sent` or
@@ -125,12 +130,12 @@ Changes:
 What this server is and can do, for a program that also works with older ones:
 
 ```json
-{"name": "ChairFrame-Server", "version": "0.1.0", "features": ["sizes", "shape", "title"]}
+{"name": "ChairFrame-Server", "version": "0.1.0", "features": ["sizes", "shape", "title", "calendar"]}
 ```
 
 `features` are fixed names, added when something new ships and never renamed: `sizes` (every device has `width`,
 `height` and `display`), `shape` and `title` (an upload can say which frames it is for and what it is called,
-[`uploads.md`](uploads.md#for-one-shape-of-frame-and-a-title-of-its-own)). 404: an older server, which has none of them.
+[`uploads.md`](uploads.md#for-one-shape-of-frame-and-a-title-of-its-own)). `calendar`: a device can show the family calendar (`shows`). 404: an older server, which has none of them.
 
 ## A page instead of the pictures
 

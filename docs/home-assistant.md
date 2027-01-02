@@ -80,6 +80,38 @@ A Bloomin8 frame also has `button.<frame>_show_now`: it wakes the frame over Blu
 The server is polled every 10 s, the frame every 30 s. A frame that is away shows its entities as unavailable;
 the server's keep working.
 
+## The family calendar
+
+For a home that uses the [family calendar](family.md). Without it, nothing here applies and nothing is added.
+
+Settings → Devices & services → **ChairFrame** → **Configure** shows a code. Type it on a screen or phone that has the calendar, under **Let a screen in**, and press Submit. (A
+new installation offers this at the end.) Home Assistant is then in the calendar's list of screens, and can be taken away there; **Configure** also lets it in again, or stops using the
+calendar. The device "Family calendar" has:
+
+| Entity | |
+|---|---|
+| `calendar.family_calendar` | All events, the next 60 days in its state. Events can be made, changed and deleted, repeating ones for one date, or this and all later. Events from a calendar by link can only be read |
+| `todo.family_calendar_<list>` | One for each list: add, tick, rename, move, delete, a date to be done by |
+| `sensor.family_calendar_<person>_stars` | What a person has earned and not spent |
+
+Home Assistant's calendar has no place for people, reminders and countdowns: an event made there has none, and one that is changed there keeps its own.
+
+The event `chairframe_reminder` comes once for each reminder of an event, up to 10 minutes late when Home Assistant was away. Its data: `title`, `start` (the
+household's time, or a date), `minutes` (before the start), `location`, `people` (names), `id`, `config_entry_id`.
+
+```yaml
+# Ida's reminders on Ida's phone
+triggers:
+  - trigger: event
+    event_type: chairframe_reminder
+conditions: "{{ 'Ida' in trigger.event.data.people }}"
+actions:
+  - action: notify.mobile_app_ida
+    data:
+      title: "{{ trigger.event.data.title }}"
+      message: "{{ trigger.event.data.start[11:] or 'All day' }} {{ trigger.event.data.location }}"
+```
+
 ## Actions
 
 The actions that show something for a while (`show_notification`, `show_picture`, `show_weather`, `show_sky`) take the frame
@@ -207,9 +239,10 @@ screen.
 
 ## Tests
 
-`tests_ha/` runs the integration inside a real Home Assistant core, with the server and the frame mocked:
+`tests_ha/` runs the integration inside a real Home Assistant core, with the server and the frame mocked. The family calendar is not mocked: `test_family.py`
+runs the real one, and is skipped without `fastapi` and `segno`:
 
 ```sh
-uv venv /tmp/ha && uv pip install -p /tmp/ha/bin/python pytest-homeassistant-custom-component PyTurboJPEG
+uv venv /tmp/ha && uv pip install -p /tmp/ha/bin/python pytest-homeassistant-custom-component PyTurboJPEG fastapi segno "opentelemetry-api<1.46"
 /tmp/ha/bin/python -m pytest tests_ha -o asyncio_mode=auto -o asyncio_default_fixture_loop_scope=function
 ```

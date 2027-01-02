@@ -123,10 +123,13 @@ def test_settings(env):
         "night_from": "23:00",
         "night_to": "07:00",
         "dashboard": "",
+        "shows": "photos",
+        "photos_after": 10,
         "videos": True,
         "living": True,
         "special_days": True,
         "notifications": True,
+        "reminders": False,
     }
     st = client.get("/api/frame/state").json()
     assert st["transition"] == 1.5 and st["remaining_ms"] <= 60_000

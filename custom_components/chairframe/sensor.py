@@ -12,6 +12,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from .api import media_url
 from .coordinator import Eo1ConfigEntry, FrameCoordinator
 from .entity import Eo1Entity, ServerEntity, add_for_frames
+from .family import FamilyEntity, add_from_family
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: Eo1ConfigEntry, add: AddConfigEntryEntitiesCallback) -> None:
@@ -32,6 +33,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: Eo1ConfigEntry, add: Add
             ),
         ]
         add(entities)
+    if data.family:
+        family = data.family
+        add_from_family(entry, add, "sensor", "stars", "people", lambda key: Stars(family, entry, key))
 
 
 class NowShowing(ServerEntity, SensorEntity):
@@ -75,3 +79,23 @@ class FrameValue(Eo1Entity[FrameCoordinator], SensorEntity):
     def native_value(self) -> float | None:
         v = (self.coordinator.data or {}).get(self._field)
         return round(float(v), 1) if v is not None else None
+
+
+class Stars(FamilyEntity, SensorEntity):
+    """What a person has earned with chores and not spent."""
+
+    _attr_icon = "mdi:star"
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = "stars"
+
+    def __init__(self, coordinator, entry, person: str) -> None:
+        super().__init__(coordinator, entry, f"stars_{person}")
+        self._person = person
+
+    @property
+    def name(self) -> str:
+        return f"{self._record('people', self._person).get('name', '')} stars"
+
+    @property
+    def native_value(self) -> int | None:
+        return self._record("people", self._person).get("stars")

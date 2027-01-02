@@ -101,6 +101,10 @@ class Pass:
     until: float
     album: str | None = None
 
+    def good(self, now: float) -> bool:
+        """One made while the clock was ahead does not work until then."""
+        return 0 < self.until - now <= (ALBUM_CODE_SECONDS if self.album else CODE_SECONDS)
+
 
 class Codes:
     """What the QR code carries: lets a phone add photos for a while, and nothing else. In memory only."""
@@ -112,7 +116,7 @@ class Codes:
     def new(self, album: str | None = None) -> str:
         with self._lock:
             now = self._clock()
-            self._passes = {c: p for c, p in self._passes.items() if p.until > now}
+            self._passes = {c: p for c, p in self._passes.items() if p.good(now)}
             code = secrets.token_urlsafe(12)
             self._passes[code] = Pass(now + (ALBUM_CODE_SECONDS if album else CODE_SECONDS), album)
             return code
@@ -121,7 +125,7 @@ class Codes:
         """None: never given out, or too old."""
         with self._lock:
             p = self._passes.get(code)
-            return p if p and p.until > self._clock() else None
+            return p if p and p.good(self._clock()) else None
 
 
 class Uploads:

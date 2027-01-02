@@ -139,7 +139,8 @@ See [ADR 0001](adr/0001-server-offline-copy-replaces-github-gallery.md).
 - **Status:** what's being transcoded, what's waiting, and what's on screen now.
 - **Settings:** display time and transition. "Rescan now".
 - **No login.** The frame sends no credentials, so the API has to be open on the LAN; a login on the web UI
-  alone would protect nothing.
+  alone would protect nothing. The family calendar is the exception: it says when the house is empty
+  ([`family.md`](family.md), Who may open it).
 - **Not in v1:** blank schedules (the frame already caps brightness at night itself: `night=19:00-07:00`,
   `night_max=80`), "show this now", per-album display times, crop options.
 

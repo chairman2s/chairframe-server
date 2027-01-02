@@ -1,8 +1,51 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-  <string name="app_name">ChairFrame</string>
+  <string name="app_name" translatable="false">ChairFrame</string>
   <string name="admin_about">Lets the app turn the screen off at night. It asks for nothing else.</string>
+  <string name="to_photos">‹  Photos</string>
+  <string name="to_calendar">‹  Calendar</string>
+  <string name="loading">Loading …</string>
+  <string name="photo_server">the ChairFrame server</string>
+  <string name="cannot_reach">Cannot reach %1$s\n%2$s\n\nTrying again.</string>
+  <string name="hint_touch">Hold a finger on the screen for the menu.</string>
+  <string name="hint_remote">Hold OK, or press Menu, for the menu.</string>
+  <string name="no_address">No server yet.</string>
+  <string name="looking">Looking for your ChairFrame server …</string>
+  <string name="not_found">No ChairFrame server found</string>
+  <string name="not_found_help">Is the server switched on, and is this screen on the same network as it? This keeps looking.</string>
+  <string name="look_again">Look again</string>
+  <string name="type_address">Type the address</string>
+  <string name="which_server">Which server?</string>
+  <string name="what_for">What should this screen show?</string>
+  <string name="for_both">The family calendar, and photos when nobody uses it</string>
+  <string name="for_calendar">The family calendar, always</string>
+  <string name="for_photos">Photos</string>
+  <string name="not_saved">The server did not answer. Try again from the menu.</string>
+  <string name="no_calendar">This server has no family calendar yet: update it.</string>
+  <string name="menu_page_again">Show Home Assistant\'s page again</string>
+  <string name="menu_shows">What this screen shows</string>
+  <string name="menu_reload">Reload</string>
+  <string name="menu_server">Server address</string>
+  <string name="menu_allow_off">Allow turning the screen off at night</string>
+  <string name="menu_start">Start with the frame</string>
+  <string name="menu_no_start">Do not start with the frame</string>
+  <string name="menu_wifi">Wi-Fi</string>
+  <string name="menu_settings">Android settings</string>
+  <string name="menu_restart">Restart the frame</string>
+  <string name="menu_frameo">Open Frameo</string>
+  <string name="menu_leave">Leave ChairFrame</string>
+  <string name="restart_sure">Restart now? The frame will be unavailable for about a minute.</string>
+  <string name="restart">Restart</string>
+  <string name="close">Close</string>
+  <string name="cancel">Cancel</string>
+  <string name="save">Save</string>
   <style name="Frame" parent="@android:style/Theme.Material.NoActionBar.Fullscreen">
     <item name="android:windowBackground">@android:color/black</item>
+    <item name="android:alertDialogTheme">@style/Dialog</item>
+  </style>
+  <!-- With a remote, the chosen line must be plain to see from the sofa -->
+  <style name="Dialog" parent="@android:style/Theme.Material.Dialog.Alert">
+    <item name="android:colorAccent">#FFC24B</item>
+    <item name="android:colorControlHighlight">#66FFC24B</item>
   </style>
 </resources>

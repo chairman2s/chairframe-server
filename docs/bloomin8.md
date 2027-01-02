@@ -12,6 +12,7 @@ maker's
 1. Open the web page **with the server's IP address**, like `http://192.168.1.13:8090`. The frame uses the same address.
 2. **Devices → Add device**: a name, the type **E-ink frame**, and how it hangs.
 3. Wake the frame with its button, or the Bloomin8 app. It falls asleep again after about two minutes.
+   For the family calendar, use a browser that has it: the frame gets it from you.
 4. Type its IP address and press **Connect**. The first picture comes after about a minute and a half.
 
 This replaces the server the frame asked before, so pictures sent through Bloomin8's cloud no longer come. Its own app
@@ -23,6 +24,7 @@ To stop, turn off the upstream in the app. Removing the device here only means t
 - A picture stays for 6 hours, until you choose another time. The frame never wakes more often than every 10 minutes,
   and every wake uses battery.
 - A change in the web page (another album, next, a new photo) is seen when the frame wakes, or with **Show now**.
+- It can show the family calendar instead of photos, made new five times a day: [`family-screens.md`](family-screens.md#e-ink).
 - It shows still pictures of its own shape. Videos do not play, and special days show their scene standing still.
 - If the server's address changes, connect the frame again.
 
@@ -80,7 +82,9 @@ They are made from the original file when the frame asks:
 
 ## What the frame asks
 
-Both with the header `X-Access-Token`, a token the server makes when it connects the frame.
+Both with the header `X-Access-Token`, a token the server makes when it connects the frame (256 random bits). It is what lets the frame have the
+[family calendar](family.md#what-a-guest-sees). A secret in the address as well would add nothing: the frame tells both, at `GET /upstream/pull_settings`, to whoever asks while it is awake.
+Before **Show now** sends a page of the calendar, the server asks the frame there whether it has the right token, since anything can say that it has a frame's serial number.
 
 - `GET /eink_pull?device_id=&pull_id=&cron_time=&battery=`: answers HTTP 200 always, with `status` 200 and
   `data.image_url`, or `status` 204 when the frame already shows the right picture. `data.next_cron_time` (UTC) is when to

@@ -26,7 +26,7 @@ class Frame:
 
     def __init__(self, monkeypatch):
         self.info = {"sn": "ABC123", "width": 1200, "height": 1600, "battery": 81}
-        self.settings, self.refuses = {}, False
+        self.settings, self.refuses, self.tells = {}, False, True
         self.awake, self.uploads = True, []
         frame = self
 
@@ -40,7 +40,7 @@ class Frame:
                 self.wfile.write(body)
 
             def do_GET(self):
-                self.reply(frame.info if self.path == "/deviceInfo" else {})
+                self.reply(frame.info if self.path == "/deviceInfo" else frame.settings if frame.tells else {})
 
             def do_POST(self):
                 assert self.headers["Content-Type"].startswith("multipart/form-data; boundary=")
